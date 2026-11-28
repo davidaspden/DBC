@@ -1,11 +1,12 @@
 /**
- * M7a / M8 (minimal) — AR Raw Tape Recorder Wrapper (`src/ar/tape.js`).
+ * M8 — AR Tape Recorder Wrapper (`src/ar/tape.js`), behind `arRecordRaw`.
  *
  * Wraps `src/tape/record.js` WITHOUT editing it to record:
- *  - RAW uncomposited Y-plane luma frames (`expectedPayloads: []`, `composited: false`)
- *  - Live orientation / gyro / accelerometer sensor snapshots
+ *  - RAW uncomposited Y-plane luma frames by default (`expectedPayloads: []`, `composited: false`),
+ *    with an opt-in `composited: true` mode (recorder-wide or per-frame).
+ *  - Live orientation / gyro / accelerometer sensor snapshots.
  *  - Per-frame `meta.camera` (`{ exposureTime, iso, fps, width, height, zoom, focusDistance }`)
- *    and `meta.ar` (`{ layoutId, composited: false, camera, tracker, photometry }`)
+ *    and `meta.ar` (`{ layoutId, composited, tracker, photometry, camera }`).
  *  - Downloadable `.layout.json` sidecar containing the full M0 layout + measured overrides.
  *
  * Output binary container remains 100% `.dbct` v1 compliant and replays cleanly in `tools/replay.mjs`.
@@ -13,9 +14,129 @@
 
 import { createTapeRecorder } from '../tape/record.js';
 import { serializeArLayout } from './layout.js';
+import { TRACK_STATE_NAMES } from './tracker.js';
+import { isSimOn } from '../sim/simflags.js';
 
-const DEFAULT_AR_MAX_FRAMES = 2400; // ~80 s at 30 fps
-const DEFAULT_AR_MAX_BYTES = 400 * 1024 * 1024; // 400 MiB ceiling (M8 budget)
+export const DEFAULT_AR_MAX_FRAMES = 2400; // ~80 s at 30 fps
+export const AR_TAPE_MAX_BYTES_CEILING = 400 * 1024 * 1024; // 400 MiB ceiling (M8 budget)
+const DEFAULT_AR_MAX_BYTES = AR_TAPE_MAX_BYTES_CEILING;
+
+function finiteOrNull(v) {
+  return typeof v === 'number' && Number.isFinite(v) ? v : null;
+}
+
+function intOrNull(v) {
+  return typeof v === 'number' && Number.isFinite(v) ? (v | 0) : null;
+}
+
+function roundFinite(v, decimals = 4) {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return null;
+  const scale = 10 ** decimals;
+  return Math.round(v * scale) / scale;
+}
+
+function cloneJsonSafe(val) {
+  if (val === undefined || val === null) return null;
+  if (typeof val === 'string' || typeof val === 'boolean') return val;
+  if (typeof val === 'number') return Number.isFinite(val) ? val : null;
+  if (Array.isArray(val)) return val.map(cloneJsonSafe);
+  if (typeof val === 'object') {
+    const out = {};
+    for (const k of Object.keys(val)) {
+      const v = val[k];
+      if (v !== undefined) out[k] = cloneJsonSafe(v);
+    }
+    return out;
+  }
+  return null;
+}
+
+/**
+ * Pure serializer for M4 tracker status (`src/ar/tracker.js`) into compact JSON-safe
+ * `meta.ar.tracker` format:
+ * `{ state, nDots, inliers, rmsPx, H[9], pose: { x, y, z, yaw, pitch, roll }, truthCell }`.
+ *
+ * Idempotent: accepts either a live `tracker.status` record or an already-serialized object.
+ */
+export function serializeTrackerMeta(status, truthCell = undefined) {
+  if (!status || typeof status !== 'object') return null;
+
+  let state = 'UNKNOWN';
+  if (typeof status.state === 'number' && Number.isInteger(status.state)) {
+    state = TRACK_STATE_NAMES[status.state] || 'UNKNOWN';
+  } else if (typeof status.state === 'string' && status.state.length > 0) {
+    state = status.state;
+  }
+
+  const nDots = intOrNull(status.nDots) ?? intOrNull(status.dots) ?? 0;
+  const inliers = intOrNull(status.inliers) ?? 0;
+  const rmsPx = roundFinite(status.rmsPx, 4);
+
+  let H = null;
+  if (status.H && typeof status.H.length === 'number' && status.H.length >= 9) {
+    const arr = new Array(9);
+    let allFinite = true;
+    for (let i = 0; i < 9; i++) {
+      const v = status.H[i];
+      if (typeof v !== 'number' || !Number.isFinite(v)) {
+        allFinite = false;
+        break;
+      }
+      arr[i] = v;
+    }
+    if (allFinite) H = arr;
+  }
+
+  let pose = null;
+  const poseObj = status.poseValid === false ? null : status.pose;
+  if (poseObj && typeof poseObj === 'object') {
+    const cArr = poseObj.C && typeof poseObj.C.length === 'number' && poseObj.C.length >= 3
+      ? poseObj.C
+      : null;
+    const x = roundFinite(cArr ? cArr[0] : poseObj.x, 4);
+    const y = roundFinite(cArr ? cArr[1] : poseObj.y, 4);
+    const z = roundFinite(cArr ? cArr[2] : poseObj.z, 4);
+    const yaw = roundFinite(poseObj.yawDeg !== undefined ? poseObj.yawDeg : poseObj.yaw, 4);
+    const pitch = roundFinite(poseObj.pitchDeg !== undefined ? poseObj.pitchDeg : poseObj.pitch, 4);
+    const roll = roundFinite(poseObj.rollDeg !== undefined ? poseObj.rollDeg : poseObj.roll, 4);
+    if (x !== null || y !== null || z !== null || yaw !== null || pitch !== null || roll !== null) {
+      pose = { x, y, z, yaw, pitch, roll };
+    }
+  }
+
+  const rawTruth = truthCell !== undefined ? truthCell : (status.truthCell !== undefined ? status.truthCell : null);
+
+  return {
+    state,
+    nDots,
+    inliers,
+    rmsPx,
+    H,
+    pose,
+    truthCell: cloneJsonSafe(rawTruth),
+  };
+}
+
+/**
+ * Pure serializer for M5 photometry result (`src/ar/photometry.js`) into compact JSON-safe
+ * `meta.ar.photometry` format:
+ * `{ valid, whitePoint, blackPoint, shadingGx, shadingGy, noiseSigma, psfSigmaPx, psfSigmaMin, psfSigmaMax }`.
+ */
+export function serializePhotometryMeta(photometry) {
+  if (!photometry || typeof photometry !== 'object') return null;
+
+  return {
+    valid: Boolean(photometry.valid),
+    whitePoint: roundFinite(photometry.whitePoint, 3),
+    blackPoint: roundFinite(photometry.blackPoint, 3),
+    shadingGx: roundFinite(photometry.shadingGx, 5),
+    shadingGy: roundFinite(photometry.shadingGy, 5),
+    noiseSigma: roundFinite(photometry.noiseSigma, 4),
+    psfSigmaPx: roundFinite(photometry.psfSigmaPx, 4),
+    psfSigmaMin: roundFinite(photometry.psfSigmaMin, 4),
+    psfSigmaMax: roundFinite(photometry.psfSigmaMax, 4),
+  };
+}
 
 /**
  * Safely extracts `meta.camera` from a MediaStreamTrack plus measured fps / frame dimensions.
@@ -35,13 +156,84 @@ export function extractCameraMeta(track = null, opts = {}) {
         : null);
 
   return {
-    exposureTime: typeof settings.exposureTime === 'number' ? settings.exposureTime : (opts.exposureTime ?? null),
-    iso: typeof settings.iso === 'number' ? settings.iso : (opts.iso ?? null),
+    exposureTime: finiteOrNull(settings.exposureTime) ?? finiteOrNull(opts.exposureTime),
+    iso: finiteOrNull(settings.iso) ?? finiteOrNull(opts.iso),
     fps,
     width,
     height,
-    zoom: typeof settings.zoom === 'number' ? settings.zoom : (opts.zoom ?? null),
-    focusDistance: typeof settings.focusDistance === 'number' ? settings.focusDistance : (opts.focusDistance ?? null),
+    zoom: finiteOrNull(settings.zoom) ?? finiteOrNull(opts.zoom),
+    focusDistance: finiteOrNull(settings.focusDistance) ?? finiteOrNull(opts.focusDistance),
+  };
+}
+
+/**
+ * Safely extracts `meta.ar` and `meta.camera` from a parsed `.dbct` frame meta object.
+ * Tolerates missing optional fields (missing PP2 exposure/ISO/fps, absent tracker/photometry,
+ * or legacy non-AR `.dbct` v1 frames) without throwing.
+ */
+export function parseArFrameMeta(frameMeta) {
+  const fm = frameMeta && typeof frameMeta === 'object' ? frameMeta : {};
+  const rawAr = fm.ar && typeof fm.ar === 'object' ? fm.ar : null;
+  const arCam = rawAr && rawAr.camera && typeof rawAr.camera === 'object' ? rawAr.camera : {};
+  const topCam = fm.camera && typeof fm.camera === 'object' ? fm.camera : {};
+
+  const camera = {
+    exposureTime: finiteOrNull(arCam.exposureTime) ?? finiteOrNull(topCam.exposureTime),
+    iso: finiteOrNull(arCam.iso) ?? finiteOrNull(topCam.iso),
+    fps: finiteOrNull(arCam.fps) ?? finiteOrNull(topCam.fps) ?? finiteOrNull(fm.fps),
+    width: intOrNull(arCam.width) ?? intOrNull(topCam.width) ?? intOrNull(fm.width),
+    height: intOrNull(arCam.height) ?? intOrNull(topCam.height) ?? intOrNull(fm.height),
+    zoom: finiteOrNull(arCam.zoom) ?? finiteOrNull(topCam.zoom),
+    focusDistance: finiteOrNull(arCam.focusDistance) ?? finiteOrNull(topCam.focusDistance),
+  };
+
+  return {
+    hasAr: Boolean(rawAr),
+    layoutId: rawAr && typeof rawAr.layoutId === 'string' ? rawAr.layoutId : null,
+    composited: Boolean(rawAr && rawAr.composited),
+    tracker: rawAr && rawAr.tracker ? serializeTrackerMeta(rawAr.tracker) : null,
+    photometry: rawAr && rawAr.photometry ? serializePhotometryMeta(rawAr.photometry) : null,
+    camera,
+  };
+}
+
+/**
+ * Estimates `.dbct` gzipped tape size against the M8 400 MiB ceiling for 60 s sessions
+ * and returns capture guidance (recommend guide-band crop or 720p when projected size exceeds budget).
+ */
+export function estimateArTapeSize({
+  width = 1080,
+  height = 1920,
+  fps = 30,
+  durationSec = 60,
+  everyNth = 1,
+  gzipRatio = 0.35,
+  ceilingBytes = AR_TAPE_MAX_BYTES_CEILING,
+} = {}) {
+  const effFps = Math.max(1, Number(fps) || 30) / Math.max(1, everyNth | 0);
+  const frames = Math.round(effFps * Math.max(1, Number(durationSec) || 60));
+  const rawFrameBytes = Math.max(0, (width | 0) * (height | 0));
+  const rawBytes = frames * rawFrameBytes;
+  const ratio = Math.min(1, Math.max(0.05, Number(gzipRatio) || 0.35));
+  const metaOverheadBytes = frames * 512;
+  const estimatedBytes = Math.round(rawBytes * ratio + metaOverheadBytes);
+  const ceilingMb = Math.round((ceilingBytes / (1024 * 1024)) * 10) / 10;
+  const estimatedMb = Math.round((estimatedBytes / (1024 * 1024)) * 10) / 10;
+  const rawMb = Math.round((rawBytes / (1024 * 1024)) * 10) / 10;
+  const withinCeiling = estimatedBytes <= ceilingBytes;
+
+  return {
+    frames,
+    rawBytes,
+    rawMb,
+    estimatedBytes,
+    estimatedMb,
+    ceilingBytes,
+    ceilingMb,
+    withinCeiling,
+    recommendation: withinCeiling
+      ? 'Within 400 MiB budget.'
+      : 'Exceeds 400 MiB ceiling: crop to guide band, switch to 720p, or increase everyNth for long sessions.',
   };
 }
 
@@ -108,7 +300,11 @@ function augmentDbctV1Frames(baseBytes, frameExtras) {
 }
 
 /**
- * Creates a raw AR tape recorder wrapping `src/tape/record.js`.
+ * Creates an AR tape recorder wrapping `src/tape/record.js`.
+ *
+ * Raw uncomposited frames (`composited: false`) are the default. Pass `composited: true`
+ * at recorder creation or per-frame in `pushFrame({ ..., composited: true })` to opt into
+ * composited recording mode.
  */
 export function createArTapeRecorder(opts = {}) {
   const layout = opts.layout || null;
@@ -116,33 +312,50 @@ export function createArTapeRecorder(opts = {}) {
   const device = opts.device || '';
   const lighting = opts.lighting || '';
   const notes = opts.notes || '';
+  const defaultComposited = Boolean(opts.composited);
+  const customMode = opts.meta && typeof opts.meta.mode === 'string' ? opts.meta.mode : null;
+  const enabled = opts.enabled !== undefined
+    ? Boolean(opts.enabled)
+    : (opts.respectFlag ? isSimOn('arRecordRaw') : true);
+
+  // Passed by reference into `createTapeRecorder` so per-frame `composited: true`
+  // can update header `meta.composited` before `exportBytes()` encodes the header.
+  const headerMeta = {
+    mode: customMode || (defaultComposited ? 'ar-composited' : 'ar-raw'),
+    layoutId,
+    composited: defaultComposited,
+    device,
+    lighting,
+    notes,
+    ...(opts.meta || {}),
+  };
+  headerMeta.composited = defaultComposited;
 
   const inner = createTapeRecorder({
     maxFrames: opts.maxFrames || DEFAULT_AR_MAX_FRAMES,
     maxBytes: opts.maxBytes || DEFAULT_AR_MAX_BYTES,
     everyNth: opts.everyNth || 1,
     compress: opts.compress !== false,
-    meta: {
-      mode: 'ar-raw',
-      layoutId,
-      composited: false,
-      device,
-      lighting,
-      notes,
-      ...(opts.meta || {}),
-    },
+    meta: headerMeta,
   });
 
   const frameExtras = [];
   let startTimeMs = 0;
   let lastFrameMs = 0;
   let lastCamera = null;
+  let anyComposited = defaultComposited;
 
   function start(nowMs = Date.now()) {
     frameExtras.length = 0;
     startTimeMs = nowMs;
     lastFrameMs = nowMs;
     lastCamera = null;
+    anyComposited = defaultComposited;
+    headerMeta.composited = defaultComposited;
+    if (!customMode) {
+      headerMeta.mode = defaultComposited ? 'ar-composited' : 'ar-raw';
+    }
+    if (!enabled) return;
     inner.start();
   }
 
@@ -154,7 +367,8 @@ export function createArTapeRecorder(opts = {}) {
   }
 
   /**
-   * Pushes one raw Y-plane frame (no labels) + sensor snapshot + `meta.camera`.
+   * Pushes one Y-plane frame (raw by default, or opt-in composited) + sensor snapshot +
+   * `meta.camera` + `meta.ar` (`tracker`, `photometry`, `camera`, `composited`, `layoutId`).
    */
   async function pushFrame({
     frameId,
@@ -164,18 +378,29 @@ export function createArTapeRecorder(opts = {}) {
     cropX = 0,
     cropY = 0,
     luma,
+    expectedPayloads = [],
     sensorSample = null,
     camera = null,
     ar = null,
+    tracker = undefined,
+    truthCell = undefined,
+    photometry = undefined,
+    composited = undefined,
   }) {
+    if (!enabled) return false;
+
+    const frameComposited = typeof composited === 'boolean'
+      ? composited
+      : (ar && typeof ar.composited === 'boolean' ? ar.composited : defaultComposited);
+
     const camMeta = {
-      exposureTime: camera?.exposureTime ?? null,
-      iso: camera?.iso ?? null,
-      fps: camera?.fps ?? null,
-      width: camera?.width ?? (width | 0),
-      height: camera?.height ?? (height | 0),
-      zoom: camera?.zoom ?? null,
-      focusDistance: camera?.focusDistance ?? null,
+      exposureTime: finiteOrNull(camera?.exposureTime),
+      iso: finiteOrNull(camera?.iso),
+      fps: finiteOrNull(camera?.fps),
+      width: intOrNull(camera?.width) ?? (width | 0),
+      height: intOrNull(camera?.height) ?? (height | 0),
+      zoom: finiteOrNull(camera?.zoom),
+      focusDistance: finiteOrNull(camera?.focusDistance),
     };
 
     const accepted = await inner.pushFrame({
@@ -187,20 +412,32 @@ export function createArTapeRecorder(opts = {}) {
       cropX,
       cropY,
       luma,
-      expectedPayloads: [],
+      expectedPayloads: Array.isArray(expectedPayloads) ? expectedPayloads : [],
       sensorSample,
     });
 
     if (accepted) {
       lastCamera = camMeta;
       lastFrameMs = Date.now();
+      if (frameComposited) {
+        anyComposited = true;
+        headerMeta.composited = true;
+        if (!customMode) {
+          headerMeta.mode = 'ar-composited';
+        }
+      }
+
+      const rawTracker = tracker !== undefined ? tracker : (ar ? ar.tracker : null);
+      const rawTruthCell = truthCell !== undefined ? truthCell : (ar ? ar.truthCell : undefined);
+      const rawPhotometry = photometry !== undefined ? photometry : (ar ? ar.photometry : null);
+
       frameExtras.push({
         camera: camMeta,
         ar: {
           layoutId,
-          composited: false,
-          tracker: ar && ar.tracker ? ar.tracker : null,
-          photometry: ar && ar.photometry ? ar.photometry : null,
+          composited: frameComposited,
+          tracker: serializeTrackerMeta(rawTracker, rawTruthCell),
+          photometry: serializePhotometryMeta(rawPhotometry),
           camera: camMeta,
         },
       });
@@ -209,6 +446,7 @@ export function createArTapeRecorder(opts = {}) {
   }
 
   function exportBytes() {
+    headerMeta.composited = Boolean(defaultComposited || anyComposited);
     const baseBytes = inner.exportBytes();
     return augmentDbctV1Frames(baseBytes, frameExtras);
   }
@@ -218,6 +456,8 @@ export function createArTapeRecorder(opts = {}) {
     const durationSec = startTimeMs > 0 ? Math.max(0, (lastFrameMs - startTimeMs) / 1000) : 0;
     return {
       ...st,
+      enabled,
+      composited: Boolean(defaultComposited || anyComposited),
       durationSec: Math.round(durationSec * 10) / 10,
       storedMb: Math.round((st.storedBytes / (1024 * 1024)) * 100) / 100,
       layoutId,
@@ -235,7 +475,7 @@ export function createArTapeRecorder(opts = {}) {
       createdUtc: new Date().toISOString(),
       tapeFilename: extra.tapeFilename || null,
       layoutId,
-      composited: false,
+      composited: Boolean(extra.composited ?? (defaultComposited || anyComposited)),
       device: extra.device ?? device,
       lighting: extra.lighting ?? lighting,
       notes: extra.notes ?? notes,
@@ -249,7 +489,7 @@ export function createArTapeRecorder(opts = {}) {
     };
   }
 
-  function triggerDownload(filename = `dbc-ar-raw-${Date.now()}.dbct`) {
+  function triggerDownload(filename = `dbc-ar-${headerMeta.composited ? 'composited' : 'raw'}-${Date.now()}.dbct`) {
     if (typeof document === 'undefined' || typeof Blob === 'undefined') return false;
     const bytes = exportBytes();
     const blob = new Blob([bytes], { type: 'application/octet-stream' });
@@ -264,7 +504,7 @@ export function createArTapeRecorder(opts = {}) {
     return true;
   }
 
-  function triggerSidecarDownload(filename = `dbc-ar-raw-${Date.now()}.layout.json`, extra = {}) {
+  function triggerSidecarDownload(filename = `dbc-ar-${headerMeta.composited ? 'composited' : 'raw'}-${Date.now()}.layout.json`, extra = {}) {
     if (typeof document === 'undefined' || typeof Blob === 'undefined') return false;
     const sidecar = buildSidecar({ ...extra, tapeFilename: extra.tapeFilename || filename.replace(/\.layout\.json$/, '.dbct') });
     const blob = new Blob([JSON.stringify(sidecar, null, 2) + '\n'], { type: 'application/json' });
