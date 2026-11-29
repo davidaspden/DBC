@@ -22,8 +22,11 @@ import {
   resetToDefaults,
 } from '../flags.js';
 
-export const WALL_TARGET_SEC = 8;
-export const WALL_STRETCH_SEC = 4;
+export const WALL_NORTH_STAR_SEC = 1;
+export const WALL_MILESTONE_SEC = 4;
+export const WALL_FLOOR_SEC = 8;
+export const WALL_TARGET_SEC = WALL_FLOOR_SEC;
+export const WALL_STRETCH_SEC = WALL_MILESTONE_SEC;
 export const DEBUG_PANEL_STYLE_ID = 'dbc-debug-panel-css';
 
 /** Snapshot cell codes, matching pan-mapper getCellStateSnapshot. */
@@ -124,8 +127,15 @@ export function buildWallMatrixModel(opts = {}) {
   }
   if (pending.length > pendingCount) pending.length = pendingCount;
 
-  const targetSec = opts.targetSec == null ? WALL_TARGET_SEC : Number(opts.targetSec);
-  const stretchSec = opts.stretchSec == null ? WALL_STRETCH_SEC : Number(opts.stretchSec);
+  const northStarSec = opts.northStarSec == null ? WALL_NORTH_STAR_SEC : Number(opts.northStarSec);
+  const milestoneSec = opts.milestoneSec == null
+    ? (opts.stretchSec == null ? WALL_MILESTONE_SEC : Number(opts.stretchSec))
+    : Number(opts.milestoneSec);
+  const floorSec = opts.floorSec == null
+    ? (opts.targetSec == null ? WALL_FLOOR_SEC : Number(opts.targetSec))
+    : Number(opts.floorSec);
+  const targetSec = floorSec;
+  const stretchSec = milestoneSec;
   const nowMs = opts.nowMs == null ? 0 : Number(opts.nowMs);
   const sweepStartMs = opts.sweepStartMs == null || opts.sweepStartMs < 0 ? null : Number(opts.sweepStartMs);
   const completeMs = opts.completeMs == null || opts.completeMs < 0 ? null : Number(opts.completeMs);
@@ -136,8 +146,11 @@ export function buildWallMatrixModel(opts = {}) {
   if (sweepStartMs != null) {
     const cmp = finishMs != null ? finishMs : elapsedMs;
     if (finishMs != null) {
-      grade = finishMs <= stretchSec * 1000 ? 'stretch' : (finishMs <= targetSec * 1000 ? 'target' : 'over');
-    } else if (cmp != null && cmp > targetSec * 1000) {
+      if (finishMs <= northStarSec * 1000) grade = 'north-star';
+      else if (finishMs <= milestoneSec * 1000) grade = 'milestone';
+      else if (finishMs <= floorSec * 1000) grade = 'floor';
+      else grade = 'over';
+    } else if (cmp != null && cmp > floorSec * 1000) {
       grade = 'over';
     } else {
       grade = 'pending';
@@ -156,6 +169,9 @@ export function buildWallMatrixModel(opts = {}) {
     pendingLabels: pending,
     elapsedMs,
     finishMs,
+    northStarSec,
+    milestoneSec,
+    floorSec,
     targetSec,
     stretchSec,
     grade,
@@ -169,7 +185,7 @@ export function formatMs(ms) {
 }
 
 export function wallGradeClass(grade) {
-  if (grade === 'stretch' || grade === 'target') return 'good';
+  if (grade === 'north-star' || grade === 'milestone' || grade === 'floor' || grade === 'stretch' || grade === 'target') return 'good';
   if (grade === 'over') return 'bad';
   if (grade === 'pending') return 'warn';
   return 'muted';
@@ -324,7 +340,7 @@ export function mountDebugPanel(container, deps) {
   }
   wallBody.appendChild(wallMeta);
   wallBody.appendChild(ui.wallGrid);
-  const wallTargetHint = el(doc, 'div', { className: 'dbg-flag-hint', text: `Target ${WALL_TARGET_SEC}s · stretch ${WALL_STRETCH_SEC}s` });
+  const wallTargetHint = el(doc, 'div', { className: 'dbg-flag-hint', text: `North Star ${WALL_NORTH_STAR_SEC}s · milestone ${WALL_MILESTONE_SEC}s · floor ${WALL_FLOOR_SEC}s` });
   wallBody.appendChild(wallTargetHint);
   ui.wallSec = el(doc, 'details', { className: 'dbg-sec dbg-wall', open: true, hidden: !(deps.showWall) }, [
     el(doc, 'summary', {}, [el(doc, 'span', { text: 'Matrix / Array' })]),
@@ -562,7 +578,7 @@ export function mountDebugPanel(container, deps) {
       setText(ui.wallElapsed, formatMs(model.elapsedMs));
       const finishText = model.finishMs != null
         ? `${formatMs(model.finishMs)} (${model.grade})`
-        : (model.grade === 'over' ? `${formatMs(model.elapsedMs)} (over ${WALL_TARGET_SEC}s)` : `-- (target ${WALL_TARGET_SEC}s)`);
+        : (model.grade === 'over' ? `${formatMs(model.elapsedMs)} (over ${WALL_FLOOR_SEC}s)` : `-- (North Star ${WALL_NORTH_STAR_SEC}s)`);
       setText(ui.wallFinish, finishText);
       ui.wallFinish.className = `dbg-v ${wallGradeClass(model.grade)}`;
       const pendingText = model.pendingCount ? pendingScratch.slice(0, model.pendingCount).join(' ') : 'none';

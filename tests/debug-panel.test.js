@@ -19,6 +19,9 @@ import {
   CELL_LOW_CONF,
   CELL_CONFLICT,
   CELL_MISSING,
+  WALL_NORTH_STAR_SEC,
+  WALL_MILESTONE_SEC,
+  WALL_FLOOR_SEC,
   WALL_TARGET_SEC,
   WALL_STRETCH_SEC,
   buildWallMatrixModel,
@@ -105,7 +108,7 @@ test('reload-needed flags are the page-layout ones, not worker bits (except none
   assert.equal(rows.find((f) => f.name === 'conflictHysteresis').reload, false);
 });
 
-test('4x4 wall matrix counts read / missing / retrying, lists pending re-scan, and grades 4s / 8s', () => {
+test('4x4 wall matrix counts read / missing / retrying, lists pending re-scan, and grades 1s / 4s / 8s', () => {
   assert.equal(classifyWallCell(CELL_READ), 'read');
   assert.equal(classifyWallCell(CELL_LOW_CONF), 'retrying');
   assert.equal(classifyWallCell(CELL_CONFLICT), 'conflict');
@@ -133,27 +136,40 @@ test('4x4 wall matrix counts read / missing / retrying, lists pending re-scan, a
   assert.ok(pending.includes('R2C2') && pending.includes('R3C3') && pending.includes('R4C4'));
   assert.equal(mid.grade, 'pending');
   assert.equal(formatMs(mid.elapsedMs), '5.50s');
+  assert.equal(WALL_NORTH_STAR_SEC, 1);
+  assert.equal(WALL_MILESTONE_SEC, 4);
+  assert.equal(WALL_FLOOR_SEC, 8);
   assert.equal(WALL_TARGET_SEC, 8);
   assert.equal(WALL_STRETCH_SEC, 4);
 
-  const stretch = buildWallMatrixModel({
+  const northStar = buildWallMatrixModel({
     rows: 4, cols: 4, states: new Uint8Array(16).fill(CELL_READ),
-    sweepStartMs: 0, completeMs: 3900, nowMs: 3900,
+    sweepStartMs: 0, completeMs: 900, nowMs: 900,
   });
-  assert.equal(stretch.complete, true);
-  assert.equal(stretch.grade, 'stretch');
-  assert.equal(stretch.pendingCount, 0);
-  assert.equal(wallGradeClass(stretch.grade), 'good');
+  assert.equal(northStar.complete, true);
+  assert.equal(northStar.grade, 'north-star');
+  assert.equal(northStar.pendingCount, 0);
+  assert.equal(wallGradeClass(northStar.grade), 'good');
 
-  const target = buildWallMatrixModel({
+  const milestone = buildWallMatrixModel({
     rows: 4, cols: 4, states: new Uint8Array(16).fill(CELL_READ),
-    sweepStartMs: 0, completeMs: 7500, nowMs: 7500,
+    sweepStartMs: 0, completeMs: 3000, nowMs: 3000,
   });
-  assert.equal(target.grade, 'target');
+  assert.equal(milestone.complete, true);
+  assert.equal(milestone.grade, 'milestone');
+  assert.equal(wallGradeClass(milestone.grade), 'good');
+
+  const floor = buildWallMatrixModel({
+    rows: 4, cols: 4, states: new Uint8Array(16).fill(CELL_READ),
+    sweepStartMs: 0, completeMs: 7000, nowMs: 7000,
+  });
+  assert.equal(floor.complete, true);
+  assert.equal(floor.grade, 'floor');
+  assert.equal(wallGradeClass(floor.grade), 'good');
 
   const over = buildWallMatrixModel({
     rows: 4, cols: 4, states: new Uint8Array(16).fill(CELL_READ),
-    sweepStartMs: 0, completeMs: 12600, nowMs: 12600,
+    sweepStartMs: 0, completeMs: 9000, nowMs: 9000,
   });
   assert.equal(over.grade, 'over');
   assert.equal(wallGradeClass(over.grade), 'bad');
@@ -244,7 +260,10 @@ test('mount: flag-tied live rows hide when the flag is off and appear when on', 
   assert.equal(byId.ar.hidden, false);
   assert.equal(panel.ui.wallSec.hidden, false);
   assert.match(panel.ui.wallRead.textContent, /16 \/ 16/);
-  assert.match(panel.ui.wallFinish.textContent, /stretch/);
+  assert.match(panel.ui.wallFinish.textContent, /milestone/);
+  const hints = [];
+  panel.ui.wallSec.walk((n) => { if (n.className === 'dbg-flag-hint') hints.push(n.textContent); });
+  assert.ok(hints.some((t) => t === 'North Star 1s · milestone 4s · floor 8s'), 'wall hint shows 1s/4s/8s tiers');
   assert.equal(byId.perf.hidden, true, 'hudStats still off so perf section stays hidden');
 });
 
