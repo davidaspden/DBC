@@ -27,6 +27,7 @@ import {
   FLAG_FLOW_ON,
   FLAG_DECODE_ANCHOR,
   FLAG_FLOW_TENSOR_TILES,
+  FLAG_PREDICT_ROI,
   FLAG_EARLY_REJECT,
   FLAG_ROI_RANK,
   FLAG_TILT_SCALE,
@@ -49,6 +50,7 @@ import { MAX_CODE128_PAYLOAD, MAX_CODE128_SYMBOLS } from './decoders/code128.js'
 import { createFlowState, resetFlowState, computeOpticalFlow, selectTensorFlowTiles } from './flow.js';
 
 export const MAX_DETECTIONS = MAX_ROI_CLUSTERS;
+export const MAX_PREDICTED_ROIS = 16;
 
 /**
  * Pre-allocates the complete Stage 1–5 pipeline memory pool once for `(width, height)`.
@@ -82,6 +84,13 @@ export function createPipelineState(width = 1280, height = 720) {
 
     // P10: pre-allocated scratch for median Stage-1 cluster major length (zero allocations)
     clusterLenScratch: new Float32Array(MAX_ROI_CLUSTERS),
+
+    // P11 (`predictRoi`): pre-allocated predicted RoIs: 16 x [cx, cy, w, h, thetaDeg] (degrees in [0, 180))
+    predictedRois: new Float32Array(MAX_PREDICTED_ROIS * 5),
+    predictedRoiCount: 0,
+    predictedDecodedMask: new Uint16Array(1),
+    predictedClustersDecoded: 0,
+    predictedSkippedTopK: 0,
 
     // Pre-allocated multi-barcode per-frame detection bank (zero hot-loop allocations)
     detCount: 0,
@@ -572,6 +581,156 @@ function collectMultiConsensusSlots(state, result, width, height) {
 }
 
 /**
+ * P11 (`predictRoi`): Copies up to `MAX_PREDICTED_ROIS` (16) predicted barcode rects
+ * into `state.predictedRois` (zero allocations).
+ *
+ * Flat layout per rect (stride 5): `[cx, cy, w, h, thetaDeg]`, where `(cx, cy)` is the
+ * predicted label center in full-res pixels, `(w, h)` is the axis-aligned rect size in
+ * full-res pixels, and `thetaDeg` is the bar-scan orientation angle in degrees (`[0, 180)`).
+ *
+ * @returns {number} Number of predicted RoIs stored (`0..16`).
+ */
+export function setPredictedRois(state, flatRects, count) {
+  if (!flatRects) {
+    state.predictedRoiCount = 0;
+    state.predictedDecodedMask[0] = 0;
+    return 0;
+  }
+  const maxAvail = Math.floor(flatRects.length / 5) | 0;
+  let n = count === undefined ? maxAvail : (count | 0);
+  if (n < 0) n = 0;
+  if (n > maxAvail) n = maxAvail;
+  if (n > MAX_PREDICTED_ROIS) n = MAX_PREDICTED_ROIS;
+
+  const dst = state.predictedRois;
+  const total = Math.imul(n, 5);
+  for (let i = 0; i < total; i++) {
+    dst[i] = flatRects[i];
+  }
+  state.predictedRoiCount = n;
+  state.predictedDecodedMask[0] = 0;
+  return n;
+}
+
+/**
+ * P11 (`predictRoi`): Decodes predicted RoIs FIRST using the exact same Stage 2–5
+ * `runScanlineConsensusMulti` + `collectMultiConsensusSlots` path as Stage 1 Top-K.
+ * Sets bit `p` in `state.predictedDecodedMask[0]` for each predicted RoI that yields
+ * a validated detection. Zero hot-loop allocations.
+ *
+ * @returns {number} Bitmask of predicted RoI indices that decoded.
+ */
+function decodePredictedRois(luma, width, height, state, result) {
+  const nPred = state.predictedRoiCount | 0;
+  const rects = state.predictedRois;
+  let mask = 0;
+
+  for (let p = 0; p < nPred; p++) {
+    const off = Math.imul(p, 5);
+    const cx = rects[off];
+    const cy = rects[off + 1];
+    const rw = rects[off + 2];
+    const rh = rects[off + 3];
+    const thetaDeg = rects[off + 4];
+    if (!(rw > 0 && rh > 0)) continue;
+
+    const rad = (thetaDeg * Math.PI) / 180;
+    const ac = Math.abs(Math.cos(rad));
+    const as = Math.abs(Math.sin(rad));
+    const majorLen = rw * ac + rh * as;
+    const minorLen = rw * as + rh * ac;
+
+    let x0 = Math.floor(cx - rw * 0.5) | 0;
+    let y0 = Math.floor(cy - rh * 0.5) | 0;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    let wi = Math.round(rw) | 0;
+    let hi = Math.round(rh) | 0;
+    if (wi < 1) wi = 1;
+    if (hi < 1) hi = 1;
+
+    result.roiX = x0;
+    result.roiY = y0;
+    result.roiW = wi;
+    result.roiH = hi;
+    result.roiCenterX = cx;
+    result.roiCenterY = cy;
+    result.roiMajorLen = majorLen;
+    result.roiMinorLen = minorLen;
+    result.thetaDeg = thetaDeg;
+    result.roiConfidence = 0.9;
+    result.detected = 0;
+    result.payloadLen = 0;
+    result.symbolCount = 0;
+    result.consensusCount = 0;
+
+    state.predictedClustersDecoded = (state.predictedClustersDecoded + 1) | 0;
+    const hits = runScanlineConsensusMulti(
+      luma,
+      width,
+      height,
+      1,
+      state.scanline,
+      state.consensus,
+      result
+    );
+    if (hits > 0) {
+      collectMultiConsensusSlots(state, result, width, height);
+      mask |= (1 << p);
+    }
+  }
+
+  state.predictedDecodedMask[0] = mask;
+  return mask;
+}
+
+/**
+ * P11 (`predictRoi`): Returns 1 if Stage 1 Top-K cluster `c`'s center `(cx, cy)` falls
+ * inside any predicted RoI rect whose bit is set in `decodedMask`. Zero allocations.
+ */
+function isClusterInsideDecodedPredicted(state, c, decodedMask) {
+  const cx = state.roi.clusterCenterX[c];
+  const cy = state.roi.clusterCenterY[c];
+  const nPred = state.predictedRoiCount | 0;
+  const rects = state.predictedRois;
+  for (let p = 0; p < nPred; p++) {
+    if ((decodedMask & (1 << p)) === 0) continue;
+    const off = Math.imul(p, 5);
+    const halfW = rects[off + 2] * 0.5;
+    const halfH = rects[off + 3] * 0.5;
+    const pcx = rects[off];
+    const pcy = rects[off + 1];
+    if (cx >= pcx - halfW && cx <= pcx + halfW && cy >= pcy - halfH && cy <= pcy + halfH) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+/**
+ * Copies detection #0 from `state.det*` into `result` for backwards-compatible callers.
+ */
+function populatePrimaryResultFromDet0(state, result) {
+  const pLen = state.detPayloadLens[0];
+  for (let k = 0; k < pLen; k++) result.payloadBytes[k] = state.detPayloadBytes[k];
+  const sCount = state.detSymbolCounts[0];
+  for (let k = 0; k < sCount; k++) result.symbolBytes[k] = state.detSymbolBytes[k];
+  result.detected = 1;
+  result.payloadLen = pLen;
+  result.symbolCount = sCount;
+  result.roiX = state.detRoiX[0];
+  result.roiY = state.detRoiY[0];
+  result.roiW = state.detRoiW[0];
+  result.roiH = state.detRoiH[0];
+  result.roiCenterX = state.detCenterX[0];
+  result.roiCenterY = state.detCenterY[0];
+  result.roiMajorLen = state.detMajorLen[0];
+  result.thetaDeg = state.detThetaDeg[0];
+  result.roiConfidence = state.detConfidence[0];
+  result.consensusCount = state.detAgreeCount[0];
+}
+
+/**
  * Executes Stages 1–5 in Multi-Barcode Sweep Mode: decodes ALL visible Code 128 clusters
  * AND ALL stacked/adjacent Code 128 barcodes crossed along merged columns (up to 24 per frame).
  * Zero heap allocations per frame.
@@ -593,6 +752,9 @@ export function processFrameMulti(luma, width, height, state, result, measureSta
   state.roi.earlyRejectedClusters = 0;
   state.rankBudgetStopped = 0;
   state.clustersDecoded = 0;
+  state.predictedDecodedMask[0] = 0;
+  state.predictedClustersDecoded = 0;
+  state.predictedSkippedTopK = 0;
   result.clusterCount = 0;
   result.medianLabelLenPx = 0;
 
@@ -677,6 +839,12 @@ export function processFrameMulti(luma, width, height, state, result, measureSta
   }
   const t1 = measureStages ? performance.now() : 0;
 
+  // P11 (`predictRoi`): decode predicted RoIs FIRST before Stage 1 Top-K clusters
+  let predDecodedMask = 0;
+  if ((activeFlags & FLAG_PREDICT_ROI) !== 0 && (state.predictedRoiCount | 0) > 0) {
+    predDecodedMask = decodePredictedRois(luma, width, height, state, result);
+  }
+
   if (hasRoi === 1) {
     const kCount = state.roi.clusterCount | 0;
     const earlyRejectOn = (activeFlags & FLAG_EARLY_REJECT) !== 0;
@@ -687,6 +855,10 @@ export function processFrameMulti(luma, width, height, state, result, measureSta
     const budgetMs = state.rankBudgetMs;
     for (let i = 0; i < kCount; i++) {
       const c = roiRankOn ? order[i] : i;
+      if (predDecodedMask !== 0 && isClusterInsideDecodedPredicted(state, c, predDecodedMask) === 1) {
+        state.predictedSkippedTopK = (state.predictedSkippedTopK + 1) | 0;
+        continue;
+      }
       if (earlyRejectOn && shouldRejectClusterEarly(state.roi, c) === 1) {
         state.earlyRejectedClusters = (state.earlyRejectedClusters + 1) | 0;
         state.roi.earlyRejectedClusters = state.earlyRejectedClusters;
@@ -721,7 +893,7 @@ export function processFrameMulti(luma, width, height, state, result, measureSta
       }
     }
 
-    // Center-strip fallback fan ONLY if none of the Top-K RoI clusters decoded
+    // Center-strip fallback fan ONLY if none of the predicted or Top-K RoI clusters decoded
     if (state.detCount === 0 && state.rankBudgetStopped === 0) {
       result.detected = 0;
       result.payloadLen = 0;
@@ -741,38 +913,26 @@ export function processFrameMulti(luma, width, height, state, result, measureSta
       } else if (kCount > 0) {
         selectRoiCluster(state.roi, 0, result);
       }
-    } else {
-      // Populate primary `result` fields from detection #0 for backwards-compatible callers
-      const pLen = state.detPayloadLens[0];
-      for (let k = 0; k < pLen; k++) result.payloadBytes[k] = state.detPayloadBytes[k];
-      const sCount = state.detSymbolCounts[0];
-      for (let k = 0; k < sCount; k++) result.symbolBytes[k] = state.detSymbolBytes[k];
-      result.detected = 1;
-      result.payloadLen = pLen;
-      result.symbolCount = sCount;
-      result.roiX = state.detRoiX[0];
-      result.roiY = state.detRoiY[0];
-      result.roiW = state.detRoiW[0];
-      result.roiH = state.detRoiH[0];
-      result.roiCenterX = state.detCenterX[0];
-      result.roiCenterY = state.detCenterY[0];
-      result.roiMajorLen = state.detMajorLen[0];
-      result.thetaDeg = state.detThetaDeg[0];
-      result.roiConfidence = state.detConfidence[0];
-      result.consensusCount = state.detAgreeCount[0];
+    } else if (state.detCount > 0) {
+      populatePrimaryResultFromDet0(state, result);
     }
   } else {
-    const hits = runScanlineConsensusMulti(
-      luma,
-      width,
-      height,
-      0,
-      state.scanline,
-      state.consensus,
-      result
-    );
-    if (hits > 0) {
-      collectMultiConsensusSlots(state, result, width, height);
+    if (state.detCount === 0) {
+      const hits = runScanlineConsensusMulti(
+        luma,
+        width,
+        height,
+        0,
+        state.scanline,
+        state.consensus,
+        result
+      );
+      if (hits > 0) {
+        collectMultiConsensusSlots(state, result, width, height);
+      }
+    }
+    if (state.detCount > 0) {
+      populatePrimaryResultFromDet0(state, result);
     }
   }
 
@@ -1047,6 +1207,14 @@ export function prepareWorkerFrameState(state, msg) {
   } else {
     state.predFlowDxDs = rawPredX;
     state.predFlowDyDs = rawPredY;
+  }
+
+  // P11 (`predictRoi`): copy caller-supplied predicted rects into pre-allocated bank
+  if (msg.predictedRois !== undefined) {
+    setPredictedRois(state, msg.predictedRois, msg.predictedRoiCount);
+  } else if (msg.predictedRoiCount === 0) {
+    state.predictedRoiCount = 0;
+    state.predictedDecodedMask[0] = 0;
   }
 
   return state;
