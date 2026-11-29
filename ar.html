@@ -352,11 +352,14 @@
         </div>
       </div>
     </section>
+    <div id="tape-help-root" style="margin-top: 8px;"></div>
   </main>
 
   <script type="module">
     import { bootArPage } from './src/ar/app.js';
+    import { mountTapeHelp } from './src/ui/tape-help.js';
     bootArPage();
+    mountTapeHelp(document.getElementById('tape-help-root'), { document, page: 'ar' });
   </script>
 </body>
 </html>
