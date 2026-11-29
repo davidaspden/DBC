@@ -4,10 +4,21 @@
 import assert from 'node:assert/strict';
 import {
   SEARCH_RADIUS,
+  TENSOR_MAX_TILES,
+  TENSOR_MIN_SPACING,
   createFlowState,
   computeOpticalFlow,
+  selectTensorFlowTiles,
   resetFlowState,
 } from '../src/worker/flow.js';
+import {
+  createPipelineState,
+  createPipelineResult,
+  processFrameMulti,
+} from '../src/worker/scanner.worker.js';
+import { FLAG_FLOW_ON, FLAG_FLOW_TENSOR_TILES } from '../src/worker/flagbits.js';
+import { createScene } from '../src/sim/scene.js';
+import { renderFrame } from '../src/sim/cpu-render.js';
 
 let passed = 0;
 function test(name, fn) {
@@ -222,4 +233,123 @@ test('P2 zero heap allocations in hot loop across interior, border-hit, and clam
   );
 });
 
-console.log(`All ${passed} P2 flow border/seed tests passed.`);
+test('P4 tensor-placed 24px flow tiles on CPU-rendered 4x4 sim wall: >=3 tiles accepted, still within 1 ds-px, spacing >= 24 ds-px', () => {
+  const width = 1280;
+  const height = 720;
+  const scene = createScene({ fcMode: true });
+  const pose = {
+    x: 0,
+    y: 0,
+    z: 62,
+    yawDeg: 0,
+    pitchDeg: 0,
+    rollDeg: 0,
+  };
+  const frame0 = renderFrame(scene, pose, { width, height, hfovDeg: 66, seed: 101 });
+  const frame1 = renderFrame(scene, pose, { width, height, hfovDeg: 66, seed: 102 });
+
+  const pipeState = createPipelineState(width, height);
+  const pipeRes = createPipelineResult();
+  pipeState.flags = FLAG_FLOW_ON | FLAG_FLOW_TENSOR_TILES;
+
+  // Frame 0: initializes prevLuma and selects next-frame tensor tiles from Stage 1 structure tensors
+  processFrameMulti(frame0, width, height, pipeState, pipeRes, false);
+  const picked = pipeState.flow.nextTileCount;
+  assert.ok(picked >= 3 && picked <= TENSOR_MAX_TILES, `expected 3..${TENSOR_MAX_TILES} tensor picks, got ${picked}`);
+
+  // Verify greedy non-max spacing >= 24 ds-px
+  for (let i = 0; i < picked; i++) {
+    for (let j = i + 1; j < picked; j++) {
+      const dx = pipeState.flow.nextTileX[i] - pipeState.flow.nextTileX[j];
+      const dy = pipeState.flow.nextTileY[i] - pipeState.flow.nextTileY[j];
+      const dist = Math.hypot(dx, dy);
+      assert.ok(
+        dist >= TENSOR_MIN_SPACING,
+        `tiles ${i} and ${j} too close: ${dist.toFixed(1)} < ${TENSOR_MIN_SPACING}`
+      );
+    }
+  }
+
+  // Frame 1 (still): matches using tensor-placed 24px tiles
+  processFrameMulti(frame1, width, height, pipeState, pipeRes, false);
+  assert.equal(pipeState.flow.usedTensorTiles, 1, 'expected frame 1 to use tensor-placed tiles');
+  assert.ok(
+    pipeState.flow.tilesAccepted >= 3,
+    `expected >=3 tensor tiles accepted on sim wall, got ${pipeState.flow.tilesAccepted}`
+  );
+  const scale = 1 << pipeState.roi.dsShift;
+  const estDxDs = pipeState.flow.dxFullPx / scale;
+  const estDyDs = pipeState.flow.dyFullPx / scale;
+  assert.ok(Math.abs(estDxDs) <= 1.0, `still frame dx ${estDxDs.toFixed(3)} ds-px > 1.0`);
+  assert.ok(Math.abs(estDyDs) <= 1.0, `still frame dy ${estDyDs.toFixed(3)} ds-px > 1.0`);
+
+  // Verify fallback to 3x3 grid when fewer than 3 valid picks exist
+  pipeState.flow.nextTileCount = 2;
+  const okFallback = computeOpticalFlow(
+    pipeState.roi.downsampled,
+    pipeState.roi.dsW,
+    pipeState.roi.dsH,
+    pipeState.roi.dsShift,
+    0,
+    0,
+    pipeState.flow,
+    false,
+    true
+  );
+  assert.equal(pipeState.flow.usedTensorTiles, 0, 'expected fallback to 3x3 grid when nextTileCount < 3');
+  assert.equal(okFallback, 1);
+});
+
+test('P4 zero heap allocations in hot loop for tensor-tile selection + matching', () => {
+  assert.equal(
+    typeof global.gc,
+    'function',
+    'run this test with node --expose-gc tests/flow-border.test.js'
+  );
+
+  const width = 1280;
+  const height = 720;
+  const scene = createScene({ fcMode: true });
+  const pose = { x: 0, y: 0, z: 62, yawDeg: 0, pitchDeg: 0, rollDeg: 0 };
+  const frame0 = renderFrame(scene, pose, { width, height, hfovDeg: 66, seed: 201 });
+  const frame1 = renderFrame(scene, pose, { width, height, hfovDeg: 66, seed: 202 });
+
+  const pipeState = createPipelineState(width, height);
+  const pipeRes = createPipelineResult();
+  pipeState.flags = FLAG_FLOW_ON | FLAG_FLOW_TENSOR_TILES;
+
+  // Populate roi tensors once and get two downsampled frames
+  processFrameMulti(frame0, width, height, pipeState, pipeRes, false);
+  const ds0 = new Uint8Array(pipeState.roi.downsampled);
+  processFrameMulti(frame1, width, height, pipeState, pipeRes, false);
+  const ds1 = new Uint8Array(pipeState.roi.downsampled);
+  const dsW = pipeState.roi.dsW;
+  const dsH = pipeState.roi.dsH;
+  const dsShift = pipeState.roi.dsShift;
+
+  // Warm up V8 JIT
+  for (let i = 0; i < 40; i++) {
+    computeOpticalFlow((i & 1) ? ds0 : ds1, dsW, dsH, dsShift, 0, 0, pipeState.flow, false, true);
+    selectTensorFlowTiles(pipeState.roi, pipeState.flow);
+  }
+
+  global.gc();
+  global.gc();
+  const heapBefore = process.memoryUsage().heapUsed;
+
+  for (let i = 0; i < 200; i++) {
+    computeOpticalFlow((i & 1) ? ds0 : ds1, dsW, dsH, dsShift, 0, 0, pipeState.flow, false, true);
+    selectTensorFlowTiles(pipeState.roi, pipeState.flow);
+  }
+
+  global.gc();
+  global.gc();
+  const heapAfter = process.memoryUsage().heapUsed;
+  const delta = heapAfter - heapBefore;
+  assert.ok(
+    delta <= 4096,
+    `expected zero hot-loop allocations for P4 tensor flow (heap delta <= 4096 B), got ${delta} B`
+  );
+});
+
+console.log(`All ${passed} P2/P4 flow border/seed/tensor-tile tests passed.`);

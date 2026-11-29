@@ -19,6 +19,7 @@ import {
   FLAG_VERTICAL_MODE,
   FLAG_FLOW_ON,
   FLAG_DECODE_ANCHOR,
+  FLAG_FLOW_TENSOR_TILES,
 } from './flagbits.js';
 import {
   createScanlineState,
@@ -35,7 +36,7 @@ import {
   SYMBOLOGY_NONE,
 } from './consensus.js';
 import { MAX_CODE128_PAYLOAD, MAX_CODE128_SYMBOLS } from './decoders/code128.js';
-import { createFlowState, computeOpticalFlow } from './flow.js';
+import { createFlowState, computeOpticalFlow, selectTensorFlowTiles } from './flow.js';
 
 export const MAX_DETECTIONS = MAX_ROI_CLUSTERS;
 
@@ -179,6 +180,7 @@ export function processFrame(luma, width, height, state, result, measureStages =
 
   const hasRoi = estimateRoi(luma, width, height, state.roi, result);
   if ((activeFlags & FLAG_FLOW_ON) !== 0) {
+    const tensorTilesOn = (activeFlags & FLAG_FLOW_TENSOR_TILES) !== 0;
     computeOpticalFlow(
       state.roi.downsampled,
       state.roi.dsW,
@@ -187,8 +189,12 @@ export function processFrame(luma, width, height, state, result, measureStages =
       state.predFlowDxDs,
       state.predFlowDyDs,
       state.flow,
-      measureStages
+      measureStages,
+      tensorTilesOn
     );
+    if (tensorTilesOn) {
+      selectTensorFlowTiles(state.roi, state.flow);
+    }
     result.flowDx = state.flow.dxFullPx;
     result.flowDy = state.flow.dyFullPx;
     result.flowConf = state.flow.conf;
@@ -377,6 +383,7 @@ export function processFrameMulti(luma, width, height, state, result, measureSta
 
   const hasRoi = estimateRoi(luma, width, height, state.roi, result);
   if ((activeFlags & FLAG_FLOW_ON) !== 0) {
+    const tensorTilesOn = (activeFlags & FLAG_FLOW_TENSOR_TILES) !== 0;
     computeOpticalFlow(
       state.roi.downsampled,
       state.roi.dsW,
@@ -385,8 +392,12 @@ export function processFrameMulti(luma, width, height, state, result, measureSta
       state.predFlowDxDs,
       state.predFlowDyDs,
       state.flow,
-      measureStages
+      measureStages,
+      tensorTilesOn
     );
+    if (tensorTilesOn) {
+      selectTensorFlowTiles(state.roi, state.flow);
+    }
     result.flowDx = state.flow.dxFullPx;
     result.flowDy = state.flow.dyFullPx;
     result.flowConf = state.flow.conf;
