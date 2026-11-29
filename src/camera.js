@@ -7,6 +7,8 @@
  * - Logs `track.getSettings()` & `track.getCapabilities()` on startup for verification.
  */
 
+import { buildSweepCapturePlan } from './capture/exposure.js';
+
 export const TARGET_WIDTH = 1280;
 export const TARGET_HEIGHT = 720;
 
@@ -33,7 +35,8 @@ export async function startCamera(videoEl, opts = {}) {
 
   const reqWidth = (opts.width | 0) || TARGET_WIDTH;
   const reqHeight = (opts.height | 0) || TARGET_HEIGHT;
-  const lock30fps = Boolean(opts.lock30fps);
+  const sweepCapture = Boolean(opts.sweepCapture);
+  const lock30fps = Boolean(opts.lock30fps) || sweepCapture;
 
   const videoConstraints = {
     width: { ideal: reqWidth },
@@ -74,8 +77,21 @@ export async function startCamera(videoEl, opts = {}) {
     ? track.getCapabilities()
     : {};
 
+  // P6: sweepCapture applies 30 fps + short shutter + compensated ISO + EV hint + optional auto-torch
   // PP2: when lock30fps + fastShutter are requested, lock short exposure and raise ISO to keep >=25-30 fps
-  if (lock30fps && opts.fastShutter) {
+  let sweepProfile = null;
+  if (sweepCapture) {
+    sweepProfile = await applySweepCaptureProfile(track, {
+      targetFps: opts.targetFps,
+      targetExposureMs: opts.targetExposureMs !== undefined
+        ? opts.targetExposureMs
+        : (opts.targetExposureSec !== undefined ? opts.targetExposureSec * 1000 : undefined),
+      exposureCompEv: opts.exposureCompEv,
+      meanLuma: opts.meanLuma,
+      lowLumaThreshold: opts.lowLumaThreshold,
+      autoTorch: opts.autoTorch,
+    });
+  } else if (lock30fps && opts.fastShutter) {
     await setExposure(track, { targetSec: opts.targetExposureSec || (1 / 250), enableManual: true });
   }
 
@@ -117,7 +133,7 @@ export async function startCamera(videoEl, opts = {}) {
   console.info('[camera] Active track.getSettings():', settings);
   console.info('[camera] Track capabilities:', capabilities);
 
-  return {
+  const result = {
     stream,
     track,
     settings,
@@ -129,6 +145,10 @@ export async function startCamera(videoEl, opts = {}) {
     facingMode: settings.facingMode || 'unknown',
     hasTorch,
   };
+  if (sweepProfile !== null) {
+    result.sweepProfile = sweepProfile;
+  }
+  return result;
 }
 
 /**
@@ -351,6 +371,118 @@ export async function setExposure(track, opts = {}) {
   }
 
   return { ok: false, mode: 'auto', info: getExposureInfo(track) };
+}
+
+/**
+ * P6 (`sweepCapture`): Applies the 30 fps short-shutter sweep capture profile to a video track:
+ *  - frameRate lock (30 fps when supported, with ideal-only fallback)
+ *  - two-step manual exposure (`exposureMode: 'manual'`, then `<= 2 ms` `exposureTime` + compensated `iso`)
+ *  - negative `exposureCompensation` hint when supported
+ *  - optional auto-torch via `setTorch()` when `meanLuma` is below `lowLumaThreshold`
+ *
+ * Unsupported or rejected constraints are caught and reported cleanly without throwing.
+ *
+ * @param {MediaStreamTrack | null} track
+ * @param {{
+ *   targetFps?: number,
+ *   targetExposureMs?: number,
+ *   exposureCompEv?: number,
+ *   meanLuma?: number | null,
+ *   lowLumaThreshold?: number,
+ *   autoTorch?: boolean,
+ * }} [opts]
+ */
+export async function applySweepCaptureProfile(track, opts = {}) {
+  const caps = track && typeof track.getCapabilities === 'function'
+    ? track.getCapabilities()
+    : null;
+  const plan = buildSweepCapturePlan(caps, opts);
+
+  if (!track || typeof track.applyConstraints !== 'function') {
+    return {
+      ok: false,
+      partial: false,
+      plan,
+      applied: [],
+      failed: [],
+      skipped: plan.skipped.slice(),
+      torchApplied: false,
+      info: getExposureInfo(track),
+    };
+  }
+
+  const applied = [];
+  const failed = [];
+  const skipped = plan.skipped.slice();
+  let torchApplied = false;
+
+  // 1. Frame rate
+  if (plan.constraints.frameRate) {
+    try {
+      await track.applyConstraints({ frameRate: plan.constraints.frameRate });
+      applied.push('frameRate');
+    } catch (err) {
+      try {
+        await track.applyConstraints({ frameRate: { ideal: plan.frameRate } });
+        applied.push('frameRate');
+      } catch (fallbackErr) {
+        failed.push({
+          constraint: 'frameRate',
+          error: fallbackErr && fallbackErr.message ? fallbackErr.message : String(fallbackErr || err),
+        });
+      }
+    }
+  }
+
+  // 2. Two-step manual exposure + compensated ISO
+  if (plan.constraints.manualMode && plan.constraints.manualExposure) {
+    try {
+      await track.applyConstraints(plan.constraints.manualMode);
+      await track.applyConstraints(plan.constraints.manualExposure);
+      applied.push('exposureMode', 'exposureTime');
+      if (plan.iso !== null) applied.push('iso');
+    } catch (err) {
+      failed.push({
+        constraint: 'manualExposure',
+        error: err && err.message ? err.message : String(err),
+      });
+    }
+  }
+
+  // 3. Negative EV compensation hint
+  if (plan.constraints.exposureCompensation) {
+    try {
+      await track.applyConstraints(plan.constraints.exposureCompensation);
+      applied.push('exposureCompensation');
+    } catch (err) {
+      failed.push({
+        constraint: 'exposureCompensation',
+        error: err && err.message ? err.message : String(err),
+      });
+    }
+  }
+
+  // 4. Optional auto-torch when scene is dark
+  if (opts.autoTorch !== false && plan.recommendTorch) {
+    const torchOk = await setTorch(track, true);
+    if (torchOk) {
+      applied.push('torch');
+      torchApplied = true;
+    } else {
+      failed.push({ constraint: 'torch', error: 'Torch constraint failed' });
+    }
+  }
+
+  return {
+    ok: applied.length > 0 && failed.length === 0,
+    partial: applied.length > 0 && failed.length > 0,
+    plan,
+    applied,
+    failed,
+    skipped,
+    torchApplied,
+    info: getExposureInfo(track),
+  };
 }
 
 /**

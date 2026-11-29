@@ -51,3 +51,185 @@ export function formatExposureLabel(info) {
   const isoStr = info.iso ? ` ISO ${Math.round(info.iso)}` : '';
   return `1/${denom}s${isoStr}`;
 }
+
+function isRangeCap(cap) {
+  return Boolean(
+    cap &&
+    typeof cap === 'object' &&
+    !Array.isArray(cap) &&
+    (typeof cap.min === 'number' || typeof cap.max === 'number')
+  );
+}
+
+function snapToCapability(value, cap, floorToStep = false) {
+  const min = typeof cap.min === 'number' ? cap.min : -Infinity;
+  const max = typeof cap.max === 'number' ? cap.max : Infinity;
+  const step = typeof cap.step === 'number' && cap.step > 0 ? cap.step : 0;
+
+  let v = value;
+  if (v < min) v = min;
+  if (v > max) v = max;
+
+  if (step > 0 && Number.isFinite(min)) {
+    const steps = floorToStep
+      ? Math.floor((v - min) / step + 1e-9)
+      : Math.round((v - min) / step);
+    v = min + steps * step;
+    v = Math.round(v * 1e6) / 1e6;
+    if (v < min) v = min;
+    if (v > max) v = max;
+  }
+  return v;
+}
+
+/**
+ * P6 (`sweepCapture`) — Pure capability inspector & constraint plan builder for
+ * 30 fps short-shutter sweep capture with ISO compensation, negative EV hint,
+ * and low-luma auto-torch recommendation.
+ *
+ * Skips any unsupported capability cleanly without throwing.
+ *
+ * @param {MediaTrackCapabilities | Record<string, any> | null | undefined} capabilities
+ * @param {{
+ *   targetFps?: number,
+ *   targetExposureMs?: number,
+ *   exposureCompEv?: number,
+ *   meanLuma?: number | null,
+ *   lowLumaThreshold?: number,
+ * }} [opts]
+ */
+export function buildSweepCapturePlan(
+  capabilities,
+  {
+    targetFps = 30,
+    targetExposureMs = 2.0,
+    exposureCompEv = -0.5,
+    meanLuma = null,
+    lowLumaThreshold = 70,
+  } = {}
+) {
+  const caps = capabilities && typeof capabilities === 'object' ? capabilities : {};
+  const skipped = [];
+
+  // 1. Frame rate (target 30 fps)
+  let frameRate = null;
+  let frameRateConstraint = null;
+  if (isRangeCap(caps.frameRate)) {
+    const fpsCap = caps.frameRate;
+    const clampedFps = snapToCapability(targetFps, fpsCap, false);
+    frameRate = clampedFps;
+    frameRateConstraint = { ideal: clampedFps, min: clampedFps };
+  } else {
+    skipped.push('frameRate');
+  }
+
+  // 2. Manual short-shutter exposure (<= targetExposureMs, default 2.0 ms)
+  const expModes = Array.isArray(caps.exposureMode) ? caps.exposureMode : [];
+  const hasManualMode = expModes.includes('manual');
+  const expCap = isRangeCap(caps.exposureTime) ? caps.exposureTime : null;
+  const manualExposureSupported = Boolean(hasManualMode && expCap);
+
+  let exposureMode = null;
+  let exposureTime = null;
+  let exposureTimeUnit = null;
+  let exposureTimeMs = null;
+  let exposureTimeSec = null;
+
+  if (manualExposureSupported) {
+    exposureMode = 'manual';
+    const maxVal = typeof expCap.max === 'number' ? expCap.max : 1000;
+    let targetUnits;
+    let unitToMs;
+    if (maxVal >= 100) {
+      // Chrome / W3C Image Capture reports exposureTime in 100-microsecond units (10 = 1 ms)
+      exposureTimeUnit = '100us';
+      targetUnits = targetExposureMs * 10;
+      unitToMs = 0.1;
+    } else if (maxVal > 1) {
+      exposureTimeUnit = 'ms';
+      targetUnits = targetExposureMs;
+      unitToMs = 1;
+    } else {
+      exposureTimeUnit = 's';
+      targetUnits = targetExposureMs / 1000;
+      unitToMs = 1000;
+    }
+    exposureTime = snapToCapability(targetUnits, expCap, true);
+    exposureTimeMs = Math.round(exposureTime * unitToMs * 1e6) / 1e6;
+    exposureTimeSec = Math.round((exposureTimeMs / 1000) * 1e9) / 1e9;
+  } else {
+    if (!hasManualMode) skipped.push('exposureMode');
+    if (!expCap) skipped.push('exposureTime');
+  }
+
+  // 3. ISO compensation (75% of ISO range to offset short shutter)
+  const isoCap = isRangeCap(caps.iso) ? caps.iso : null;
+  let iso = null;
+  if (manualExposureSupported && isoCap && typeof isoCap.min === 'number' && typeof isoCap.max === 'number') {
+    const rawIso = Math.round(isoCap.min + (isoCap.max - isoCap.min) * 0.75);
+    iso = snapToCapability(rawIso, isoCap, false);
+  } else {
+    skipped.push('iso');
+  }
+
+  // 4. Negative EV compensation hint
+  const compCap = isRangeCap(caps.exposureCompensation) ? caps.exposureCompensation : null;
+  let exposureCompensation = null;
+  let exposureCompensationConstraint = null;
+  if (compCap) {
+    exposureCompensation = snapToCapability(exposureCompEv, compCap, false);
+    exposureCompensationConstraint = { advanced: [{ exposureCompensation }] };
+  } else {
+    skipped.push('exposureCompensation');
+  }
+
+  // 5. Auto-torch recommendation when meanLuma is below threshold
+  const torchSupported = caps.torch === true;
+  const hasMeanLuma = meanLuma !== null && meanLuma !== undefined && Number.isFinite(meanLuma);
+  const recommendTorch = Boolean(torchSupported && hasMeanLuma && meanLuma < lowLumaThreshold);
+  if (!torchSupported) {
+    skipped.push('torch');
+  }
+
+  const manualModeConstraint = manualExposureSupported
+    ? { advanced: [{ exposureMode: 'manual' }] }
+    : null;
+  let manualExposureConstraint = null;
+  if (manualExposureSupported) {
+    const adv = { exposureTime };
+    if (iso !== null) adv.iso = iso;
+    manualExposureConstraint = { advanced: [adv] };
+  }
+  const torchConstraint = recommendTorch
+    ? { advanced: [{ torch: true }] }
+    : null;
+
+  return {
+    supported: {
+      frameRate: frameRate !== null,
+      manualExposure: manualExposureSupported,
+      iso: iso !== null,
+      exposureCompensation: exposureCompensation !== null,
+      torch: torchSupported,
+    },
+    skipped,
+    frameRate,
+    exposureMode,
+    exposureTime,
+    exposureTimeUnit,
+    exposureTimeMs,
+    exposureTimeSec,
+    iso,
+    exposureCompensation,
+    recommendTorch,
+    meanLuma: hasMeanLuma ? meanLuma : null,
+    lowLumaThreshold,
+    constraints: {
+      frameRate: frameRateConstraint,
+      manualMode: manualModeConstraint,
+      manualExposure: manualExposureConstraint,
+      exposureCompensation: exposureCompensationConstraint,
+      torch: torchConstraint,
+    },
+  };
+}
