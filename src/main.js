@@ -1461,7 +1461,7 @@ function dispatchStaticImage(img, label, pathLabel, sourceTag, gtBbox = null) {
   els.hudFocus.textContent = 'static';
 
   const worker = ensureWorker();
-  worker.postMessage({ type: 'init', width, height });
+  worker.postMessage({ type: 'init', width, height, flags: toWorkerMask() });
 
   lastTransferredWasWebCodecs = false;
   app.workerBusy = true;
@@ -1470,6 +1470,7 @@ function dispatchStaticImage(img, label, pathLabel, sourceTag, gtBbox = null) {
     {
       type: 'frame',
       frameId: ++app.frameId,
+      flags: toWorkerMask(),
       width,
       height,
       byteOffset: 0,
@@ -1559,7 +1560,7 @@ async function runNextUboatGrid() {
     els.hudFocus.textContent = 'synthetic';
 
     const worker = ensureWorker();
-    worker.postMessage({ type: 'init', width: fx.width, height: fx.height });
+    worker.postMessage({ type: 'init', width: fx.width, height: fx.height, flags: toWorkerMask() });
 
     const copy = new Uint8Array(fx.luma);
     lastTransferredWasWebCodecs = false;
@@ -1569,6 +1570,7 @@ async function runNextUboatGrid() {
       {
         type: 'frame',
         frameId: ++app.frameId,
+        flags: toWorkerMask(),
         width: fx.width,
         height: fx.height,
         byteOffset: 0,
@@ -1607,7 +1609,7 @@ async function runNextSynthetic() {
     els.hudFocus.textContent = 'synthetic';
 
     const worker = ensureWorker();
-    worker.postMessage({ type: 'init', width: fx.width, height: fx.height });
+    worker.postMessage({ type: 'init', width: fx.width, height: fx.height, flags: toWorkerMask() });
 
     const copy = new Uint8Array(fx.luma);
     lastTransferredWasWebCodecs = false;
@@ -1617,6 +1619,7 @@ async function runNextSynthetic() {
       {
         type: 'frame',
         frameId: ++app.frameId,
+        flags: toWorkerMask(),
         width: fx.width,
         height: fx.height,
         byteOffset: 0,
@@ -1892,6 +1895,7 @@ els.btnDebug.addEventListener('click', () => {
         {
           type: 'frame',
           frameId: ++app.frameId,
+          flags: toWorkerMask(),
           width: app.frameWidth,
           height: app.frameHeight,
           byteOffset: 0,
