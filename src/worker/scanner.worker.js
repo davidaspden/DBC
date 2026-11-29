@@ -18,6 +18,7 @@ import {
   estimateRoi,
   selectRoiCluster,
   shouldRejectClusterEarly,
+  rankRoiClusters,
   MAX_ROI_CLUSTERS,
 } from './roi.js';
 import {
@@ -27,6 +28,7 @@ import {
   FLAG_DECODE_ANCHOR,
   FLAG_FLOW_TENSOR_TILES,
   FLAG_EARLY_REJECT,
+  FLAG_ROI_RANK,
 } from './flagbits.js';
 import {
   createScanlineState,
@@ -64,6 +66,9 @@ export function createPipelineState(width = 1280, height = 720) {
     cropDeltaX: 0,
     cropDeltaY: 0,
     earlyRejectedClusters: 0,
+    rankBudgetMs: 20,
+    rankBudgetStopped: 0,
+    clustersDecoded: 0,
     roi,
     scanline: createScanlineState(),
     consensus: createConsensusState(),
@@ -182,8 +187,9 @@ function storeUniqueFrameDetection(state, result) {
  * Executes Stages 1–5 (single-barcode fast early-exit mode) with zero heap allocations.
  */
 export function processFrame(luma, width, height, state, result, measureStages = false) {
-  const t0 = measureStages ? performance.now() : 0;
   const activeFlags = state.flags | 0;
+  const roiRankOn = (activeFlags & FLAG_ROI_RANK) !== 0;
+  const t0 = (measureStages || roiRankOn) ? performance.now() : 0;
   state.scanline.flags = activeFlags;
   state.scanline.linesEvaluated = 0;
   state.scanline.linesRejectedEarly = 0;
@@ -192,6 +198,8 @@ export function processFrame(luma, width, height, state, result, measureStages =
   state.roi.flags = activeFlags;
   state.earlyRejectedClusters = 0;
   state.roi.earlyRejectedClusters = 0;
+  state.rankBudgetStopped = 0;
+  state.clustersDecoded = 0;
 
   const hasRoi = estimateRoi(luma, width, height, state.roi, result);
   if ((activeFlags & FLAG_FLOW_ON) !== 0) {
@@ -226,13 +234,24 @@ export function processFrame(luma, width, height, state, result, measureStages =
   if (hasRoi === 1) {
     const kCount = state.roi.clusterCount | 0;
     const earlyRejectOn = (activeFlags & FLAG_EARLY_REJECT) !== 0;
-    for (let c = 0; c < kCount; c++) {
+    if (roiRankOn) {
+      rankRoiClusters(state.roi);
+    }
+    const order = state.roi.clusterOrder;
+    const budgetMs = state.rankBudgetMs;
+    for (let i = 0; i < kCount; i++) {
+      const c = roiRankOn ? order[i] : i;
       if (earlyRejectOn && shouldRejectClusterEarly(state.roi, c) === 1) {
         state.earlyRejectedClusters = (state.earlyRejectedClusters + 1) | 0;
         state.roi.earlyRejectedClusters = state.earlyRejectedClusters;
         continue;
       }
+      if (roiRankOn && state.clustersDecoded > 0 && (performance.now() - t0) >= budgetMs) {
+        state.rankBudgetStopped = 1;
+        break;
+      }
       selectRoiCluster(state.roi, c, result);
+      state.clustersDecoded = (state.clustersDecoded + 1) | 0;
       decoded = runScanlineConsensus(
         luma,
         width,
@@ -244,7 +263,7 @@ export function processFrame(luma, width, height, state, result, measureStages =
       );
       if (decoded === 1) break;
     }
-    if (decoded === 0) {
+    if (decoded === 0 && state.rankBudgetStopped === 0) {
       decoded = runScanlineConsensus(
         luma,
         width,
@@ -345,9 +364,10 @@ function collectMultiConsensusSlots(state, result, width, height) {
  * @returns {number} Number of distinct Code 128 barcodes decoded in this frame (`state.detCount`)
  */
 export function processFrameMulti(luma, width, height, state, result, measureStages = false) {
-  const t0 = measureStages ? performance.now() : 0;
-  state.detCount = 0;
   const activeFlags = state.flags | 0;
+  const roiRankOn = (activeFlags & FLAG_ROI_RANK) !== 0;
+  const t0 = (measureStages || roiRankOn) ? performance.now() : 0;
+  state.detCount = 0;
   state.scanline.flags = activeFlags;
   state.scanline.linesEvaluated = 0;
   state.scanline.linesRejectedEarly = 0;
@@ -356,6 +376,8 @@ export function processFrameMulti(luma, width, height, state, result, measureSta
   state.roi.flags = activeFlags;
   state.earlyRejectedClusters = 0;
   state.roi.earlyRejectedClusters = 0;
+  state.rankBudgetStopped = 0;
+  state.clustersDecoded = 0;
 
   // W10 (flagged `verticalMode`): try 11-line vertical plan BEFORE estimateRoi (skips t_roi on decode!)
   const useVertFast = (activeFlags & FLAG_VERTICAL_MODE) !== 0 && (state.scanline.mode | 0) === 1;
@@ -440,17 +462,28 @@ export function processFrameMulti(luma, width, height, state, result, measureSta
   if (hasRoi === 1) {
     const kCount = state.roi.clusterCount | 0;
     const earlyRejectOn = (activeFlags & FLAG_EARLY_REJECT) !== 0;
-    for (let c = 0; c < kCount; c++) {
+    if (roiRankOn) {
+      rankRoiClusters(state.roi);
+    }
+    const order = state.roi.clusterOrder;
+    const budgetMs = state.rankBudgetMs;
+    for (let i = 0; i < kCount; i++) {
+      const c = roiRankOn ? order[i] : i;
       if (earlyRejectOn && shouldRejectClusterEarly(state.roi, c) === 1) {
         state.earlyRejectedClusters = (state.earlyRejectedClusters + 1) | 0;
         state.roi.earlyRejectedClusters = state.earlyRejectedClusters;
         continue;
+      }
+      if (roiRankOn && state.clustersDecoded > 0 && (performance.now() - t0) >= budgetMs) {
+        state.rankBudgetStopped = 1;
+        break;
       }
       selectRoiCluster(state.roi, c, result);
       // W10: in verticalMode, reject non-vertical clusters outside 90 +/- 25 deg
       if (useVertFast && (result.thetaDeg < 65 || result.thetaDeg > 115)) {
         continue;
       }
+      state.clustersDecoded = (state.clustersDecoded + 1) | 0;
       result.detected = 0;
       result.payloadLen = 0;
       result.symbolCount = 0;
@@ -471,7 +504,7 @@ export function processFrameMulti(luma, width, height, state, result, measureSta
     }
 
     // Center-strip fallback fan ONLY if none of the Top-K RoI clusters decoded
-    if (state.detCount === 0) {
+    if (state.detCount === 0 && state.rankBudgetStopped === 0) {
       result.detected = 0;
       result.payloadLen = 0;
       result.symbolCount = 0;

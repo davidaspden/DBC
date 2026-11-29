@@ -24,10 +24,15 @@ const BLOCK_SIZE = 1 << BLOCK_SHIFT;
 const RAD_TO_DEG = 180 / Math.PI;
 const DEG_TO_RAD = Math.PI / 180;
 
-import { FLAG_ROI_SMALL_CODES, FLAG_ROI_MULTISCALE, FLAG_EARLY_REJECT } from './flagbits.js';
+import {
+  FLAG_ROI_SMALL_CODES,
+  FLAG_ROI_MULTISCALE,
+  FLAG_EARLY_REJECT,
+  FLAG_ROI_RANK,
+} from './flagbits.js';
 
 export const MAX_ROI_CLUSTERS = 24;
-export { FLAG_ROI_SMALL_CODES, FLAG_ROI_MULTISCALE, FLAG_EARLY_REJECT };
+export { FLAG_ROI_SMALL_CODES, FLAG_ROI_MULTISCALE, FLAG_EARLY_REJECT, FLAG_ROI_RANK };
 
 /**
  * Default RoI confidence threshold separating real barcode clusters from background clutter.
@@ -96,6 +101,7 @@ function createRoiSubState(width, height, dsShift, cropX0, cropY0, minClusterBlo
     // Pre-allocated Top-K candidate cluster table (sorted descending by rank score)
     clusterCount: 0,
     clusterRankScore: new Float32Array(MAX_ROI_CLUSTERS),
+    clusterOrder: new Int32Array(MAX_ROI_CLUSTERS),
     clusterX: new Int32Array(MAX_ROI_CLUSTERS),
     clusterY: new Int32Array(MAX_ROI_CLUSTERS),
     clusterW: new Int32Array(MAX_ROI_CLUSTERS),
@@ -547,6 +553,99 @@ export function shouldRejectClusterEarly(roiState, clusterIdx) {
   if (endGradNeg > qzLimit && endGradPos > qzLimit) return 1;
 
   return 0;
+}
+
+/**
+ * P9 (`roiRank`): Scores each candidate cluster in `roiState` by
+ * `contrast (luma range) * sharpness (mean gradient steepness along theta)` in
+ * `roiState.downsampled`, writes scores into `roiState.clusterRankScore`, and
+ * insertion-sorts `roiState.clusterOrder[0..clusterCount-1]` descending in-place.
+ * Strictly zero heap allocations.
+ *
+ * @returns {number} Number of ranked clusters (`roiState.clusterCount`).
+ */
+export function rankRoiClusters(roiState) {
+  const kCount = roiState.clusterCount | 0;
+  if (kCount <= 0) return 0;
+
+  const img = roiState.downsampled;
+  const dsW = roiState.dsW | 0;
+  const dsH = roiState.dsH | 0;
+  const maxX = (dsW - 1) | 0;
+  const maxY = (dsH - 1) | 0;
+  const invScale = 1.0 / (1 << (roiState.dsShift | 0));
+
+  const scores = roiState.clusterRankScore;
+  const order = roiState.clusterOrder;
+
+  for (let c = 0; c < kCount; c++) {
+    order[c] = c;
+    const cxDs = roiState.clusterCenterX[c] * invScale;
+    const cyDs = roiState.clusterCenterY[c] * invScale;
+    const halfSpanDs = roiState.clusterMajorLen[c] * 0.5 * invScale;
+    const minorOffDs = roiState.clusterMinorLen[c] * 0.22 * invScale;
+    const rad = roiState.clusterThetaDeg[c] * DEG_TO_RAD;
+    const cosT = Math.cos(rad);
+    const sinT = Math.sin(rad);
+    const perpX = -sinT;
+    const perpY = cosT;
+
+    const intHalf = Math.max(3, Math.floor(halfSpanDs * 0.78)) | 0;
+    const totalSteps = (intHalf << 1) | 0;
+    const stepXQ16 = Math.round(cosT * 65536) | 0;
+    const stepYQ16 = Math.round(sinT * 65536) | 0;
+
+    let minVal = 255;
+    let maxVal = 0;
+    let sumAbsGrad = 0;
+    let nDiffs = 0;
+
+    // Sample 3 parallel lines (-minorOff, 0, +minorOff) along theta in downsampled luma
+    for (let line = -1; line <= 1; line++) {
+      const off = line * minorOffDs;
+      let xQ16 = Math.round((cxDs + perpX * off - cosT * intHalf) * 65536) | 0;
+      let yQ16 = Math.round((cyDs + perpY * off - sinT * intHalf) * 65536) | 0;
+      let prevVal = -1;
+
+      for (let i = 0; i <= totalSteps; i++) {
+        const ix = xQ16 >> 16;
+        const iy = yQ16 >> 16;
+        xQ16 = (xQ16 + stepXQ16) | 0;
+        yQ16 = (yQ16 + stepYQ16) | 0;
+        if (ix < 0 || ix > maxX || iy < 0 || iy > maxY) {
+          prevVal = -1;
+          continue;
+        }
+        const val = img[(Math.imul(iy, dsW) + ix) | 0];
+        if (val < minVal) minVal = val;
+        if (val > maxVal) maxVal = val;
+        if (prevVal >= 0) {
+          const diff = (val - prevVal) | 0;
+          sumAbsGrad = (sumAbsGrad + (diff < 0 ? -diff : diff)) | 0;
+          nDiffs++;
+        }
+        prevVal = val;
+      }
+    }
+
+    const contrast = maxVal > minVal ? (maxVal - minVal) : 0;
+    const sharpness = nDiffs > 0 ? (sumAbsGrad / nDiffs) : 0;
+    scores[c] = contrast * sharpness;
+  }
+
+  // In-place insertion sort of `clusterOrder[0..kCount-1]` descending by `scores[idx]`
+  for (let i = 1; i < kCount; i++) {
+    const idx = order[i];
+    const sc = scores[idx];
+    let j = i - 1;
+    while (j >= 0 && scores[order[j]] < sc) {
+      order[j + 1] = order[j];
+      j--;
+    }
+    order[j + 1] = idx;
+  }
+
+  return kCount;
 }
 
 /**
