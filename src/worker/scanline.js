@@ -47,6 +47,7 @@ import {
   FLAG_MODULE_EST,
   FLAG_BLUR_EDGES,
   FLAG_MATCH_FILTER,
+  FLAG_TILT_SCALE,
 } from './flagbits.js';
 import { computeCode128Modules } from '../array/config.js';
 import { findTsxCribModuleWidthQ8 } from './decoders/code128.js';
@@ -69,6 +70,7 @@ export {
   FLAG_MODULE_EST,
   FLAG_BLUR_EDGES,
   FLAG_MATCH_FILTER,
+  FLAG_TILT_SCALE,
 };
 
 // ============================================================================
@@ -193,6 +195,12 @@ export function createScanlineState() {
     flags: 0,
     blurPx: 0,
 
+    // P16 (`tiltScale`): pitch foreshortening & optional perspective step modulation (zero allocation)
+    tiltPitchRad: 0,
+    tiltCosQ8: 256,
+    tiltPerspSlopeQ8: 0,
+    activeStepScaleQ8: 256,
+
     // Generated scanline descriptors in 16.16 fixed-point integers (zero float boxing!)
     lineCount: 0,
     lineStartXQ16: new Int32Array(MAX_SCANLINES),
@@ -266,6 +274,28 @@ export function createScanlineState() {
 }
 
 /**
+ * P16 (`tiltScale`): Sets the current camera pitch (radians) and optional perspective step
+ * slope (Q8) on `state`. Clamps `cos(pitchRad)` in Q8 to `[90, 256]` (pure scalar writes,
+ * zero heap allocations).
+ *
+ * @returns {number} Clamped `tiltCosQ8` in `[90, 256]`
+ */
+export function setScanlineTiltPitch(state, pitchRad = 0, perspSlopeQ8 = 0) {
+  const p = Number.isFinite(pitchRad) ? pitchRad : 0;
+  state.tiltPitchRad = p;
+  let cosQ8 = Math.round(Math.abs(Math.cos(p)) * 256.0) | 0;
+  if (cosQ8 < 90) cosQ8 = 90;
+  else if (cosQ8 > 256) cosQ8 = 256;
+  state.tiltCosQ8 = cosQ8;
+
+  let slope = Number.isFinite(perspSlopeQ8) ? (Math.round(perspSlopeQ8) | 0) : 0;
+  if (slope < -128) slope = -128;
+  else if (slope > 128) slope = 128;
+  state.tiltPerspSlopeQ8 = slope;
+  return cosQ8;
+}
+
+/**
  * Generates oriented scanline descriptors for Stage 2 directly in 16.16 fixed-point Int32s
  * (inlined clipping avoids passing floats across function boundaries -> zero HeapNumbers).
  *
@@ -277,6 +307,7 @@ export function buildScanlinePlan(width, height, result, hasRoi, state, numLines
   const lineStepXQ16 = state.lineStepXQ16;
   const lineStepYQ16 = state.lineStepYQ16;
   const lineLength = state.lineLength;
+  state.activeStepScaleQ8 = 256;
 
   const minX = 1.0;
   const maxX = width - 2.001;
@@ -291,8 +322,8 @@ export function buildScanlinePlan(width, height, result, hasRoi, state, numLines
     const uy = Math.sin(rad);
     const perpX = -uy;
     const perpY = ux;
-    const stepXQ16 = Math.round(ux * 65536.0) | 0;
-    const stepYQ16 = Math.round(uy * 65536.0) | 0;
+    let stepXQ16 = Math.round(ux * 65536.0) | 0;
+    let stepYQ16 = Math.round(uy * 65536.0) | 0;
 
     const baseCx = result.roiCenterX;
     const baseCy = result.roiCenterY;
@@ -302,7 +333,41 @@ export function buildScanlinePlan(width, height, result, hasRoi, state, numLines
     if (halfMajor > 1100.0) halfMajor = 1100.0;
 
     let halfMinor = result.roiMinorLen * 0.39;
-    if (halfMinor < 20.0) halfMinor = 20.0;
+    let minHalfMinor = 20.0;
+    let stepScaleQ8 = 256;
+
+    // P16 (`tiltScale`): When pitched downward/upward, vertical wall components foreshorten by cos(pitch).
+    // - Horizontal labels (uy ≈ 0, perpY ≈ 1): bar height (minor axis) foreshortens -> compress halfMinor
+    //   so outer scanlines stay inside the bars instead of overshooting into white margins.
+    // - Vertical/oblique labels (|uy| > 0): bar modules along the scan axis foreshorten -> sub-pixel
+    //   oversample by majorScaleQ8 (clamped to [128, 256]) when majorScaleQ8 < 230 so narrow foreshortened
+    //   1-module bars (~1.0-1.4 px/mod) avoid Nyquist merging in the 1D derivative extractor.
+    if ((state.flags & FLAG_TILT_SCALE) !== 0 && (state.tiltCosQ8 | 0) < 256) {
+      const cosQ8 = state.tiltCosQ8 | 0;
+      const uy2Q8 = Math.round(uy * uy * 256.0) | 0;
+      const ux2Q8 = (256 - uy2Q8) | 0;
+      const majorScaleQ8 = (256 - ((Math.imul(256 - cosQ8, uy2Q8) + 128) >> 8)) | 0;
+      const minorScaleQ8 = (256 - ((Math.imul(256 - cosQ8, ux2Q8) + 128) >> 8)) | 0;
+
+      if (minorScaleQ8 < 256) {
+        halfMinor = halfMinor * (minorScaleQ8 / 256.0);
+        minHalfMinor = 20.0 * (minorScaleQ8 / 256.0);
+        if (minHalfMinor < 8.0) minHalfMinor = 8.0;
+      }
+
+      if (majorScaleQ8 < 230) {
+        // Exact 0.5 px (Q8 = 128) sub-pixel oversampling preserves integer-pixel peak contrast
+        // on even samples while doubling Nyquist headroom for cos(pitch)-foreshortened bars.
+        stepScaleQ8 = 128;
+        stepXQ16 = stepXQ16 >> 1;
+        stepYQ16 = stepYQ16 >> 1;
+        const maxHalfForBuf = ((MAX_SCANLINE_LEN - 4) * stepScaleQ8) / 512.0;
+        if (halfMajor > maxHalfForBuf) halfMajor = maxHalfForBuf;
+        state.activeStepScaleQ8 = stepScaleQ8;
+      }
+    }
+
+    if (halfMinor < minHalfMinor) halfMinor = minHalfMinor;
     if (halfMinor > 260.0) halfMinor = 260.0;
 
     const halfIdx = (n - 1) >> 1;
@@ -347,7 +412,9 @@ export function buildScanlinePlan(width, height, result, hasRoi, state, numLines
       }
 
       if (tMax <= tMin) continue;
-      let len = ((tMax - tMin) | 0) + 1;
+      let len = stepScaleQ8 < 256
+        ? ((((tMax - tMin) * 256.0) / stepScaleQ8) | 0) + 1
+        : (((tMax - tMin) | 0) + 1);
       if (len < 64) continue;
       if (len > MAX_SCANLINE_LEN) len = MAX_SCANLINE_LEN;
 
@@ -569,6 +636,49 @@ export function sampleScanlineLuma(luma, width, state, lineIdx) {
       dst[(dstBase + i) | 0] = v;
     }
     dst[(dstBase + last) | 0] = scratch[last];
+    return len;
+  }
+
+  const perspSlopeQ8 = (state.flags & FLAG_TILT_SCALE) !== 0 ? (state.tiltPerspSlopeQ8 | 0) : 0;
+  if (perspSlopeQ8 !== 0 && len >= 3 && (state.flags & FLAG_SCAN_SMOOTH) === 0) {
+    // P16 (`tiltScale`): Optional linear perspective step modulation in pure Q16 int32 math.
+    // Preserves start and end endpoints while shifting sample density to counter tilt perspective.
+    const h = (luma.length / w) | 0;
+    const maxX = (w - 2) | 0;
+    const maxY = (h - 2) | 0;
+    const deltaStepX = (Math.imul(stepX, perspSlopeQ8) >> 8) | 0;
+    const deltaStepY = (Math.imul(stepY, perspSlopeQ8) >> 8) | 0;
+    const ddx = (deltaStepX / len) | 0;
+    const ddy = (deltaStepY / len) | 0;
+    const halfLen = (len - 1) >> 1;
+    let curStepX = (stepX - Math.imul(ddx, halfLen)) | 0;
+    let curStepY = (stepY - Math.imul(ddy, halfLen)) | 0;
+
+    for (let i = 0; i < len; i++) {
+      let sx = fx;
+      let sy = fy;
+      let ix = sx >> 16;
+      let iy = sy >> 16;
+      if (ix < 0) { ix = 0; sx = 0; } else if (ix > maxX) { ix = maxX; sx = maxX << 16; }
+      if (iy < 0) { iy = 0; sy = 0; } else if (iy > maxY) { iy = maxY; sy = maxY << 16; }
+      const wx = (sx >> 8) & 255;
+      const wy = (sy >> 8) & 255;
+      const iwx = (256 - wx) | 0;
+      const iwy = (256 - wy) | 0;
+
+      const row0 = (Math.imul(iy, w) + ix) | 0;
+      const row1 = (row0 + w) | 0;
+
+      const top = (Math.imul(luma[row0], iwx) + Math.imul(luma[row0 + 1], wx)) | 0;
+      const bot = (Math.imul(luma[row1], iwx) + Math.imul(luma[row1 + 1], wx)) | 0;
+      dst[(dstBase + i) | 0] = (Math.imul(top, iwy) + Math.imul(bot, wy) + 32768) >> 16;
+
+      fx = (fx + curStepX) | 0;
+      fy = (fy + curStepY) | 0;
+      curStepX = (curStepX + ddx) | 0;
+      curStepY = (curStepY + ddy) | 0;
+    }
+
     return len;
   }
 
@@ -1240,7 +1350,14 @@ export function updateDerivedModuleRangeQ8(scanLen, state, isMergedCluster = 0) 
   const sLen = scanLen | 0;
   const userExp = state.expectedModules | 0;
   const expMods = userExp > 0 ? userExp : DEFAULT_EXPECTED_MODULES;
-  const roiLen = state.roiMajorLen > 0 ? (state.roiMajorLen | 0) : 0;
+  let roiLen = state.roiMajorLen > 0 ? (state.roiMajorLen | 0) : 0;
+
+  const tiltOn = (state.flags & FLAG_TILT_SCALE) !== 0 && (state.tiltCosQ8 | 0) < 256;
+  const stepScaleQ8 = tiltOn ? (state.activeStepScaleQ8 | 0) : 256;
+  if (tiltOn && roiLen > 0 && stepScaleQ8 > 0 && stepScaleQ8 < 256) {
+    // Sub-pixel oversampling scales sample-space RoI span by 256 / stepScaleQ8
+    roiLen = (((roiLen << 8) + (stepScaleQ8 >> 1)) / stepScaleQ8) | 0;
+  }
 
   let minQ8 = 230; // ~0.90 px/mod Nyquist floor
   let maxQ8 = 1024;
@@ -1266,6 +1383,13 @@ export function updateDerivedModuleRangeQ8(scanLen, state, isMergedCluster = 0) 
     const nomMaxQ8 = ((sLen << 8) / maxBaseMods) | 0;
     maxQ8 = (nomMaxQ8 + (nomMaxQ8 >> 1)) | 0;
     if (maxQ8 < 1024) maxQ8 = 1024;
+  }
+
+  if (tiltOn && stepScaleQ8 >= 256) {
+    // No sub-pixel oversampling active (e.g. fallback fan or mild pitch): allow cos(pitch)-foreshortened floor
+    const cosQ8 = state.tiltCosQ8 | 0;
+    minQ8 = ((Math.imul(minQ8, cosQ8) + 128) >> 8) | 0;
+    if (minQ8 < 160) minQ8 = 160;
   }
 
   state.derivedMinModQ8 = minQ8;
