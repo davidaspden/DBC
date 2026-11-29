@@ -30,6 +30,7 @@ import {
   wallGradeClass,
   mountDebugPanel,
 } from '../src/ui/debug-panel.js';
+import { describeSimFlags } from '../src/sim/simflags.js';
 
 let passed = 0;
 function test(name, fn) {
@@ -265,6 +266,58 @@ test('mount: flag-tied live rows hide when the flag is off and appear when on', 
   panel.ui.wallSec.walk((n) => { if (n.className === 'dbg-flag-hint') hints.push(n.textContent); });
   assert.ok(hints.some((t) => t === 'North Star 1s · milestone 4s · floor 8s'), 'wall hint shows 1s/4s/8s tiers');
   assert.equal(byId.perf.hidden, true, 'hudStats still off so perf section stays hidden');
+});
+
+test('AT2: AR / Sim live section displays state text when snap.arWall.on = 1 and sim flags appear in AR / Sim group', () => {
+  const root = new FakeEl('div');
+  const toggled = [];
+  const panel = mountDebugPanel(root, {
+    document: fakeDoc,
+    describeSimFlags,
+    setSimFlag: (name, val) => { toggled.push([name, val]); },
+    showWall: true,
+  });
+
+  // Verify sim flags appear in the AR / Sim flag group
+  const flagGroups = [];
+  panel.ui.groupMounts.walk((n) => {
+    if (n.className === 'dbg-flag-group') flagGroups.push(n);
+  });
+  const arGroup = flagGroups.find((g) => {
+    let text = '';
+    g.walk((c) => { text += ` ${c.textContent}`; });
+    return text.includes('AR / Sim');
+  });
+  assert.ok(arGroup, 'AR / Sim flag group should be mounted when describeSimFlags is provided');
+  let arGroupText = '';
+  arGroup.walk((c) => { arGroupText += ` ${c.textContent}`; });
+  assert.ok(arGroupText.includes('arWall'), 'arWall sim flag should appear in AR / Sim group');
+  assert.ok(arGroupText.includes('arCompose'), 'arCompose sim flag should appear in AR / Sim group');
+
+  // Verify live AR / Sim section shows state text when snap.arWall.on = 1
+  const liveSecs = [];
+  panel.root.walk((n) => { if (n.attributes && n.attributes['data-live']) liveSecs.push(n); });
+  const arSec = liveSecs.find((n) => n.attributes['data-live'] === 'ar');
+  assert.ok(arSec, 'AR / Sim live section should exist');
+
+  const snap = {
+    arWall: { on: 1, state: 'COASTING' },
+    arCompose: { on: 1, composeMs: 3.25 },
+    wall: { visible: 1, rows: 4, cols: 4, states: new Uint8Array(16), sweepStartMs: -1, completeMs: -1, nowMs: 100 },
+  };
+  panel.updateLive(snap);
+  assert.equal(arSec.hidden, false, 'AR / Sim section must be visible when snap.arWall.on = 1');
+
+  let trackNode = null;
+  let composeNode = null;
+  arSec.walk((n) => {
+    if (n.id === 'dbg-live-track') trackNode = n;
+    if (n.id === 'dbg-live-compose') composeNode = n;
+  });
+  assert.ok(trackNode, 'track state readout node exists');
+  assert.equal(trackNode.textContent, 'COASTING');
+  assert.ok(composeNode, 'compose readout node exists');
+  assert.equal(composeNode.textContent, '3.25 ms');
 });
 
 console.log(`All ${passed} debug-panel tests passed.`);

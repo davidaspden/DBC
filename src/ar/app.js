@@ -16,8 +16,9 @@
  *  6. Render dots, projected label quads, and green worker detections via `mapFrameToScreen`.
  */
 
-import { SIM_STORAGE_KEY } from '../sim/simflags.js';
+import { SIM_STORAGE_KEY, describeSimFlags, setSimFlag } from '../sim/simflags.js';
 import { STORAGE_KEY as PRODUCT_FLAGS_STORAGE_KEY } from '../flags.js';
+import { mountDebugPanel, CELL_EMPTY, CELL_READ } from '../ui/debug-panel.js';
 import {
   startCamera,
   stopCamera,
@@ -187,6 +188,55 @@ export function bootArPage() {
   const btnResetLayout = document.getElementById('btn-reset-layout');
   const btnExportLayout = document.getElementById('btn-export-layout');
   const inpImportLayout = document.getElementById('inp-import-layout');
+
+  // Shared debug panel (AT2) — pre-allocated snapshot reused on throttled HUD tick
+  const DEBUG_UI_INTERVAL_MS = 200;
+  const debugPanelWrap = document.getElementById('debug-panel-wrap');
+  const debugPanelRoot = document.getElementById('debug-panel-root');
+  const wallCellStates = new Uint8Array(64);
+  const payloadToCellIdx = new Map();
+  let wallSweepStartMs = -1;
+  let wallCompleteMs = -1;
+  let lastDebugUiMs = -DEBUG_UI_INTERVAL_MS;
+  const debugSnap = {
+    decodeAnchor: { on: 0, errX: 0, errY: 0, errPx: 0 },
+    blurGate: { on: 0, modules: 0, dps: 0, warn: 0, skip: 0 },
+    cropFollow: { on: 0, x: 0, y: 0, w: 0, h: 0, srcW: 0, srcH: 0 },
+    hudStats: { on: 0, p95: 0, lockMs: 0, ppm: 0, speed: '', zoom: '', exp: '' },
+    arWall: { on: 1, state: 'LOST' },
+    arCompose: { on: 0, composeMs: 0 },
+    wall: {
+      visible: 1,
+      rows: 4,
+      cols: 4,
+      states: wallCellStates,
+      sweepStartMs: -1,
+      completeMs: -1,
+      nowMs: 0,
+    },
+  };
+  const debugPanel = debugPanelRoot
+    ? mountDebugPanel(debugPanelRoot, {
+        document,
+        describeSimFlags,
+        setSimFlag,
+        showWall: true,
+      })
+    : null;
+
+  function resetWallMatrix(scene) {
+    wallCellStates.fill(CELL_EMPTY);
+    wallSweepStartMs = -1;
+    wallCompleteMs = -1;
+    payloadToCellIdx.clear();
+    if (scene && Array.isArray(scene.cells)) {
+      for (let i = 0; i < scene.cells.length && i < wallCellStates.length; i++) {
+        if (scene.cells[i] && scene.cells[i].payload) {
+          payloadToCellIdx.set(scene.cells[i].payload, i);
+        }
+      }
+    }
+  }
 
   const activeSimNames = Object.keys(liveCfg.simFlags).filter((k) => liveCfg.simFlags[k]);
   const activeProdNames = Object.keys(liveCfg.productFlags).filter((k) => liveCfg.productFlags[k]);
@@ -444,6 +494,7 @@ export function bootArPage() {
         arrayFlags: extractArrayMapperFlags(liveCfg.productFlags),
         startOrientation: selStartOrient ? selStartOrient.value : 'upright',
       });
+      resetWallMatrix(state.arPipeline.scene);
     }
   }
 
@@ -477,6 +528,26 @@ export function bootArPage() {
       state.lastWorkerDets = Array.isArray(msg.detections) ? msg.detections : [];
       if (state.lastWorkerDets.length > 0 && state.lastWorkerDets[0].payload) {
         state.lastPayload = state.lastWorkerDets[0].payload;
+      }
+      if (state.lastWorkerDets.length > 0) {
+        const nowMs = performance.now();
+        const totalCells = state.arPipeline ? (state.arPipeline.scene.rows * state.arPipeline.scene.cols) : 0;
+        for (let i = 0; i < state.lastWorkerDets.length; i++) {
+          const p = state.lastWorkerDets[i] && state.lastWorkerDets[i].payload;
+          if (!p) continue;
+          const idx = payloadToCellIdx.get(p);
+          if (idx !== undefined && idx < wallCellStates.length) {
+            if (wallSweepStartMs < 0) wallSweepStartMs = nowMs;
+            wallCellStates[idx] = CELL_READ;
+          }
+        }
+        if (totalCells > 0 && wallCompleteMs < 0 && wallSweepStartMs >= 0) {
+          let readCount = 0;
+          for (let i = 0; i < totalCells && i < wallCellStates.length; i++) {
+            if (wallCellStates[i] === CELL_READ) readCount++;
+          }
+          if (readCount >= totalCells) wallCompleteMs = nowMs;
+        }
       }
       if (state.liveScorer && state.pendingScoreMeta) {
         const pm = state.pendingScoreMeta;
@@ -915,6 +986,40 @@ export function bootArPage() {
     }
   }
 
+  function maybeUpdateDebugPanel(now) {
+    if (!debugPanel) return;
+    if (debugPanelWrap && debugPanelWrap.open === false) return;
+    if (now - lastDebugUiMs < DEBUG_UI_INTERVAL_MS) return;
+    lastDebugUiMs = now;
+
+    const step = state.lastArStep;
+    const tr = step ? step.tracker : null;
+    const status = tr ? tr.state : TRACK_LOST;
+
+    debugSnap.arWall.on = 1;
+    debugSnap.arWall.state = TRACK_STATE_NAMES[status] || 'LOST';
+    debugSnap.arCompose.on = state.composeOn ? 1 : 0;
+    debugSnap.arCompose.composeMs = step ? (step.composeMs || 0) : 0;
+
+    const scene = state.arPipeline ? state.arPipeline.scene : null;
+    const rows = scene ? scene.rows : ((currentLayout.config.rows | 0) || 4);
+    const cols = scene ? scene.cols : ((currentLayout.config.cols | 0) || 4);
+    const liveSnap = state.liveScorer ? state.liveScorer.getSnapshot() : null;
+    if (liveSnap && liveSnap.decodedCount > 0 && wallSweepStartMs < 0) {
+      wallSweepStartMs = now;
+    }
+
+    debugSnap.wall.visible = 1;
+    debugSnap.wall.rows = rows;
+    debugSnap.wall.cols = cols;
+    debugSnap.wall.states = wallCellStates;
+    debugSnap.wall.sweepStartMs = wallSweepStartMs;
+    debugSnap.wall.completeMs = wallCompleteMs;
+    debugSnap.wall.nowMs = now;
+
+    debugPanel.updateLive(debugSnap);
+  }
+
   function uiLoop() {
     if (!state.running) return;
     const fps = fpsMeter.getFps();
@@ -966,6 +1071,7 @@ export function bootArPage() {
     }
 
     renderScoringPanel();
+    maybeUpdateDebugPanel(performance.now());
     drawCameraOverlay();
     state.rafUiId = requestAnimationFrame(uiLoop);
   }
@@ -1118,6 +1224,7 @@ export function bootArPage() {
         state.liveScorer.setStartOrientation(mode);
         renderScoringPanel();
       }
+      resetWallMatrix(state.arPipeline ? state.arPipeline.scene : null);
       if (liveCfg.productFlags.orientLock && typeof screen !== 'undefined' && screen.orientation && typeof screen.orientation.lock === 'function') {
         screen.orientation.lock('portrait-primary').catch(() => {});
       }
@@ -1131,6 +1238,7 @@ export function bootArPage() {
         state.liveScorer.reset({ startOrientation: selStartOrient ? selStartOrient.value : 'upright' });
         renderScoringPanel();
       }
+      resetWallMatrix(state.arPipeline ? state.arPipeline.scene : null);
       setStatus('Live scoring panel reset.');
     });
   }
@@ -1270,5 +1378,6 @@ export function bootArPage() {
   syncToggleButtons();
   populateEditorFromLayout(currentLayout);
   updateBudgetHint();
+  maybeUpdateDebugPanel(performance.now());
   setStatus('Ready. Tap "Start Camera & Sensors" to run live AR tracking & compositing.');
 }
