@@ -14,7 +14,15 @@ import {
 } from '../src/array/orient.js';
 import { createPanArrayMapper } from '../src/array/pan-mapper.js';
 import { classifyHold, solveAxisRemap, AXIS_REMAPS, applyAxisRemap } from '../src/array/setup.js';
-import { computeBlurModules } from '../src/array/blur.js';
+import {
+  computeBlurModules,
+  assessBlurGate,
+  alongScanRateDps,
+  sanitizeExposureSec,
+  BLUR_TINT_MIN_DPS,
+  BLUR_SKIP_MIN_DPS,
+  BLUR_ASSUMED_EXPOSURE_SEC,
+} from '../src/array/blur.js';
 import { computeViewTransform, mapRectToHud } from '../src/array/viewmap.js';
 import { pxPerModule } from '../src/array/optics.js';
 import { FC_PROFILE, LEGACY_PROFILE, computeCode128Modules, resolveFcProfile } from '../src/array/config.js';
@@ -306,6 +314,106 @@ test('B1 computeBlurModules gates vertical pitch on ladder labels and ignores ha
   });
   assert.ok(panOnly < 0.01, `sideways pan on ladder label should have ~0 blur, got ${panOnly}`);
   assert.ok(pitchOnly > 2.5, `vertical pitch on ladder label at 1/60s should exceed gate, got ${pitchOnly}`);
+});
+
+// Frame-to-frame rates at 30 fps: delta_deg / dt. Used to reproduce the live
+// "phone moved, screen edges went red" report as headless pose pairs.
+const DT_30FPS = 1 / 30;
+const GATE_OPTICS = { exposureSec: 1 / 60, pxPerModule: 2.5, focalLengthPx: 1350 };
+
+function ratesFromPair(dPanDeg, dPitchDeg, dtSec = DT_30FPS) {
+  return { wPanDps: dPanDeg / dtSec, wPitchDps: dPitchDeg / dtSec };
+}
+
+test('B1 assessBlurGate: static, handheld jitter and a slow pan do not light the edges; a fast along-scan pan does', () => {
+  const out = { modules: 0, alongScanDps: 0, warn: 0, skip: 0 };
+
+  // Static scene: identical poses.
+  const still = assessBlurGate({ ...ratesFromPair(0, 0), scanAngleDeg: 90, ...GATE_OPTICS }, out);
+  assert.equal(still.warn, 0, 'static frame pair must not tint');
+  assert.equal(still.skip, 0, 'static frame pair must not skip');
+
+  // Handheld jitter: 0.3° pitch + 0.2° pan between 30 fps frames (~9 + 6 deg/s).
+  // Physical smear at 1/60 s is already past 0.8 modules, which is why the old
+  // module-only threshold lit the red edges on any phone movement.
+  const jitterRates = ratesFromPair(0.2, 0.3);
+  const jitter = assessBlurGate({ ...jitterRates, scanAngleDeg: 90, ...GATE_OPTICS }, out);
+  assert.ok(jitter.modules > 0.8, `handheld smear should exceed 0.8 modules, got ${jitter.modules}`);
+  assert.ok(jitter.alongScanDps < BLUR_TINT_MIN_DPS, `handheld along-scan ${jitter.alongScanDps} dps should be below the rate floor`);
+  assert.equal(jitter.warn, 0, 'handheld jitter must not tint');
+  assert.equal(jitter.skip, 0, 'handheld jitter must not skip');
+
+  // Slow pan along the row (ladder): 0.5° pan + a little coupled pitch per frame (~15 + 6 deg/s).
+  const slow = assessBlurGate({ ...ratesFromPair(0.5, 0.2), scanAngleDeg: 90, ...GATE_OPTICS }, out);
+  assert.equal(slow.warn, 0, 'slow sideways pan on a ladder label must not tint');
+  assert.equal(slow.skip, 0);
+
+  // Fast along-scan pitch (row-change / shake): 1.4° pitch per frame (~42 deg/s).
+  const fast = assessBlurGate({ ...ratesFromPair(0.2, 1.4), scanAngleDeg: 90, ...GATE_OPTICS }, out);
+  assert.ok(fast.alongScanDps > BLUR_SKIP_MIN_DPS, `fast pitch ${fast.alongScanDps} dps`);
+  assert.equal(fast.warn, 1, 'fast along-scan pitch must tint the edges');
+  assert.equal(fast.skip, 1, 'fast along-scan pitch must skip the frame');
+
+  // Fast sideways pan on a ladder label is still harmless (along the bars).
+  const fastPan = assessBlurGate({ ...ratesFromPair(1.5, 0.1), scanAngleDeg: 90, ...GATE_OPTICS }, out);
+  assert.equal(fastPan.warn, 0, 'fast sideways pan on a ladder label must not tint');
+  assert.equal(fastPan.skip, 0);
+
+  // Same fast pan on a picket label is along-scan and must fire.
+  const fastPanPicket = assessBlurGate({ ...ratesFromPair(1.5, 0.1), scanAngleDeg: 0, ...GATE_OPTICS }, out);
+  assert.equal(fastPanPicket.warn, 1, 'fast pan on a picket label must tint');
+  assert.equal(fastPanPicket.skip, 1);
+});
+
+test('B1 assessBlurGate writes into the provided out struct and leaves computeBlurModules unchanged', () => {
+  const out = { modules: 0, alongScanDps: 0, warn: 0, skip: 0 };
+  const ret = assessBlurGate({ wPanDps: 0, wPitchDps: 20, scanAngleDeg: 90, ...GATE_OPTICS }, out);
+  assert.equal(ret, out, 'must reuse the caller-provided out object');
+  assert.ok(out.modules > 2.5, `20 dps at 1/60s must stay > 2.5 modules, got ${out.modules}`);
+  assert.equal(out.warn, 1);
+  assert.equal(out.skip, 0, '20 dps is at the tint floor but below the skip floor');
+  assert.ok(Math.abs(out.alongScanDps - 20) < 1e-9);
+  assert.ok(Math.abs(alongScanRateDps({ wPanDps: 30, wPitchDps: 0, scanAngleDeg: 90 })) < 1e-9);
+});
+
+test('B1 sanitizeExposureSec rejects unit-error shutter times so a still or jitter pair cannot lock the tint on', () => {
+  assert.equal(sanitizeExposureSec(0), BLUR_ASSUMED_EXPOSURE_SEC);
+  assert.equal(sanitizeExposureSec(3.33), BLUR_ASSUMED_EXPOSURE_SEC, 'seconds-scale values are unit errors');
+  assert.equal(sanitizeExposureSec(3.3e-6), BLUR_ASSUMED_EXPOSURE_SEC, 'already-seconds × 1e-4 is a unit error');
+  assert.ok(Math.abs(sanitizeExposureSec(1 / 30) - (1 / 30)) < 1e-12);
+
+  const out = { modules: 0, alongScanDps: 0, warn: 0, skip: 0 };
+  const wild = assessBlurGate({
+    ...ratesFromPair(0.2, 0.3),
+    scanAngleDeg: 90,
+    exposureSec: 3.33,
+    pxPerModule: 2.5,
+    focalLengthPx: 1350,
+  }, out);
+  assert.equal(wild.warn, 0, 'implausible 3.33 s exposure must not latch the edge tint on handheld jitter');
+  assert.equal(wild.skip, 0);
+});
+
+test('B1 assessBlurGate on FC 12 in / 3.5 in optics: handheld stays off, a fast pitch trip still fires', () => {
+  const ppm = pxPerModule({
+    distanceIn: FC_PROFILE.distanceIn,
+    hfovDeg: FC_PROFILE.hfovDeg,
+    zoom: 1,
+    widthPx: 1920,
+    heightPx: 1080,
+    labelLenIn: FC_PROFILE.labelLenIn,
+    modules: FC_PROFILE.labelModules,
+  });
+  const fPx = (1920 * 0.5) / Math.tan((FC_PROFILE.hfovDeg * 0.5) * Math.PI / 180);
+  const optics = { exposureSec: 1 / 60, pxPerModule: ppm, focalLengthPx: fPx };
+  const out = { modules: 0, alongScanDps: 0, warn: 0, skip: 0 };
+
+  const jitter = assessBlurGate({ ...ratesFromPair(0.2, 0.3), scanAngleDeg: 90, ...optics }, out);
+  assert.equal(jitter.warn, 0, `FC handheld must not tint (modules=${jitter.modules}, dps=${jitter.alongScanDps})`);
+
+  const fast = assessBlurGate({ ...ratesFromPair(0.1, 1.4), scanAngleDeg: 90, ...optics }, out);
+  assert.equal(fast.warn, 1, `FC fast pitch must tint (modules=${fast.modules}, dps=${fast.alongScanDps})`);
+  assert.equal(fast.skip, 1);
 });
 
 test('B2 computeViewTransform maps 16:9 frame into 4:3 stage with exact contain letterboxing', () => {

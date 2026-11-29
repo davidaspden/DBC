@@ -4,7 +4,7 @@ import { createOrientationTracker, extractPanTiltRollDeg } from './orient.js?v=6
 import { createPanArrayMapper } from './pan-mapper.js?v=6';
 import { createAutoZeroStateMachine } from './autozero.js?v=6';
 import { createSlideWallMapper } from '../wallmap.js?v=6';
-import { computeBlurModules } from './blur.js?v=6';
+import { assessBlurGate, sanitizeExposureSec } from './blur.js?v=7';
 import { computeViewTransform, mapRectToHud } from './viewmap.js?v=6';
 import { createFrameToScreenMapper, readRealFrameSize, syncOverlayCanvasSize } from '../ui/frame-map.js?v=6';
 import { pxPerModule } from './optics.js?v=6';
@@ -257,16 +257,37 @@ function ensureBuffers(w, h) {
   worker.postMessage({ type: 'init', width: w, height: h, flags: toWorkerMask() });
 }
 
-function computeCurrentBlurModules(status) {
+const blurGateOut = { modules: 0, alongScanDps: 0, warn: 0, skip: 0 };
+const blurGateParams = {
+  wPanDps: 0,
+  wPitchDps: 0,
+  wRollDps: 0,
+  scanAngleDeg: 90,
+  exposureSec: 1 / 60,
+  pxPerModule: 2.5,
+  focalLengthPx: 1350,
+  labelRadiusPx: 0,
+};
+
+function assessCurrentBlur(status) {
   if (!flagBlurGateV2) {
-    return (Math.abs(status.wPitchDps) * (Math.PI / 180) * mapper.stance.d * 0.004) / (mapper.cfg.labelLenIn / mapper.cfg.labelModules);
+    const modules = (Math.abs(status.wPitchDps) * (Math.PI / 180) * mapper.stance.d * 0.004) / (mapper.cfg.labelLenIn / mapper.cfg.labelModules);
+    blurGateOut.modules = modules;
+    blurGateOut.alongScanDps = Math.abs(status.wPitchDps);
+    blurGateOut.warn = modules > 0.8 ? 1 : 0;
+    blurGateOut.skip = modules > 0.85 ? 1 : 0;
+    return blurGateOut;
   }
   const expInfo = app.cam && app.cam.track ? getExposureInfo(app.cam.track) : null;
-  const exposureSec = (expInfo && expInfo.exposureTimeSec) || (1 / 60);
   const lastTheta = app.lastResult && app.lastResult.detected === 1 && typeof app.lastResult.thetaDeg === 'number'
     ? app.lastResult.thetaDeg
     : (mapper.cfg.labelOrientation === 'picket' ? 0 : 90);
-  const ppm = pxPerModule({
+  blurGateParams.wPanDps = status.wPanDps;
+  blurGateParams.wPitchDps = status.wPitchDps;
+  blurGateParams.wRollDps = status.wRollDps || 0;
+  blurGateParams.scanAngleDeg = lastTheta;
+  blurGateParams.exposureSec = sanitizeExposureSec((expInfo && expInfo.exposureTimeSec) || 0);
+  blurGateParams.pxPerModule = pxPerModule({
     distanceIn: mapper.stance.d,
     hfovDeg: mapper.cfg.hfovDeg,
     zoom: mapper.cfg.zoom,
@@ -275,14 +296,8 @@ function computeCurrentBlurModules(status) {
     labelLenIn: mapper.cfg.labelLenIn,
     modules: mapper.cfg.labelModules,
   });
-  return computeBlurModules({
-    wPanDps: status.wPanDps,
-    wPitchDps: status.wPitchDps,
-    scanAngleDeg: lastTheta,
-    exposureSec,
-    pxPerModule: ppm,
-    focalLengthPx: mapper.getFocalLengthPx(app.frameW, app.frameH),
-  });
+  blurGateParams.focalLengthPx = mapper.getFocalLengthPx(app.frameW, app.frameH);
+  return assessBlurGate(blurGateParams, blurGateOut);
 }
 
 function activeMapper() {
@@ -662,8 +677,8 @@ function drawCameraHud(footprint, status) {
   }
 
   // Along-scan motion-blur warning tint on border (B5 uses crisp red tint when rowGuide is ON)
-  const blurMods = computeCurrentBlurModules(status);
-  if (app.blurGate && blurMods > 0.8) {
+  const blur = assessCurrentBlur(status);
+  if (app.blurGate && blur.warn) {
     camHudCtx.strokeStyle = flagRowGuide ? 'rgba(239, 68, 68, 0.85)' : 'rgba(245, 158, 11, 0.85)';
     camHudCtx.lineWidth = Math.max(5, w / 160);
     camHudCtx.strokeRect(3, 3, w - 6, h - 6);
@@ -812,8 +827,8 @@ async function extractAndSendFrame(tFrameMs) {
 
   // Along-scan blur guard: skip decoding frames during rapid along-scan motion
   const st = orient.getStatus();
-  const blurMods = computeCurrentBlurModules(st);
-  if (app.blurGate && blurMods > 0.85) return;
+  const blur = assessCurrentBlur(st);
+  if (app.blurGate && blur.skip) return;
 
   // Re-read real live frame dimensions each frame (handles portrait 1080x1920 / 1080x2400 & rotations)
   if (flagOverlayAlign) {
