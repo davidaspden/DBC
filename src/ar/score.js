@@ -35,6 +35,7 @@ import {
   createOrientationTracker,
   quatFromPanTiltRollDeg,
   quatMultiply,
+  extractPanTiltRollDeg,
 } from '../array/orient.js';
 import { createPanArrayMapper } from '../array/pan-mapper.js';
 import { createAutoZeroStateMachine } from '../array/autozero.js';
@@ -52,6 +53,7 @@ export const AR_START_ORIENTATIONS = Object.freeze({
   rot90: Object.freeze({ id: 'rot90', alphaDeg: 90, rollOffsetDeg: 0 }),
   rot180: Object.freeze({ id: 'rot180', alphaDeg: 180, rollOffsetDeg: 0 }),
   rot270: Object.freeze({ id: 'rot270', alphaDeg: 270, rollOffsetDeg: 0 }),
+  tilted15: Object.freeze({ id: 'tilted15', alphaDeg: 0, rollOffsetDeg: 15 }),
   tilted: Object.freeze({ id: 'tilted', alphaDeg: 0, rollOffsetDeg: 25 }),
 });
 
@@ -826,6 +828,7 @@ export function createArScorer(opts) {
 
   // Overlay accumulators
   const frameErrPxList = [];
+  let frameErrPxSum = 0;
   const errFracHeightList = [];
   const boxIouList = [];
   const alignOnCssPxList = [];
@@ -979,6 +982,7 @@ export function createArScorer(opts) {
 
       if (ev.frameErrPx !== undefined && Number.isFinite(ev.frameErrPx)) {
         frameErrPxList.push(ev.frameErrPx);
+        frameErrPxSum += ev.frameErrPx;
         if (ev.errFracLabelHeight !== null && Number.isFinite(ev.errFracLabelHeight)) {
           errFracHeightList.push(ev.errFracLabelHeight);
         }
@@ -1150,9 +1154,23 @@ export function createArScorer(opts) {
     };
   }
 
+  function getLiveStats(out) {
+    const expectedCount = expectedSet.size;
+    const decodedCount = firstSeenSec.size;
+    const ratio = expectedCount > 0 ? round4(decodedCount / expectedCount) : (compositedDefault ? 0 : 1);
+    const target = out || {};
+    target.decodedCount = decodedCount;
+    target.expectedCount = expectedCount;
+    target.decodeCoverage = ratio;
+    target.falsePositives = fpEvents.length;
+    target.overlayErrPx = frameErrPxList.length > 0 ? round3(frameErrPxSum / frameErrPxList.length) : null;
+    return target;
+  }
+
   return {
     recordFrame,
     finalize,
+    getLiveStats,
     getMapperFrames: () => mapperFrames,
   };
 }
@@ -1165,4 +1183,686 @@ export function stripVolatileArMetrics(summary) {
   if (!summary || typeof summary !== 'object') return summary;
   const { workerMs: _w, workerMsA53: _wa, ...rest } = summary;
   return rest;
+}
+
+// ============================================================================
+// M10 — Live Frame-by-Frame AR Array-Mapper Scoring Controller
+// ============================================================================
+
+function wallCenteredToCellIndex(scene, wx, wy, out) {
+  const halfW = scene.wallWidthIn * 0.5;
+  const halfH = scene.wallHeightIn * 0.5;
+  const wallX = wx + halfW;
+  const wallY = halfH - wy;
+  const cols = scene.cols | 0;
+  const rows = scene.rows | 0;
+  const rawCol = Math.floor(wallX / scene.pitchXIn);
+  const rawRow = Math.floor(wallY / scene.pitchYIn);
+  const inBounds = rawCol >= 0 && rawCol < cols && rawRow >= 0 && rawRow < rows;
+  const col = Math.min(cols - 1, Math.max(0, rawCol));
+  const row = Math.min(rows - 1, Math.max(0, rawRow));
+  out.row = row;
+  out.col = col;
+  out.index = row * cols + col;
+  out.inBounds = inBounds;
+  return out;
+}
+
+/**
+ * Creates a live, frame-by-frame AR scoring controller (M10) sharing the exact same
+ * scoring primitives as M9 (`createArScorer`, `createPanArrayMapper`, `createOrientationTracker`,
+ * `createAutoZeroStateMachine`, `classifyHold`, `solveAxisRemap`, `resolveStartOrientation`).
+ *
+ * Designed for both the live `ar.html` Scoring Panel and offline parity tests against
+ * `replayArTape` (`tools/ar-replay.mjs`).
+ *
+ * @param {{
+ *   scene: object,
+ *   width: number,
+ *   height: number,
+ *   hfovDeg?: number,
+ *   composited?: boolean,
+ *   expectedPayloads?: string[],
+ *   viewport?: { cssW: number, cssH: number, fit?: 'cover' | 'contain' },
+ *   arrayFlags?: Record<string, boolean>,
+ *   startCorner?: 'top-left' | 'top-right' | 'center' | 'pose',
+ *   startOrientation?: string | { id?: string, alphaDeg?: number, rollOffsetDeg?: number },
+ *   userDistanceIn?: number,
+ *   frameLatencyMs?: number,
+ * }} opts
+ */
+export function createLiveArScorer(opts) {
+  const scene = opts.scene;
+  const width = (opts.width | 0) || 1280;
+  const height = (opts.height | 0) || 720;
+  const hfovWidthDeg = opts.hfovDeg || 60;
+  const startCorner = opts.startCorner || 'pose';
+  const latencyMs = opts.frameLatencyMs ?? 0;
+
+  let startOrient = resolveStartOrientation(opts.startOrientation);
+  let flags = {
+    fcLabelDefaults: Boolean(scene?.fcMode),
+    conflictHysteresis: false,
+    dupCheck: false,
+    nudgeDamp: false,
+    driftFromLabel: false,
+    autoZeroFromLabel: false,
+    orientGravityZero: false,
+    axisRemapAuto: false,
+    panKalman: false,
+    allocCleanup: false,
+    orientPreflight: false,
+    orientLock: false,
+    ...(opts.arrayFlags || {}),
+  };
+
+  // Pre-allocated scratch buffers (zero hot-loop allocations)
+  const qRaw = new Float64Array(4);
+  const qTmp = new Float64Array(4);
+  const qFrame = new Float64Array(4);
+  const qAlpha = new Float64Array(4);
+  const qRoll = new Float64Array(4);
+  const anglesScratch = { panDeg: 0, tiltDeg: 0, rollDeg: 0 };
+  const truthCellScratch = { row: 0, col: 0, index: 0, inBounds: false };
+  const mapperCellScratch = { row: 0, col: 0, index: 0, inBounds: false };
+  const baseLiveScratch = { decodedCount: 0, expectedCount: 0, decodeCoverage: 0, falsePositives: 0, overlayErrPx: null };
+
+  const payloadToCell = new Map();
+  if (scene && Array.isArray(scene.cells)) {
+    for (let i = 0; i < scene.cells.length; i++) {
+      payloadToCell.set(scene.cells[i].payload, i);
+    }
+  }
+
+  let baseScorer = null;
+  let orient = null;
+  let mapper = null;
+  let autoZero = null;
+
+  let frameIndex = 0;
+  let t0Ms = null;
+  let sensorSource = 'none';
+  let zeroed = false;
+  let zeroEvents = 0;
+  let lastHold = null;
+  let autoZeroFiredAtSec = null;
+  let remapFixes = 0;
+  const recentRemapObs = [];
+  const counts = {
+    detections: 0,
+    truthKnown: 0,
+    placed: 0,
+    correct: 0,
+    wrong: 0,
+    unplaced: 0,
+  };
+  const aimErrs = [];
+  const orientErrs = [];
+  const aimFrameTSec = [];
+  const aimFrameErr = [];
+  const aimFrameOk = [];
+  const wrongLog = [];
+
+  // Pre-allocated live snapshot returned by `stepFrame` / `getSnapshot`
+  const snapshot = {
+    framesProcessed: 0,
+    startOrientation: startOrient.id,
+    alphaDeg: startOrient.alphaDeg,
+    rollOffsetDeg: startOrient.rollOffsetDeg,
+    truthCell: null,
+    mapperCell: null,
+    cellMatch: null,
+    orientErrDeg: null,
+    orientErrMeanDeg: null,
+    driftIn: null,
+    driftMeanIn: null,
+    attribution: null,
+    correct: 0,
+    wrong: 0,
+    placed: 0,
+    detections: 0,
+    conflictCells: 0,
+    readCells: 0,
+    correctCells: 0,
+    wrongCells: 0,
+    decodedCount: 0,
+    expectedCount: scene && Array.isArray(scene.cells) ? scene.cells.length : 0,
+    decodeCoverage: 0,
+    falsePositives: 0,
+    overlayErrPx: null,
+    holdVerdict: null,
+    axisRemapId: 0,
+    autoZeroFiredAtSec: null,
+    zeroEvents: 0,
+  };
+
+  function updateStartQuats() {
+    const qa = qAxis(0, 0, 1, startOrient.alphaDeg);
+    const qr = qAxis(0, 0, 1, startOrient.rollOffsetDeg);
+    qAlpha.set(qa);
+    qRoll.set(qr);
+  }
+
+  function initInnerState() {
+    updateStartQuats();
+    const longPx = Math.max(width, height);
+    const halfRadW = (hfovWidthDeg * 0.5) * DEG;
+    const longFovDeg = 2 * Math.atan((longPx / Math.max(1, width)) * Math.tan(halfRadW)) * RAD;
+    const initD = opts.userDistanceIn ?? 24;
+
+    baseScorer = createArScorer({
+      scene,
+      width,
+      height,
+      hfovDeg: hfovWidthDeg,
+      composited: opts.composited !== false,
+      expectedPayloads: opts.expectedPayloads,
+      viewport: opts.viewport,
+    });
+
+    orient = createOrientationTracker({ gravityZero: Boolean(flags.orientGravityZero) });
+    const mapperOpts = {
+      cols: scene.cols,
+      rows: scene.rows,
+      toteOrientation: scene.pitchXIn > scene.pitchYIn ? '16Wx14H' : '14Wx16H',
+      pitchXIn: scene.pitchXIn,
+      pitchYIn: scene.pitchYIn,
+      distanceIn: initD,
+      hfovDeg: longFovDeg,
+      labelLenIn: scene.label?.heightIn || 3.5,
+      conflictHysteresis: flags.conflictHysteresis,
+      dupCheck: flags.dupCheck,
+      nudgeDamp: flags.nudgeDamp,
+      driftFromLabel: flags.driftFromLabel,
+      panKalman: flags.panKalman,
+      allocCleanup: flags.allocCleanup,
+      camSensorOffsetMs: latencyMs,
+    };
+    if (flags.fcLabelDefaults && scene.fcMode) mapperOpts.fcLabelDefaults = true;
+    mapper = createPanArrayMapper(mapperOpts);
+    if (flags.fcLabelDefaults && scene.fcMode) mapper.updateConfig({ distanceIn: initD });
+
+    autoZero = createAutoZeroStateMachine({
+      expectedScanDeg: mapper.cfg.labelOrientation === 'picket' ? 0 : 90,
+      labelLenIn: mapper.cfg.labelLenIn,
+    });
+
+    frameIndex = 0;
+    t0Ms = null;
+    sensorSource = 'none';
+    zeroed = false;
+    zeroEvents = 0;
+    lastHold = null;
+    autoZeroFiredAtSec = null;
+    remapFixes = 0;
+    recentRemapObs.length = 0;
+    counts.detections = 0;
+    counts.truthKnown = 0;
+    counts.placed = 0;
+    counts.correct = 0;
+    counts.wrong = 0;
+    counts.unplaced = 0;
+    aimErrs.length = 0;
+    orientErrs.length = 0;
+    aimFrameTSec.length = 0;
+    aimFrameErr.length = 0;
+    aimFrameOk.length = 0;
+    wrongLog.length = 0;
+
+    snapshot.framesProcessed = 0;
+    snapshot.startOrientation = startOrient.id;
+    snapshot.alphaDeg = startOrient.alphaDeg;
+    snapshot.rollOffsetDeg = startOrient.rollOffsetDeg;
+    snapshot.truthCell = null;
+    snapshot.mapperCell = null;
+    snapshot.cellMatch = null;
+    snapshot.orientErrDeg = null;
+    snapshot.orientErrMeanDeg = null;
+    snapshot.driftIn = null;
+    snapshot.driftMeanIn = null;
+    snapshot.attribution = null;
+    snapshot.correct = 0;
+    snapshot.wrong = 0;
+    snapshot.placed = 0;
+    snapshot.detections = 0;
+    snapshot.conflictCells = 0;
+    snapshot.readCells = 0;
+    snapshot.correctCells = 0;
+    snapshot.wrongCells = 0;
+    snapshot.decodedCount = 0;
+    snapshot.decodeCoverage = 0;
+    snapshot.falsePositives = 0;
+    snapshot.overlayErrPx = null;
+    snapshot.holdVerdict = null;
+    snapshot.axisRemapId = 0;
+    snapshot.autoZeroFiredAtSec = null;
+    snapshot.zeroEvents = 0;
+  }
+
+  initInnerState();
+
+  function applyInitialZero(pose, fw, fh) {
+    orient.setScreenAngle(startOrient.alphaDeg || 0);
+    if (startCorner === 'pose' && pose) {
+      const camC = pose.C
+        ? wallInToSceneCentered(scene, pose.C[0], pose.C[1])
+        : wallInToSceneCentered(scene, pose.aimX, pose.aimY);
+      mapper.stance.px = camC.x;
+      mapper.stance.py = camC.y;
+      mapper.stance.d = opts.userDistanceIn ?? Math.max(4, Math.abs(pose.C ? pose.C[2] : pose.distanceIn));
+      mapper.stance.stanceWarning = false;
+      const qInit = quatFromPanTiltRollDeg(
+        pose.yawDeg || 0,
+        pose.pitchDeg || 0,
+        (pose.rollDeg || 0) + startOrient.rollOffsetDeg
+      );
+      orient.zeroToQuaternion(qInit);
+    } else {
+      const corner = startCorner === 'pose' ? 'center' : startCorner;
+      const aim = mapper.getStartCornerAim(corner);
+      mapper.stance.px = 0;
+      mapper.stance.py = 0;
+      mapper.stance.stanceWarning = false;
+      if (flags.orientGravityZero) {
+        const setup = orient.getSetupInfo();
+        const row = corner === 'center' ? null : 0;
+        const col = corner === 'top-left' ? 0 : (corner === 'top-right' ? mapper.cfg.cols - 1 : null);
+        orient.zeroYawOnly(0);
+        mapper.setInFrontStanceForCell(row, col, setup.pitchDeg);
+        lastHold = classifyHold({
+          rollDeg: setup.rollDeg,
+          pitchDeg: setup.pitchDeg,
+          frameW: fw,
+          frameH: fh,
+          labelOrientation: mapper.cfg.labelOrientation,
+        });
+      } else {
+        orient.zeroToQuaternion(aim.quat);
+      }
+    }
+    if (flags.orientPreflight && !lastHold) {
+      const setup = orient.getSetupInfo();
+      lastHold = classifyHold({
+        rollDeg: setup.rollDeg,
+        pitchDeg: setup.pitchDeg,
+        frameW: fw,
+        frameH: fh,
+        labelOrientation: mapper.cfg.labelOrientation,
+      });
+    }
+    zeroed = true;
+    zeroEvents++;
+    if (flags.autoZeroFromLabel) autoZero.arm();
+  }
+
+  function stepFrame(entry) {
+    const fi = entry.frameIndex ?? frameIndex;
+    const fw = (entry.width | 0) || width;
+    const fh = (entry.height | 0) || height;
+    const tMs = Number.isFinite(entry.tFrameMs) ? entry.tFrameMs : fi * (1000 / 30);
+    if (t0Ms === null) t0Ms = tMs;
+    const tSec = Math.max(0, (tMs - t0Ms) / 1000);
+    const tCapMs = LOOP_T0_MS + tSec * 1000;
+    const tFrameMs = tCapMs + latencyMs;
+
+    // 1. Record into base M9 scorer for decode coverage, FP, overlay px, tracker & worker ms
+    baseScorer.recordFrame({
+      ...entry,
+      frameIndex: fi,
+      tFrameMs: tMs,
+      width: fw,
+      height: fh,
+    });
+
+    // Extract tracker pose if LOCKED or COASTING
+    const tr = entry.tracker || null;
+    const trState = tr ? tr.state : TRACK_DISABLED;
+    const poseValid = Boolean(
+      tr && (trState === TRACK_LOCKED || trState === TRACK_COASTING) && tr.poseValid && tr.pose
+    );
+    const pose = poseValid ? tr.pose : null;
+
+    // 2. Apply sensor quaternion + startOrientation rotation (zero-alloc scratch)
+    const src = extractFrameQuaternion({
+      sensorSample: entry.sensorSample || null,
+      poseValid,
+      pose,
+    }, qRaw);
+    if (sensorSource === 'none') sensorSource = src;
+
+    let qc = qRaw;
+    if (startOrient.rollOffsetDeg !== 0) {
+      quatMultiply(qc, qRoll, qTmp);
+      qc = qTmp;
+    }
+    if (startOrient.alphaDeg !== 0) {
+      if (qc === qTmp) {
+        quatMultiply(qTmp, qAlpha, qRaw);
+        qc = qRaw;
+      } else {
+        quatMultiply(qc, qAlpha, qTmp);
+        qc = qTmp;
+      }
+    }
+    orient.setDeviceQuaternion(qc, tCapMs);
+
+    if (!zeroed && (poseValid || fi === 0)) {
+      applyInitialZero(pose, fw, fh);
+    }
+
+    orient.getQuaternionAt(tCapMs, qFrame);
+
+    // 3. Orientation error (deg), truth cell vs mapper cell, and aim drift (in)
+    let curOrientErr = null;
+    let curDriftIn = null;
+    let curTruthCell = null;
+    let curMapperCell = null;
+
+    const pr = mapper.projectPixelToWall(qFrame, fw * 0.5, fh * 0.5, fw, fh);
+    if (pr.ok) {
+      curMapperCell = wallCenteredToCellIndex(scene, pr.wx, pr.wy, mapperCellScratch);
+    }
+
+    if (pose) {
+      const truthAim = wallInToSceneCentered(scene, pose.aimX, pose.aimY);
+      curTruthCell = wallCenteredToCellIndex(scene, truthAim.x, truthAim.y, truthCellScratch);
+
+      extractPanTiltRollDeg(qFrame, anglesScratch);
+      const yawErr = angleDiffDeg(anglesScratch.panDeg, pose.yawDeg || 0);
+      const pitchErr = angleDiffDeg(anglesScratch.tiltDeg, pose.pitchDeg || 0);
+      curOrientErr = Math.hypot(yawErr, pitchErr);
+      orientErrs.push(curOrientErr);
+
+      if (pr.ok) {
+        curDriftIn = Math.hypot(pr.wx - truthAim.x, pr.wy - truthAim.y);
+        aimErrs.push(curDriftIn);
+        aimFrameTSec.push(tSec);
+        aimFrameErr.push(curDriftIn);
+        aimFrameOk.push(1);
+      } else {
+        aimFrameTSec.push(tSec);
+        aimFrameErr.push(0);
+        aimFrameOk.push(0);
+      }
+    } else {
+      aimFrameTSec.push(tSec);
+      aimFrameErr.push(0);
+      aimFrameOk.push(0);
+    }
+
+    // 4. Feed detections into pan array mapper + autoZero + axisRemapAuto
+    const dets = Array.isArray(entry.detections) ? entry.detections : [];
+    for (let di = 0; di < dets.length; di++) {
+      const d = dets[di];
+      if (!d || !d.payload) continue;
+      counts.detections++;
+      const truthCellIdx = payloadToCell.has(d.payload) ? payloadToCell.get(d.payload) : -1;
+      if (truthCellIdx >= 0) counts.truthKnown++;
+
+      if (flags.autoZeroFromLabel && autoZero.isArmed()) {
+        const setup = orient.getSetupInfo();
+        const wDps = entry.sensorSample
+          ? Math.hypot(entry.sensorSample.wPanDps || 0, entry.sensorSample.wPitchDps || 0)
+          : 0;
+        const az = autoZero.evaluate({
+          payload: d.payload,
+          cx: d.roiCenterX,
+          cy: d.roiCenterY,
+          lenPx: d.roiMajorLen,
+          thetaDeg: d.thetaDeg,
+          frameW: fw,
+          frameH: fh,
+          focalLengthPx: mapper.getFocalLengthPx(fw, fh),
+          currentDistanceIn: mapper.stance.d,
+          wTotalDps: wDps,
+          rollDeg: setup.rollDeg || 0,
+        });
+        if (az.triggered) {
+          mapper.stance.d = az.estimatedDistanceIn;
+          applyInitialZero(pose, fw, fh);
+          autoZeroFiredAtSec = round3(tSec);
+        }
+      }
+
+      const res = mapper.addObservation(
+        {
+          payload: d.payload,
+          cx: d.roiCenterX,
+          cy: d.roiCenterY,
+          lenPx: d.roiMajorLen,
+          consensus: d.consensusCount,
+          prefixOk: d.prefixOk,
+          tFrameMs,
+        },
+        qFrame,
+        fw,
+        fh
+      );
+
+      if (res.placed) {
+        counts.placed++;
+        if (truthCellIdx >= 0) {
+          if (res.cell.index === truthCellIdx) {
+            counts.correct++;
+          } else {
+            counts.wrong++;
+            if (wrongLog.length < 8) {
+              wrongLog.push({
+                frameIndex: fi,
+                payload: d.payload,
+                truthCell: truthCellIdx,
+                mappedCell: res.cell.index,
+              });
+            }
+          }
+        }
+      } else {
+        counts.unplaced++;
+      }
+
+      if (flags.axisRemapAuto && res.proj && res.proj.ok) {
+        const dEff = Math.max(4, mapper.stance.d);
+        const cell = res.cell || null;
+        recentRemapObs.push({
+          tx: (res.proj.wx - mapper.stance.px) / dEff,
+          ty: (res.proj.wy - mapper.stance.py) / dEff,
+          expectedX: cell ? cell.cx - mapper.stance.px : 0,
+          expectedY: cell ? cell.cy - mapper.stance.py : 0,
+        });
+        if (recentRemapObs.length > 8) recentRemapObs.shift();
+        if (mapper.stance.stanceWarning && recentRemapObs.length >= 3) {
+          const sol = solveAxisRemap(recentRemapObs, {
+            distanceIn: mapper.stance.d,
+            pitchXIn: mapper.cfg.pitchXIn,
+            pitchYIn: mapper.cfg.pitchYIn,
+            currentRemapId: mapper.cfg.axisRemapId || 0,
+          });
+          if (sol.improved) {
+            mapper.updateConfig({ axisRemapId: sol.remap.id });
+            mapper.stance.stanceWarning = false;
+            remapFixes++;
+          }
+        }
+      }
+    }
+
+    frameIndex++;
+
+    // 5. Update live snapshot (in-place)
+    const cells = mapper.getCells();
+    let readCells = 0;
+    let correctCells = 0;
+    let wrongCells = 0;
+    let conflictCells = 0;
+    for (let i = 0; i < cells.length; i++) {
+      const c = cells[i];
+      if (c.state === 'READ') {
+        readCells++;
+        if (c.payload === scene.cells[i].payload) correctCells++;
+        else wrongCells++;
+      } else if (c.state === 'CONFLICT') {
+        conflictCells++;
+      }
+    }
+
+    const baseLive = baseScorer.getLiveStats(baseLiveScratch);
+    const denom = counts.correct + counts.wrong;
+    let orientMean = null;
+    if (orientErrs.length > 0) {
+      let s = 0;
+      for (let i = 0; i < orientErrs.length; i++) s += orientErrs[i];
+      orientMean = round2(s / orientErrs.length);
+    }
+    let driftMean = null;
+    if (aimErrs.length > 0) {
+      let s = 0;
+      for (let i = 0; i < aimErrs.length; i++) s += aimErrs[i];
+      driftMean = round2(s / aimErrs.length);
+    }
+
+    snapshot.framesProcessed = frameIndex;
+    snapshot.startOrientation = startOrient.id;
+    snapshot.alphaDeg = startOrient.alphaDeg;
+    snapshot.rollOffsetDeg = startOrient.rollOffsetDeg;
+    snapshot.truthCell = curTruthCell
+      ? { row: curTruthCell.row, col: curTruthCell.col, index: curTruthCell.index, cellId: `R${curTruthCell.row + 1}C${curTruthCell.col + 1}` }
+      : null;
+    snapshot.mapperCell = curMapperCell
+      ? { row: curMapperCell.row, col: curMapperCell.col, index: curMapperCell.index, cellId: `R${curMapperCell.row + 1}C${curMapperCell.col + 1}` }
+      : null;
+    snapshot.cellMatch = curTruthCell && curMapperCell ? (curTruthCell.index === curMapperCell.index) : null;
+    snapshot.orientErrDeg = curOrientErr !== null ? round2(curOrientErr) : null;
+    snapshot.orientErrMeanDeg = orientMean;
+    snapshot.driftIn = curDriftIn !== null ? round2(curDriftIn) : null;
+    snapshot.driftMeanIn = driftMean;
+    snapshot.attribution = denom > 0 ? round4(counts.correct / denom) : null;
+    snapshot.correct = counts.correct;
+    snapshot.wrong = counts.wrong;
+    snapshot.placed = counts.placed;
+    snapshot.detections = counts.detections;
+    snapshot.conflictCells = conflictCells;
+    snapshot.readCells = readCells;
+    snapshot.correctCells = correctCells;
+    snapshot.wrongCells = wrongCells;
+    snapshot.decodedCount = baseLive.decodedCount;
+    snapshot.expectedCount = baseLive.expectedCount;
+    snapshot.decodeCoverage = baseLive.decodeCoverage;
+    snapshot.falsePositives = baseLive.falsePositives;
+    snapshot.overlayErrPx = baseLive.overlayErrPx;
+    snapshot.holdVerdict = lastHold ? lastHold.verdict : null;
+    snapshot.axisRemapId = mapper.cfg.axisRemapId || 0;
+    snapshot.autoZeroFiredAtSec = autoZeroFiredAtSec;
+    snapshot.zeroEvents = zeroEvents;
+
+    return snapshot;
+  }
+
+  function buildArrayMapperSummary() {
+    const cells = mapper.getCells();
+    const nCells = cells.length;
+    let readCells = 0;
+    let correctCells = 0;
+    let wrongCells = 0;
+    let conflictCells = 0;
+    for (let i = 0; i < nCells; i++) {
+      const c = cells[i];
+      if (c.state === 'READ') {
+        readCells++;
+        if (c.payload === scene.cells[i].payload) correctCells++;
+        else wrongCells++;
+      } else if (c.state === 'CONFLICT') {
+        conflictCells++;
+      }
+    }
+
+    const minPitch = Math.min(scene.pitchXIn, scene.pitchYIn);
+    const okThreshIn = ZERO_OK_FRAC * minPitch;
+    let timeToZeroSec = null;
+    {
+      let lastBad = -1;
+      let anyOk = false;
+      for (let i = 0; i < aimFrameOk.length; i++) {
+        if (aimFrameOk[i] === 1) {
+          anyOk = true;
+          if (aimFrameErr[i] > okThreshIn) lastBad = i;
+        }
+      }
+      if (anyOk && lastBad < aimFrameOk.length - 1) {
+        const firstGood = lastBad < 0 ? 0 : lastBad + 1;
+        timeToZeroSec = round3(aimFrameTSec[firstGood]);
+      }
+    }
+
+    const driftStats = summarizeDist(aimErrs, round2);
+    const orientStats = summarizeDist(orientErrs, round2);
+    const finalDrift = aimErrs.length ? round2(aimErrs[aimErrs.length - 1]) : null;
+    const denom = counts.correct + counts.wrong;
+
+    return {
+      sensorSource,
+      startCorner,
+      startOrientation: startOrient.id,
+      detections: counts.detections,
+      placed: counts.placed,
+      correct: counts.correct,
+      wrong: counts.wrong,
+      unplaced: counts.unplaced,
+      attribution: denom > 0 ? round4(counts.correct / denom) : null,
+      readCells,
+      correctCells,
+      wrongCells,
+      conflictCells,
+      falseConflicts: conflictCells,
+      coverage: nCells > 0 ? round4(correctCells / nCells) : 0,
+      driftIn: {
+        mean: driftStats.mean,
+        p95: driftStats.p95,
+        max: driftStats.max,
+        final: finalDrift,
+      },
+      orientErrDeg: {
+        mean: orientStats.mean,
+        p95: orientStats.p95,
+        max: orientStats.max,
+      },
+      timeToZeroSec,
+      zeroEvents,
+      autoZeroFiredAtSec,
+      remapFixes,
+      axisRemapId: mapper.cfg.axisRemapId || 0,
+      hold: lastHold ? lastHold.verdict : null,
+      wrongLog,
+    };
+  }
+
+  function finalize(finOpts = {}) {
+    return baseScorer.finalize({
+      ...finOpts,
+      arrayMapperResult: buildArrayMapperSummary(),
+    });
+  }
+
+  function setStartOrientation(spec) {
+    startOrient = resolveStartOrientation(spec);
+    initInnerState();
+    return startOrient;
+  }
+
+  function reset(newOpts = {}) {
+    if (newOpts.startOrientation !== undefined) {
+      startOrient = resolveStartOrientation(newOpts.startOrientation);
+    }
+    if (newOpts.arrayFlags) {
+      flags = { ...flags, ...newOpts.arrayFlags };
+    }
+    initInnerState();
+  }
+
+  return {
+    stepFrame,
+    getSnapshot: () => snapshot,
+    finalize,
+    setStartOrientation,
+    reset,
+  };
 }

@@ -628,3 +628,69 @@ export function createLiveArPipeline(cfg) {
     getLastPhotometry: () => lastValidPh,
   };
 }
+
+// ============================================================================
+// M10 — Live Array-Mapper Scoring Panel Helpers
+// ============================================================================
+
+/**
+ * Extracts array-mapper & orientation product flags from `resolveFlags()` output
+ * for `createLiveArScorer({ arrayFlags })`.
+ */
+export function extractArrayMapperFlags(productFlags = {}) {
+  return {
+    fcLabelDefaults: Boolean(productFlags.fcLabelDefaults),
+    conflictHysteresis: Boolean(productFlags.conflictHysteresis),
+    dupCheck: Boolean(productFlags.dupCheck),
+    nudgeDamp: Boolean(productFlags.nudgeDamp),
+    driftFromLabel: Boolean(productFlags.driftFromLabel),
+    autoZeroFromLabel: Boolean(productFlags.autoZeroFromLabel),
+    orientGravityZero: Boolean(productFlags.orientGravityZero),
+    axisRemapAuto: Boolean(productFlags.axisRemapAuto),
+    panKalman: Boolean(productFlags.panKalman),
+    allocCleanup: Boolean(productFlags.allocCleanup),
+    orientPreflight: Boolean(productFlags.orientPreflight),
+    orientLock: Boolean(productFlags.orientLock),
+  };
+}
+
+/**
+ * Formats a `createLiveArScorer` snapshot for the `ar.html` M10 Scoring Panel.
+ */
+export function formatLiveScorePanel(snap) {
+  if (!snap) {
+    return {
+      cellsText: 'Truth: — | Mapper: —',
+      orientDriftText: '— deg | — in',
+      attributionText: '— (0/0)',
+      conflictsText: '0 conflicts',
+      coverageText: '0/0 (0.0%) | 0 FP',
+      overlayErrText: '— px',
+      metaText: 'Start: upright | 0 frames',
+    };
+  }
+  const truthId = snap.truthCell ? snap.truthCell.cellId : '—';
+  const mapId = snap.mapperCell ? snap.mapperCell.cellId : '—';
+  const matchTag = snap.cellMatch === true ? ' ✓' : (snap.cellMatch === false ? ' ✗' : '');
+  const orientStr = snap.orientErrDeg !== null ? `${snap.orientErrDeg.toFixed(1)}°` : '—';
+  const orientMeanStr = snap.orientErrMeanDeg !== null ? ` (avg ${snap.orientErrMeanDeg.toFixed(1)}°)` : '';
+  const driftStr = snap.driftIn !== null ? `${snap.driftIn.toFixed(2)}"` : '—';
+  const driftMeanStr = snap.driftMeanIn !== null ? ` (avg ${snap.driftMeanIn.toFixed(2)}")` : '';
+  const attrStr = snap.attribution !== null
+    ? `${(snap.attribution * 100).toFixed(1)}% (${snap.correct}/${snap.correct + snap.wrong})`
+    : `— (${snap.correct}/${snap.correct + snap.wrong})`;
+  const covPct = (snap.decodeCoverage * 100).toFixed(1);
+  const ovStr = snap.overlayErrPx !== null ? `${snap.overlayErrPx.toFixed(2)} px` : '— px';
+  const holdStr = snap.holdVerdict ? ` | Hold: ${snap.holdVerdict}` : '';
+  const remapStr = snap.axisRemapId ? ` | Remap #${snap.axisRemapId}` : '';
+
+  return {
+    cellsText: `Truth: ${truthId} | Mapper: ${mapId}${matchTag}`,
+    orientDriftText: `${orientStr}${orientMeanStr} | ${driftStr}${driftMeanStr}`,
+    attributionText: attrStr,
+    conflictsText: `${snap.conflictCells} conflicts (${snap.readCells} read)`,
+    coverageText: `${snap.decodedCount}/${snap.expectedCount} (${covPct}%) | ${snap.falsePositives} FP`,
+    overlayErrText: ovStr,
+    metaText: `Start: ${snap.startOrientation} (${snap.framesProcessed}f)${holdStr}${remapStr}`,
+  };
+}

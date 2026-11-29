@@ -224,6 +224,32 @@
         </div>
       </div>
 
+      <div id="ar-scoring-panel" class="card">
+        <h2>Live Array-Mapper Scoring Panel (M10 — vs Marker Truth)</h2>
+        <div class="row">
+          <label class="muted" for="sel-start-orient">Start rotated:</label>
+          <select id="sel-start-orient" title="Simulated start orientation against marker truth">
+            <option value="upright" selected>Upright (0°)</option>
+            <option value="rot90">Rotated 90°</option>
+            <option value="rot180">Rotated 180°</option>
+            <option value="rot270">Rotated 270°</option>
+            <option value="tilted15">Tilted 15°</option>
+            <option value="tilted">Tilted 25°</option>
+          </select>
+          <button id="btn-reset-score" type="button">Reset Score</button>
+          <span id="score-meta" class="muted">Start: upright | 0 frames</span>
+        </div>
+
+        <div class="hud-grid">
+          <div class="hud-item"><span class="lbl">Truth vs Mapper Cell</span><span id="score-cells">Truth: — | Mapper: —</span></div>
+          <div class="hud-item"><span class="lbl">Orient Err / Drift</span><span id="score-orient-drift">— deg | — in</span></div>
+          <div class="hud-item"><span class="lbl">Attribution Accuracy</span><span id="score-attr">— (0/0)</span></div>
+          <div class="hud-item"><span class="lbl">Conflicts</span><span id="score-conflicts">0 conflicts</span></div>
+          <div class="hud-item"><span class="lbl">Decode Coverage</span><span id="score-coverage">0/0 (0.0%) | 0 FP</span></div>
+          <div class="hud-item"><span class="lbl">Overlay Error</span><span id="score-overlay">— px</span></div>
+        </div>
+      </div>
+
       <div class="card">
         <h2>Wall Marker Layout Editor (M0 — saved to localStorage)</h2>
         <div class="schematic-wrap">

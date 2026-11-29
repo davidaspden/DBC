@@ -53,7 +53,7 @@ import {
   TRACK_LOST,
   TRACK_STATE_NAMES,
 } from './tracker.js';
-import { projectSceneLabels } from './score.js';
+import { projectSceneLabels, createLiveArScorer } from './score.js';
 import {
   resolveArLiveConfig,
   buildLayoutFromEditorInput,
@@ -63,6 +63,8 @@ import {
   computePreviewWallTransform,
   createLiveArPipeline,
   formatArTelemetry,
+  extractArrayMapperFlags,
+  formatLiveScorePanel,
 } from './app-logic.js';
 
 const YUV_Y_FIRST_FORMATS = new Set(['I420', 'I420A', 'NV12', 'I422', 'I444']);
@@ -141,6 +143,17 @@ export function bootArPage() {
   const hudBudget = document.getElementById('hud-budget');
   const hudFlags = document.getElementById('hud-flags');
 
+  // M10 Live Scoring Panel controls & HUD
+  const selStartOrient = document.getElementById('sel-start-orient');
+  const btnResetScore = document.getElementById('btn-reset-score');
+  const scoreMetaEl = document.getElementById('score-meta');
+  const scoreCellsEl = document.getElementById('score-cells');
+  const scoreOrientDriftEl = document.getElementById('score-orient-drift');
+  const scoreAttrEl = document.getElementById('score-attr');
+  const scoreConflictsEl = document.getElementById('score-conflicts');
+  const scoreCoverageEl = document.getElementById('score-coverage');
+  const scoreOverlayEl = document.getElementById('score-overlay');
+
   // Layout editor controls
   const edTier = document.getElementById('ed-tier');
   const edCols = document.getElementById('ed-cols');
@@ -200,6 +213,8 @@ export function bootArPage() {
     workerBusy: false,
     worker: null,
     arPipeline: null,
+    liveScorer: null,
+    pendingScoreMeta: null,
     lastArStep: null,
     lastWorkerDets: [],
     lastWorkerMs: 0,
@@ -399,7 +414,34 @@ export function bootArPage() {
       if (state.activeSeed) {
         state.arPipeline.seedCell(state.activeSeed.row, state.activeSeed.col, { resetTracker: false });
       }
+      const rect = videoEl ? videoEl.getBoundingClientRect() : null;
+      state.liveScorer = createLiveArScorer({
+        scene: state.arPipeline.scene,
+        width: w,
+        height: h,
+        hfovDeg: state.hfovDeg,
+        composited: true,
+        viewport: {
+          cssW: (rect && rect.width > 0) ? rect.width : 412,
+          cssH: (rect && rect.height > 0) ? rect.height : 915,
+          fit: 'cover',
+        },
+        arrayFlags: extractArrayMapperFlags(liveCfg.productFlags),
+        startOrientation: selStartOrient ? selStartOrient.value : 'upright',
+      });
     }
+  }
+
+  function renderScoringPanel() {
+    const snap = state.liveScorer ? state.liveScorer.getSnapshot() : null;
+    const fmt = formatLiveScorePanel(snap);
+    if (scoreCellsEl) scoreCellsEl.textContent = fmt.cellsText;
+    if (scoreOrientDriftEl) scoreOrientDriftEl.textContent = fmt.orientDriftText;
+    if (scoreAttrEl) scoreAttrEl.textContent = fmt.attributionText;
+    if (scoreConflictsEl) scoreConflictsEl.textContent = fmt.conflictsText;
+    if (scoreCoverageEl) scoreCoverageEl.textContent = fmt.coverageText;
+    if (scoreOverlayEl) scoreOverlayEl.textContent = fmt.overlayErrText;
+    if (scoreMetaEl) scoreMetaEl.textContent = fmt.metaText;
   }
 
   function startScannerWorker() {
@@ -420,6 +462,21 @@ export function bootArPage() {
       state.lastWorkerDets = Array.isArray(msg.detections) ? msg.detections : [];
       if (state.lastWorkerDets.length > 0 && state.lastWorkerDets[0].payload) {
         state.lastPayload = state.lastWorkerDets[0].payload;
+      }
+      if (state.liveScorer && state.pendingScoreMeta) {
+        const pm = state.pendingScoreMeta;
+        state.pendingScoreMeta = null;
+        state.liveScorer.stepFrame({
+          frameId: pm.frameId,
+          tFrameMs: pm.tFrameMs,
+          width: pm.width,
+          height: pm.height,
+          tracker: pm.tracker,
+          composited: pm.composited,
+          detections: state.lastWorkerDets,
+          workerMs: state.lastWorkerMs,
+          sensorSample: pm.sensorSample,
+        });
       }
     };
     worker.onerror = (err) => {
@@ -766,6 +823,39 @@ export function bootArPage() {
         state.workerBusy = true;
         const buf = state.workerBuf;
         state.workerBuf = null;
+        const stOrientNow = orient.getStatus();
+        const qScoreNow = orient.getRelativeQuaternion();
+        const trNow = stepRes.tracker;
+        state.pendingScoreMeta = {
+          frameId: state.frameId,
+          tFrameMs,
+          width: sendW,
+          height: sendH,
+          composited: stepRes.composited,
+          tracker: {
+            state: trNow.state,
+            rmsPx: trNow.rmsPx,
+            H: trNow.H ? new Float64Array(trNow.H) : null,
+            poseValid: trNow.poseValid,
+            pose: trNow.poseValid && trNow.pose
+              ? {
+                  C: [trNow.pose.C[0], trNow.pose.C[1], trNow.pose.C[2]],
+                  aimX: trNow.pose.aimX,
+                  aimY: trNow.pose.aimY,
+                  distanceIn: trNow.pose.distanceIn,
+                  yawDeg: trNow.pose.yawDeg,
+                  pitchDeg: trNow.pose.pitchDeg,
+                  rollDeg: trNow.pose.rollDeg,
+                }
+              : null,
+          },
+          sensorSample: {
+            q: [qScoreNow[0], qScoreNow[1], qScoreNow[2], qScoreNow[3]],
+            wPanDps: stOrientNow.wPanDps,
+            wPitchDps: stOrientNow.wPitchDps,
+            source: stOrientNow.source,
+          },
+        };
         const isLadder = (state.arPipeline.scene.label?.orientation || 'ladder') === 'ladder';
         state.worker.postMessage(
           {
@@ -860,6 +950,7 @@ export function bootArPage() {
         : `Last tape: ${rs.frameCount} frames (${rs.storedMb.toFixed(1)} MB)`;
     }
 
+    renderScoringPanel();
     drawCameraOverlay();
     state.rafUiId = requestAnimationFrame(uiLoop);
   }
@@ -1004,6 +1095,30 @@ export function bootArPage() {
 
   btnSeedCell.addEventListener('click', applySeedFromSelectors);
   btnClearSeed.addEventListener('click', clearSeedPrior);
+
+  if (selStartOrient) {
+    selStartOrient.addEventListener('change', () => {
+      const mode = selStartOrient.value || 'upright';
+      if (state.liveScorer) {
+        state.liveScorer.setStartOrientation(mode);
+        renderScoringPanel();
+      }
+      if (liveCfg.productFlags.orientLock && typeof screen !== 'undefined' && screen.orientation && typeof screen.orientation.lock === 'function') {
+        screen.orientation.lock('portrait-primary').catch(() => {});
+      }
+      setStatus(`Live scorer start orientation set to "${mode}" (score reset).`);
+    });
+  }
+
+  if (btnResetScore) {
+    btnResetScore.addEventListener('click', () => {
+      if (state.liveScorer) {
+        state.liveScorer.reset({ startOrientation: selStartOrient ? selStartOrient.value : 'upright' });
+        renderScoringPanel();
+      }
+      setStatus('Live scoring panel reset.');
+    });
+  }
 
   if (stageEl) {
     stageEl.addEventListener('click', () => {
