@@ -52,7 +52,7 @@ See `docs/DBC-zero-alloc-buffer-strategies.md` for the concrete buffer additions
 
 ## 5. Pipeline Architecture & Performance Budgets (720p / 1080p Input)
 
-- **North Star Goal (`4×4` Array Scan):** `16/16` locked in **`<= 4.0 s`** end-to-end with **`0` false positives**, `>= 30 fps` delivered, and A53-scaled `t_total <= 25 ms` median (`<= 33 ms` p95).
+- **North Star Goal (`4×4` Array Scan):** `16/16` locked in **`<= 1.0 s`** end-to-end with **`0` false positives** (the operator should be the limit, not the scanner; `<= 4.0 s` previous milestone, `<= 8.0 s` floor baseline), `>= 30 fps` delivered, and A53-scaled `t_total <= 25 ms` median (`<= 33 ms` p95).
 - **720p (`1280x720`) Target:** median `t_total <= 25 ms`.
 - **1080p (`1920x1080`) or native-resolution crop:** median `<= 25 ms` and `p95 <= 33 ms` (one 30 fps frame interval).
 - **Wall mapping:** adds at most `3 ms` median to `t_total`.
