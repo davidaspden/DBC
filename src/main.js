@@ -38,7 +38,18 @@ import { initOverlayDim } from './ui/overlay-dim.js';
 import { createPauseController } from './ui/pause.js';
 import { createTapeRecorder } from './tape/record.js';
 import { buildPlainTapeSidecar, downloadPlainTapeSidecar } from './tape/sidecar.js';
-import { createFrameToScreenMapper, readRealFrameSize, syncOverlayCanvasSize } from './ui/frame-map.js';
+import {
+  createFrameToScreenMapper,
+  readRealFrameSize,
+  syncOverlayCanvasSize,
+  createOverlayMotionPredictor,
+  resetOverlayMotionPredictor,
+  pushOverlayMotionSample,
+  computeOverlayShift,
+} from './ui/frame-map.js';
+import { createFlowSeedEstimator, computeFocalLengthPx } from './motion/seed.js';
+
+const DEG_TO_RAD = Math.PI / 180;
 
 const YUV_Y_FIRST_FORMATS = new Set(['I420', 'I420A', 'NV12', 'I422', 'I444']);
 const PLAIN_TAPE_MAX_FRAMES = 450;
@@ -172,6 +183,40 @@ const app = {
   tapeRecordEnabled: isOn('tapeRecord'),
   overlayAlignEnabled: isOn('overlayAlign'),
   verticalMode: isOn('verticalMode'),
+
+  // Speed Plan v3 flagged motion/queue/overlay controllers (all default OFF)
+  flowSeedEnabled: isOn('flowSeed'),
+  flowSeed: isOn('flowSeed') ? createFlowSeedEstimator() : null,
+  flowSeedPredictIn: { tFrameMs: 0, cropX: 0, cropY: 0, fPx: 0, dsScale: 4 },
+  flowSeedSplitIn: { flowDxFull: 0, flowDyFull: 0, flowConf: 0, tFrameMs: 0, fPx: 0, dsScale: 4 },
+
+  fastPollEnabled: isOn('fastPoll'),
+  workerWarmedUp: false,
+  extractingFrame: false,
+  queuedFrame: null,
+  spareLumaBuf: null,
+  spareWebcodecsBuf: null,
+
+  overlayPredictEnabled: isOn('overlayPredict'),
+  overlayPredictor: isOn('overlayPredict') ? createOverlayMotionPredictor() : null,
+  overlayMotionSample: {
+    tsMs: 0,
+    omegaXRad: 0,
+    omegaYRad: 0,
+    focalPx: 0,
+    flowVxPxPerSec: 0,
+    flowVyPxPerSec: 0,
+    flowDxPx: 0,
+    flowDyPx: 0,
+    dtMs: 0,
+  },
+  overlayShiftOut: { dx: 0, dy: 0 },
+  overlayBoxScratch: { x: 0, y: 0, w: 0, h: 0 },
+  overlayPt0Scratch: { x: 0, y: 0 },
+  overlayPt1Scratch: { x: 0, y: 0 },
+  overlayPtCScratch: { x: 0, y: 0 },
+  lastFlowResultTsMs: 0,
+  motionListenerAttached: false,
   fastShutterOn: false,
   closeFocusOn: false,
   pauseCtl: isOn('pauseCtl') ? createPauseController() : null,
@@ -413,6 +458,10 @@ function ensureWorker() {
 
 function ensureLumaBuffer(width, height) {
   const needed = Math.imul(width, height);
+  if (!app.lumaBuffer && app.fastPollEnabled && app.spareLumaBuf && app.spareLumaBuf.byteLength === needed) {
+    app.lumaBuffer = app.spareLumaBuf;
+    app.spareLumaBuf = null;
+  }
   if (!app.lumaBuffer || app.lumaBuffer.byteLength !== needed) {
     app.lumaBuffer = new Uint8Array(needed);
   }
@@ -525,6 +574,11 @@ async function extractLumaFrame(videoEl) {
         let allocSize = 0;
         try {
           allocSize = copyOpts ? frame.allocationSize(copyOpts) : frame.allocationSize();
+          if (!app.webcodecsBuf && app.fastPollEnabled && app.spareWebcodecsBuf && app.spareWebcodecsBuf.byteLength >= allocSize) {
+            app.webcodecsBuf = app.spareWebcodecsBuf;
+            app.webcodecsBufSize = app.spareWebcodecsBuf.byteLength;
+            app.spareWebcodecsBuf = null;
+          }
           if (!app.webcodecsBuf || app.webcodecsBufSize < allocSize) {
             app.webcodecsBuf = new Uint8Array(allocSize);
             app.webcodecsBufSize = allocSize;
@@ -699,9 +753,134 @@ function downloadLumaAsPGM(lumaBytes, width, height) {
 
 let lastTransferredWasWebCodecs = false;
 
+function recycleFrameBuffer(view, isWebCodecsScratch) {
+  if (!view) return;
+  if (isWebCodecsScratch) {
+    if (!app.webcodecsBuf) {
+      app.webcodecsBuf = view;
+      app.webcodecsBufSize = view.byteLength;
+    } else if (app.fastPollEnabled && !app.spareWebcodecsBuf) {
+      app.spareWebcodecsBuf = view;
+    } else {
+      app.webcodecsBuf = view;
+      app.webcodecsBufSize = view.byteLength;
+    }
+  } else {
+    if (!app.lumaBuffer) {
+      app.lumaBuffer = view;
+    } else if (app.fastPollEnabled && !app.spareLumaBuf) {
+      app.spareLumaBuf = view;
+    } else {
+      app.lumaBuffer = view;
+    }
+  }
+}
+
+function clearQueuedFrame() {
+  const q = app.queuedFrame;
+  if (!q) return;
+  app.queuedFrame = null;
+  if (q.buffer) {
+    recycleFrameBuffer(new Uint8Array(q.buffer), q.isWebCodecsScratch);
+  }
+}
+
+function ensureMotionSensorListener() {
+  if (app.motionListenerAttached || typeof window === 'undefined') return;
+  if (!app.flowSeedEnabled && !app.overlayPredictEnabled) return;
+  app.motionListenerAttached = true;
+  window.addEventListener('devicemotion', (ev) => {
+    if (!app.flowSeedEnabled && !app.overlayPredictEnabled) return;
+    const rr = ev.rotationRate;
+    if (!rr) return;
+    const beta = typeof rr.beta === 'number' && Number.isFinite(rr.beta) ? rr.beta : 0;
+    const gamma = typeof rr.gamma === 'number' && Number.isFinite(rr.gamma) ? rr.gamma : 0;
+    const omegaXRad = beta * DEG_TO_RAD;
+    const omegaYRad = gamma * DEG_TO_RAD;
+    const tsMs = performance.now();
+    if (app.flowSeedEnabled && app.flowSeed) {
+      app.flowSeed.pushGyroSample(tsMs, omegaXRad, omegaYRad);
+    }
+    if (app.overlayPredictEnabled && app.overlayPredictor) {
+      const s = app.overlayMotionSample;
+      s.tsMs = tsMs;
+      s.omegaXRad = omegaXRad;
+      s.omegaYRad = omegaYRad;
+      s.focalPx = computeFocalLengthPx(app.frameWidth || 1280, app.frameHeight || 720);
+      s.flowVxPxPerSec = 0;
+      s.flowVyPxPerSec = 0;
+      s.flowDxPx = 0;
+      s.flowDyPx = 0;
+      s.dtMs = 0;
+      pushOverlayMotionSample(app.overlayPredictor, s);
+    }
+  });
+}
+
+function dispatchLiveFrame(cap, frameTsMs) {
+  lastTransferredWasWebCodecs = cap.isWebCodecsScratch;
+  app.lastCropX = cap.cropX || 0;
+  app.lastCropY = cap.cropY || 0;
+  app.lastCropW = cap.width;
+  app.lastCropH = cap.height;
+  app.lastSrcW = cap.srcW || app.lastSrcW || cap.width;
+  app.lastSrcH = cap.srcH || app.lastSrcH || cap.height;
+  app.lastSendW = cap.width;
+  app.lastSendH = cap.height;
+  const frameId = ++app.frameId;
+  const tFrameMs = frameTsMs || app.lastFrameTs || performance.now();
+
+  const postMsg = {
+    type: 'frame',
+    frameId,
+    tFrameMs,
+    flags: toWorkerMask(),
+    vertical: app.verticalMode ? 1 : 0,
+    cropX: cap.cropX || 0,
+    cropY: cap.cropY || 0,
+    width: cap.width,
+    height: cap.height,
+    byteOffset: cap.byteOffset,
+    tCaptureMs: cap.tCaptureMs,
+    debug: app.debugOpen,
+    buffer: cap.buffer,
+  };
+
+  // P3 (`flowSeed`): attach predicted downsampled flow seed when enabled
+  if (app.flowSeedEnabled && app.flowSeed) {
+    const inp = app.flowSeedPredictIn;
+    inp.tFrameMs = tFrameMs;
+    inp.cropX = cap.cropX || 0;
+    inp.cropY = cap.cropY || 0;
+    inp.fPx = computeFocalLengthPx(app.lastSrcW || cap.width, app.lastSrcH || cap.height);
+    inp.dsScale = 4;
+    const seed = app.flowSeed.predict(inp);
+    postMsg.predFlowDxDs = seed.predDxDs;
+    postMsg.predFlowDyDs = seed.predDyDs;
+  }
+
+  app.worker.postMessage(postMsg, [cap.buffer]);
+}
+
 function handleWorkerMessage(event) {
   const msg = event.data;
-  if (!msg || msg.type !== 'result') return;
+  if (!msg) return;
+
+  // P7 (`fastPoll`): send one-time warmup message after worker reports 'ready'
+  if (msg.type === 'ready') {
+    if (app.fastPollEnabled && !app.workerWarmedUp && app.worker) {
+      app.workerWarmedUp = true;
+      app.worker.postMessage({
+        type: 'warmup',
+        width: msg.width || app.frameWidth,
+        height: msg.height || app.frameHeight,
+        flags: toWorkerMask(),
+      });
+    }
+    return;
+  }
+
+  if (msg.type !== 'result') return;
 
   app.workerBusy = false;
 
@@ -747,11 +926,19 @@ function handleWorkerMessage(event) {
         });
       }
     }
-    if (lastTransferredWasWebCodecs) {
-      app.webcodecsBuf = returnedView;
-      app.webcodecsBufSize = returnedView.byteLength;
-    } else {
-      app.lumaBuffer = returnedView;
+    recycleFrameBuffer(returnedView, lastTransferredWasWebCodecs);
+  }
+
+  // P7 (`fastPoll`): immediately dispatch the 1 queued latest frame if present
+  if (app.fastPollEnabled && app.state === 'SCANNING' && app.queuedFrame) {
+    const nextCap = app.queuedFrame;
+    app.queuedFrame = null;
+    app.workerBusy = true;
+    try {
+      dispatchLiveFrame(nextCap, nextCap.tFrameMs);
+    } catch (err) {
+      console.error('[main] Queued frame dispatch error:', err);
+      app.workerBusy = false;
     }
   }
 
@@ -769,6 +956,38 @@ function handleWorkerMessage(event) {
   }
 
   const now = performance.now();
+
+  // P3 (`flowSeed`) & P15 (`overlayPredict`): feed measured worker optical flow when confident
+  if ((app.flowSeedEnabled || app.overlayPredictEnabled) && msg.flowConf > 0) {
+    const resTsMs = msg.tFrameMs > 0 ? msg.tFrameMs : now;
+    if (app.flowSeedEnabled && app.flowSeed) {
+      const sp = app.flowSeedSplitIn;
+      sp.flowDxFull = msg.flowDx || 0;
+      sp.flowDyFull = msg.flowDy || 0;
+      sp.flowConf = msg.flowConf;
+      sp.tFrameMs = resTsMs;
+      sp.fPx = computeFocalLengthPx(app.lastSrcW || app.frameWidth, app.lastSrcH || app.frameHeight);
+      sp.dsScale = 4;
+      app.flowSeed.splitFlow(sp);
+    }
+    if (app.overlayPredictEnabled && app.overlayPredictor) {
+      const rawDt = app.lastFlowResultTsMs > 0 ? (resTsMs - app.lastFlowResultTsMs) : 33.333333333333336;
+      const dtMs = rawDt > 1 && rawDt <= 250 ? rawDt : 33.333333333333336;
+      const s = app.overlayMotionSample;
+      s.tsMs = resTsMs;
+      s.omegaXRad = 0;
+      s.omegaYRad = 0;
+      s.focalPx = 0;
+      s.flowVxPxPerSec = 0;
+      s.flowVyPxPerSec = 0;
+      s.flowDxPx = msg.flowDx || 0;
+      s.flowDyPx = msg.flowDy || 0;
+      s.dtMs = dtMs;
+      pushOverlayMotionSample(app.overlayPredictor, s);
+    }
+    app.lastFlowResultTsMs = resTsMs;
+  }
+
   app.fpsFrames++;
   if (app.fpsWindowStart === 0) {
     app.fpsWindowStart = now;
@@ -934,6 +1153,15 @@ function applyLiveFlagSideEffects(name, enabled) {
     if (els.hudStatsRow && !enabled) els.hudStatsRow.hidden = true;
   } else if (name === 'cropFollowRoi') app.cropFollowRoiEnabled = enabled;
   else if (name === 'overlayAlign') app.overlayAlignEnabled = enabled;
+  else if (name === 'flowSeed') {
+    app.flowSeedEnabled = enabled;
+    if (enabled && !app.flowSeed) app.flowSeed = createFlowSeedEstimator();
+    if (enabled) ensureMotionSensorListener();
+  } else if (name === 'overlayPredict') {
+    app.overlayPredictEnabled = enabled;
+    if (enabled && !app.overlayPredictor) app.overlayPredictor = createOverlayMotionPredictor();
+    if (enabled) ensureMotionSensorListener();
+  }
 }
 
 function redispatchStaticIfNeeded() {
@@ -1084,6 +1312,8 @@ function mountIndexDebugPanel() {
       applyLiveFlagSideEffects('hudStats', isOn('hudStats'));
       applyLiveFlagSideEffects('cropFollowRoi', isOn('cropFollowRoi'));
       applyLiveFlagSideEffects('overlayAlign', isOn('overlayAlign'));
+      applyLiveFlagSideEffects('flowSeed', isOn('flowSeed'));
+      applyLiveFlagSideEffects('overlayPredict', isOn('overlayPredict'));
       redispatchStaticIfNeeded();
     },
   });
@@ -1397,6 +1627,21 @@ function drawHudOverlay(msg) {
 
   if (!msg) return;
 
+  // P15 (`overlayPredict`): motion-compensate frame coordinates from capture to draw
+  let shiftDx = 0;
+  let shiftDy = 0;
+  if (app.overlayPredictEnabled && !app.isStaticMode && app.overlayPredictor) {
+    const drawTsMs = performance.now();
+    const captureTsMs = msg.tFrameMs > 0
+      ? msg.tFrameMs
+      : (msg.tCaptureMs > 0 ? (drawTsMs - msg.tCaptureMs - (msg.tTotalMs || 0)) : 0);
+    if (captureTsMs > 0) {
+      computeOverlayShift(app.overlayPredictor, captureTsMs, drawTsMs, app.overlayShiftOut);
+      shiftDx = app.overlayShiftOut.dx;
+      shiftDy = app.overlayShiftOut.dy;
+    }
+  }
+
   const dets = Array.isArray(msg.detections) && msg.detections.length > 0
     ? msg.detections
     : null;
@@ -1407,7 +1652,7 @@ function drawHudOverlay(msg) {
       const d = dets[i];
       if (d.roiW <= 0 || d.roiH <= 0) continue;
       const isFresh = app.isStaticMode || app.lastFrameNewPayloads.has(d.payload);
-      const box = fm.mapRectToScreen(d.roiX, d.roiY, d.roiW, d.roiH);
+      const box = fm.mapRectToScreen(d.roiX + shiftDx, d.roiY + shiftDy, d.roiW, d.roiH, app.overlayBoxScratch);
 
       // Bright green for newly captured barcode; calm blue for already-scanned box in view
       const boxColor = isFresh ? '#00ff7f' : '#38bdf8';
@@ -1417,12 +1662,12 @@ function drawHudOverlay(msg) {
 
       const rad = (d.thetaDeg * Math.PI) / 180;
       const halfFrame = Math.max(36 / Math.max(0.01, scale), d.roiMajorLen * 0.5);
-      const fx0 = d.x0 !== undefined && app.overlayAlignEnabled ? d.x0 : (d.roiCenterX - Math.cos(rad) * halfFrame);
-      const fy0 = d.y0 !== undefined && app.overlayAlignEnabled ? d.y0 : (d.roiCenterY - Math.sin(rad) * halfFrame);
-      const fx1 = d.x1 !== undefined && app.overlayAlignEnabled ? d.x1 : (d.roiCenterX + Math.cos(rad) * halfFrame);
-      const fy1 = d.y1 !== undefined && app.overlayAlignEnabled ? d.y1 : (d.roiCenterY + Math.sin(rad) * halfFrame);
-      const p0 = fm.mapFrameToScreen(fx0, fy0);
-      const p1 = fm.mapFrameToScreen(fx1, fy1);
+      const fx0 = (d.x0 !== undefined && app.overlayAlignEnabled ? d.x0 : (d.roiCenterX - Math.cos(rad) * halfFrame)) + shiftDx;
+      const fy0 = (d.y0 !== undefined && app.overlayAlignEnabled ? d.y0 : (d.roiCenterY - Math.sin(rad) * halfFrame)) + shiftDy;
+      const fx1 = (d.x1 !== undefined && app.overlayAlignEnabled ? d.x1 : (d.roiCenterX + Math.cos(rad) * halfFrame)) + shiftDx;
+      const fy1 = (d.y1 !== undefined && app.overlayAlignEnabled ? d.y1 : (d.roiCenterY + Math.sin(rad) * halfFrame)) + shiftDy;
+      const p0 = fm.mapFrameToScreen(fx0, fy0, app.overlayPt0Scratch);
+      const p1 = fm.mapFrameToScreen(fx1, fy1, app.overlayPt1Scratch);
       ctx.strokeStyle = isFresh ? '#ff33cc' : 'rgba(56, 189, 248, 0.7)';
       ctx.lineWidth = 2;
       ctx.beginPath();
@@ -1446,15 +1691,23 @@ function drawHudOverlay(msg) {
     return;
   }
 
-  const rBox = fm.mapRectToScreen(msg.roiX, msg.roiY, msg.roiW, msg.roiH);
+  const rBox = fm.mapRectToScreen(msg.roiX + shiftDx, msg.roiY + shiftDy, msg.roiW, msg.roiH, app.overlayBoxScratch);
   ctx.strokeStyle = msg.detected === 1 ? '#00ff7f' : '#38bdf8';
   ctx.lineWidth = msg.detected === 1 ? 3 : 2;
   ctx.strokeRect(rBox.x, rBox.y, rBox.w, rBox.h);
 
   const rad = (msg.thetaDeg * Math.PI) / 180;
   const halfFrame = Math.max(40 / Math.max(0.01, scale), msg.roiMajorLen * 0.5);
-  const p0 = fm.mapFrameToScreen(msg.roiCenterX - Math.cos(rad) * halfFrame, msg.roiCenterY - Math.sin(rad) * halfFrame);
-  const p1 = fm.mapFrameToScreen(msg.roiCenterX + Math.cos(rad) * halfFrame, msg.roiCenterY + Math.sin(rad) * halfFrame);
+  const p0 = fm.mapFrameToScreen(
+    msg.roiCenterX - Math.cos(rad) * halfFrame + shiftDx,
+    msg.roiCenterY - Math.sin(rad) * halfFrame + shiftDy,
+    app.overlayPt0Scratch
+  );
+  const p1 = fm.mapFrameToScreen(
+    msg.roiCenterX + Math.cos(rad) * halfFrame + shiftDx,
+    msg.roiCenterY + Math.sin(rad) * halfFrame + shiftDy,
+    app.overlayPt1Scratch
+  );
   ctx.strokeStyle = msg.detected === 1 ? '#ff33cc' : 'rgba(255, 51, 204, 0.75)';
   ctx.lineWidth = 2.5;
   ctx.beginPath();
@@ -1462,7 +1715,7 @@ function drawHudOverlay(msg) {
   ctx.lineTo(p1.x, p1.y);
   ctx.stroke();
 
-  const pC = fm.mapFrameToScreen(msg.roiCenterX, msg.roiCenterY);
+  const pC = fm.mapFrameToScreen(msg.roiCenterX + shiftDx, msg.roiCenterY + shiftDy, app.overlayPtCScratch);
   ctx.fillStyle = '#ffe600';
   ctx.beginPath();
   ctx.arc(pC.x, pC.y, 4, 0, Math.PI * 2);
@@ -1487,8 +1740,38 @@ async function pumpVideoFrame() {
     els.statusDot.dataset.state = 'scanning';
   }
 
+  if (app.fastPollEnabled) {
+    // P7 (`fastPoll`): 1 frame in-flight + 1 queued latest frame slot (replacing older unstarted frame)
+    if (els.video.readyState >= 2 && !app.extractingFrame) {
+      app.extractingFrame = true;
+      const frameTsMs = app.lastFrameTs || performance.now();
+      try {
+        const cap = await extractLumaFrame(els.video);
+        app.extractingFrame = false;
+        if (app.state !== 'SCANNING') {
+          recycleFrameBuffer(new Uint8Array(cap.buffer), cap.isWebCodecsScratch);
+          return;
+        }
+        cap.tFrameMs = frameTsMs;
+        if (!app.workerBusy) {
+          app.workerBusy = true;
+          dispatchLiveFrame(cap, frameTsMs);
+        } else {
+          // Supersede any older unstarted queued frame and recycle its buffer cleanly
+          clearQueuedFrame();
+          app.queuedFrame = cap;
+        }
+      } catch (err) {
+        console.error('[main] Frame dispatch error:', err);
+        app.extractingFrame = false;
+      }
+    }
+    return;
+  }
+
   if (!app.workerBusy && els.video.readyState >= 2) {
     app.workerBusy = true;
+    const frameTsMs = app.lastFrameTs || performance.now();
     try {
       const cap = await extractLumaFrame(els.video);
       if (app.state !== 'SCANNING') {
@@ -1501,34 +1784,7 @@ async function pumpVideoFrame() {
         app.workerBusy = false;
         return;
       }
-      lastTransferredWasWebCodecs = cap.isWebCodecsScratch;
-      app.lastCropX = cap.cropX || 0;
-      app.lastCropY = cap.cropY || 0;
-      app.lastCropW = cap.width;
-      app.lastCropH = cap.height;
-      app.lastSrcW = cap.srcW || app.lastSrcW || cap.width;
-      app.lastSrcH = cap.srcH || app.lastSrcH || cap.height;
-      app.lastSendW = cap.width;
-      app.lastSendH = cap.height;
-      const frameId = ++app.frameId;
-      app.worker.postMessage(
-        {
-          type: 'frame',
-          frameId,
-          tFrameMs: app.lastFrameTs || performance.now(),
-          flags: toWorkerMask(),
-          vertical: app.verticalMode ? 1 : 0,
-          cropX: cap.cropX || 0,
-          cropY: cap.cropY || 0,
-          width: cap.width,
-          height: cap.height,
-          byteOffset: cap.byteOffset,
-          tCaptureMs: cap.tCaptureMs,
-          debug: app.debugOpen,
-          buffer: cap.buffer,
-        },
-        [cap.buffer]
-      );
+      dispatchLiveFrame(cap, frameTsMs);
     } catch (err) {
       console.error('[main] Frame dispatch error:', err);
       app.workerBusy = false;
@@ -1562,6 +1818,11 @@ async function startScanning(deviceId = null) {
   app.sourceTag = 'CAM';
   app.lastResult = null;
   app.followCropCtl.reset();
+  if (app.flowSeed) app.flowSeed.reset();
+  if (app.overlayPredictor) resetOverlayMotionPredictor(app.overlayPredictor);
+  app.lastFlowResultTsMs = 0;
+  clearQueuedFrame();
+  app.extractingFrame = false;
   app.useWebCodecs = typeof VideoFrame !== 'undefined';
   clearHudCanvas();
 
@@ -1650,6 +1911,10 @@ function stopScanning() {
   }
   app.rafHandle = 0;
   app.vfcHandle = 0;
+  clearQueuedFrame();
+  app.extractingFrame = false;
+  if (app.overlayPredictor) resetOverlayMotionPredictor(app.overlayPredictor);
+  app.lastFlowResultTsMs = 0;
 
   if (app.camera) {
     stopCamera(app.camera.stream);
@@ -2270,6 +2535,10 @@ if (app.overlayAlignEnabled && typeof ResizeObserver === 'function') {
   const ro = new ResizeObserver(redrawOverlayIfPresent);
   ro.observe(els.canvas);
   if (els.video) ro.observe(els.video);
+}
+
+if (app.flowSeedEnabled || app.overlayPredictEnabled) {
+  ensureMotionSensorListener();
 }
 
 mountIndexDebugPanel();
