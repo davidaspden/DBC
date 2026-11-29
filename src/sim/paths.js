@@ -176,6 +176,31 @@ export function computeOptics({
 }
 
 /**
+ * Computes effective pixels-per-module (ppm) accounting for perspective foreshortening
+ * along the barcode scan axis (`cos(pitchDeg)` for vertical ladder labels, `cos(yawDeg)`
+ * for horizontal picket labels) at slant distance `distanceIn`.
+ *
+ * @param {Parameters<typeof computeOptics>[0] & { pitchDeg?: number, yawDeg?: number }} params
+ */
+export function computeEffectivePpm(params) {
+  const base = computeOptics(params);
+  const pitchDeg = Number.isFinite(params?.pitchDeg) ? params.pitchDeg : 0;
+  const yawDeg = Number.isFinite(params?.yawDeg) ? params.yawDeg : 0;
+  const orient = params?.orientation ?? params?.label?.orientation ?? 'ladder';
+  const tiltDeg = orient === 'picket' ? yawDeg : pitchDeg;
+  const cosSquash = Math.max(0, Math.cos(tiltDeg * DEG2RAD));
+  const effectivePpm = base.ppm * cosSquash;
+  return {
+    ...base,
+    pitchDeg,
+    yawDeg,
+    cosSquash,
+    effectivePpm,
+    effectiveNyquistOk: effectivePpm >= 2.0,
+  };
+}
+
+/**
  * Builds an arc-length-parameterized polyline from control points `[{x, y}, ...]`.
  */
 function buildPolyline(points) {
@@ -286,6 +311,11 @@ export function buildWallPolylines(geom = {}) {
     { x: cc(lastR, 0).x - 2, y: cc(lastR, 0).y - 1 },
   ]);
 
+  const bottomRowDip = buildPolyline([
+    { x: cc(lastR, 0).x - 2, y: cc(lastR, 0).y },
+    { x: cc(lastR, lastC).x + 2, y: cc(lastR, lastC).y },
+  ]);
+
   return {
     'snake-h': snakeH,
     'snake-h-fast-step': snakeH,
@@ -293,6 +323,7 @@ export function buildWallPolylines(geom = {}) {
     'snake-v': snakeV,
     'row-sweep': rowSweep,
     'diagonal-tilt': diagonal,
+    'bottom-row-dip': bottomRowDip,
   };
 }
 
@@ -302,6 +333,7 @@ const SNAKE_H_POLY = DEFAULT_POLYLINES['snake-h'];
 const SNAKE_V_POLY = DEFAULT_POLYLINES['snake-v'];
 const ROW_SWEEP_POLY = DEFAULT_POLYLINES['row-sweep'];
 const DIAGONAL_POLY = DEFAULT_POLYLINES['diagonal-tilt'];
+const BOTTOM_ROW_DIP_POLY = DEFAULT_POLYLINES['bottom-row-dip'];
 
 const polylineCache = new Map();
 function getPolylinesForConfig(cfg) {
@@ -327,6 +359,9 @@ function getPolylinesForConfig(cfg) {
   return cached;
 }
 
+export const BOTTOM_ROW_PITCH_MIN_DEG = -60;
+export const BOTTOM_ROW_PITCH_MAX_DEG = -20;
+
 export const PATH_DEFINITIONS = [
   { id: 'snake-h', label: 'Snake Horizontal (4 rows)', lengthIn: SNAKE_H_POLY.totalLength },
   { id: 'snake-h-fast-step', label: 'Snake Horizontal (fast row step)', lengthIn: SNAKE_H_POLY.totalLength },
@@ -334,6 +369,7 @@ export const PATH_DEFINITIONS = [
   { id: 'pan-snake', label: 'Stand-Back Pan (Gimbal)', lengthIn: SNAKE_H_POLY.totalLength },
   { id: 'row-sweep', label: 'Single Row Sweep (R2)', lengthIn: ROW_SWEEP_POLY.totalLength },
   { id: 'diagonal-tilt', label: 'Tilted Diagonal (±15° roll)', lengthIn: DIAGONAL_POLY.totalLength },
+  { id: 'bottom-row-dip', label: 'Bottom Row Dip (-20° to -60° pitch)', lengthIn: BOTTOM_ROW_DIP_POLY.totalLength },
   { id: 'manual', label: 'Manual Drag / Zoom', lengthIn: 0 },
 ];
 
@@ -445,6 +481,19 @@ export function sampleCameraPose(pathId, tSec, cfg) {
     pitchDeg = Math.atan2(s.y, horizDist) * RAD2DEG;
   } else if (pathId === 'diagonal-tilt') {
     rollDeg = 15 * Math.sin(tSec * 1.45);
+  } else if (pathId === 'bottom-row-dip') {
+    // Sweep across bottom row aiming downward at pitchDeg (fixed if cfg.pitchDeg is set,
+    // else sweeping from pitchStartDeg [-20°] to pitchEndDeg [-60°] across progress [0..1]).
+    // Camera stays at slant distance `zBase` from target `(s.x, s.y, 0)` so foreshortening is `cos(pitchDeg)`.
+    const pitchStart = Number.isFinite(cfg.pitchStartDeg) ? cfg.pitchStartDeg : BOTTOM_ROW_PITCH_MAX_DEG;
+    const pitchEnd = Number.isFinite(cfg.pitchEndDeg) ? cfg.pitchEndDeg : BOTTOM_ROW_PITCH_MIN_DEG;
+    pitchDeg = Number.isFinite(cfg.pitchDeg)
+      ? cfg.pitchDeg
+      : (pitchStart + (pitchEnd - pitchStart) * progress);
+    const pRad = pitchDeg * DEG2RAD;
+    x = s.x;
+    y = s.y - zBase * Math.sin(pRad);
+    z = zBase * Math.cos(pRad);
   }
 
   if (measuredMotionHook !== null) {
@@ -479,6 +528,71 @@ export function sampleCameraPose(pathId, tSec, cfg) {
     progress,
     durationSec,
     finished,
+  };
+}
+
+/**
+ * Samples a static or slow-sweep bottom-row dip pose at a specific downward pitch angle
+ * (e.g. `0°` or `-20°..-60°`) aimed at `(targetX, targetY, 0)` from slant distance `distanceIn`.
+ *
+ * - Static mode: pass `cfg.targetX` (and optional `cfg.targetY`, defaulting to bottom-row center)
+ *   or `cfg.speedInPerSec === 0`.
+ * - Slow-sweep mode: omit `cfg.targetX` and pass `tSec` + `cfg.speedInPerSec` (> 0) to sweep
+ *   horizontally across the bottom row at the fixed `pitchDeg`.
+ *
+ * @param {number} pitchDeg
+ * @param {number} [tSec=0]
+ * @param {{
+ *   distanceIn?: number,
+ *   speedInPerSec?: number,
+ *   jitter?: number,
+ *   loop?: boolean,
+ *   targetX?: number,
+ *   targetY?: number,
+ *   yawDeg?: number,
+ *   rollDeg?: number,
+ *   scene?: object,
+ * }} [cfg]
+ */
+export function sampleBottomRowPose(pitchDeg, tSec = 0, cfg = {}) {
+  const resolvedPitch = Number.isFinite(pitchDeg) ? pitchDeg : BOTTOM_ROW_PITCH_MAX_DEG;
+  const hasExplicitTarget = Number.isFinite(cfg.targetX) || cfg.speedInPerSec === 0;
+  if (!hasExplicitTarget) {
+    return sampleCameraPose('bottom-row-dip', tSec, {
+      ...cfg,
+      pitchDeg: resolvedPitch,
+    });
+  }
+
+  const zBase = Math.max(4, cfg.distanceIn || 12);
+  const polys = getPolylinesForConfig(cfg);
+  const poly = polys['bottom-row-dip'];
+  const defaultTargetY = poly.points[0].y;
+  const targetX = Number.isFinite(cfg.targetX) ? cfg.targetX : 0;
+  const targetY = Number.isFinite(cfg.targetY) ? cfg.targetY : defaultTargetY;
+  const pRad = resolvedPitch * DEG2RAD;
+  const yawDeg = Number.isFinite(cfg.yawDeg) ? cfg.yawDeg : 0;
+  const rollDeg = Number.isFinite(cfg.rollDeg) ? cfg.rollDeg : 0;
+  const x = targetX;
+  const y = targetY - zBase * Math.sin(pRad);
+  const z = Math.max(4, zBase * Math.cos(pRad));
+
+  return {
+    x,
+    y,
+    z,
+    yawDeg,
+    pitchDeg: resolvedPitch,
+    rollDeg,
+    targetX,
+    targetY,
+    speedInPerSec: 0,
+    vxInPerSec: 0,
+    vyInPerSec: 0,
+    alongScanSpeedInPerSec: 0,
+    progress: 0,
+    durationSec: 0,
+    finished: false,
   };
 }
 
