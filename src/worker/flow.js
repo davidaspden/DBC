@@ -18,7 +18,7 @@
 const TILE_GRID = 3;
 const MAX_TILES = TILE_GRID * TILE_GRID; // 9
 const TILE_SIZE = 32;
-const SEARCH_RADIUS = 6;
+export const SEARCH_RADIUS = 6;
 const TEXTURE_MIN_SUM = 1600; // ~6.25 mean |grad| over 256 subsampled pixels
 const MIN_QUAL_Q8 = 22;       // ~0.086 second-best peak margin
 
@@ -46,6 +46,8 @@ export function createFlowState(dsW = 320, dsH = 180) {
     conf: 0,
     tilesAccepted: 0,
     tilesTried: 0,
+    borderRejected: 0,
+    seedClamped: 0,
     tFlowMs: 0,
   };
 }
@@ -60,6 +62,8 @@ export function resetFlowState(flowState) {
   flowState.conf = 0;
   flowState.tilesAccepted = 0;
   flowState.tilesTried = 0;
+  flowState.borderRejected = 0;
+  flowState.seedClamped = 0;
   flowState.tFlowMs = 0;
 }
 
@@ -133,31 +137,54 @@ export function computeOpticalFlow(
     flowState.conf = 0;
     flowState.tilesAccepted = 0;
     flowState.tilesTried = 0;
+    flowState.borderRejected = 0;
+    flowState.seedClamped = 0;
     flowState.tFlowMs = 0;
     return 0;
   }
 
   if (flowState.hasPrev === 0) {
-    prev.set(curDsLuma.length === nPx ? curDsLuma : curDsLuma.subarray(0, nPx));
+    for (let i = 0; i < nPx; i++) prev[i] = curDsLuma[i];
     flowState.hasPrev = 1;
     flowState.dxFullPx = 0;
     flowState.dyFullPx = 0;
     flowState.conf = 0;
     flowState.tilesAccepted = 0;
     flowState.tilesTried = 0;
+    flowState.borderRejected = 0;
+    flowState.seedClamped = 0;
     flowState.tFlowMs = measure ? performance.now() - t0 : 0;
     return 0;
   }
 
-  // Clamp predicted shift so search window stays safely inside frame
+  // Reject incoming predicted seed if it would be clamped to frame/search bounds or exceeds 35% of frame extent
+  const rawPredX = predDxDs == null ? 0 : predDxDs;
+  const rawPredY = predDyDs == null ? 0 : predDyDs;
   const maxPredX = Math.max(0, ((w - TILE_SIZE) >> 1) - SEARCH_RADIUS - 2) | 0;
   const maxPredY = Math.max(0, ((h - TILE_SIZE) >> 1) - SEARCH_RADIUS - 2) | 0;
-  let px0 = Math.round(predDxDs || 0) | 0;
-  let py0 = Math.round(predDyDs || 0) | 0;
-  if (px0 < -maxPredX) px0 = -maxPredX;
-  else if (px0 > maxPredX) px0 = maxPredX;
-  if (py0 < -maxPredY) py0 = -maxPredY;
-  else if (py0 > maxPredY) py0 = maxPredY;
+  const maxShiftX = (Math.imul(w, 7) / 20) | 0; // 35% of frame width
+  const maxShiftY = (Math.imul(h, 7) / 20) | 0; // 35% of frame height
+  const limX = maxPredX < maxShiftX ? maxPredX : maxShiftX;
+  const limY = maxPredY < maxShiftY ? maxPredY : maxShiftY;
+
+  if (
+    !(rawPredX >= -limX && rawPredX <= limX) ||
+    !(rawPredY >= -limY && rawPredY <= limY)
+  ) {
+    for (let i = 0; i < nPx; i++) prev[i] = curDsLuma[i];
+    flowState.dxFullPx = 0;
+    flowState.dyFullPx = 0;
+    flowState.conf = 0;
+    flowState.tilesAccepted = 0;
+    flowState.tilesTried = 0;
+    flowState.borderRejected = 0;
+    flowState.seedClamped = 1;
+    flowState.tFlowMs = measure ? performance.now() - t0 : 0;
+    return 0;
+  }
+
+  const px0 = Math.round(rawPredX) | 0;
+  const py0 = Math.round(rawPredY) | 0;
 
   // Tile bounds guaranteeing (tx + sx) in [0 .. w - TILE_SIZE] and (ty + sy) in [0 .. h - TILE_SIZE]
   const minTx = Math.max(2, (SEARCH_RADIUS + 2 - px0)) | 0;
@@ -166,12 +193,14 @@ export function computeOpticalFlow(
   const maxTy = Math.min(h - TILE_SIZE - 2, (h - TILE_SIZE - SEARCH_RADIUS - 2 - py0)) | 0;
 
   if (maxTx < minTx || maxTy < minTy) {
-    prev.set(curDsLuma.length === nPx ? curDsLuma : curDsLuma.subarray(0, nPx));
+    for (let i = 0; i < nPx; i++) prev[i] = curDsLuma[i];
     flowState.dxFullPx = 0;
     flowState.dyFullPx = 0;
     flowState.conf = 0;
     flowState.tilesAccepted = 0;
     flowState.tilesTried = 0;
+    flowState.borderRejected = 0;
+    flowState.seedClamped = 1;
     flowState.tFlowMs = measure ? performance.now() - t0 : 0;
     return 0;
   }
@@ -181,6 +210,7 @@ export function computeOpticalFlow(
   const tileQualQ8 = flowState.tileQualQ8;
   let tried = 0;
   let accepted = 0;
+  let borderRejected = 0;
   let qualSumQ8 = 0;
 
   const spanX = (maxTx - minTx) | 0;
@@ -245,6 +275,19 @@ export function computeOpticalFlow(
         }
       }
 
+      // Reject tiles whose best SAD match lands on the search-window border (|best - seed| === R)
+      const bestRelX = (bestSx - px0) | 0;
+      const bestRelY = (bestSy - py0) | 0;
+      if (
+        bestRelX <= -SEARCH_RADIUS ||
+        bestRelX >= SEARCH_RADIUS ||
+        bestRelY <= -SEARCH_RADIUS ||
+        bestRelY >= SEARCH_RADIUS
+      ) {
+        borderRejected++;
+        continue;
+      }
+
       // Second-best SAD at least 2 ds-px away from best peak (avoids counting same trough)
       for (let dy = -SEARCH_RADIUS; dy <= SEARCH_RADIUS; dy += 2) {
         const sy = (py0 + dy) | 0;
@@ -300,6 +343,8 @@ export function computeOpticalFlow(
 
   flowState.tilesTried = tried;
   flowState.tilesAccepted = accepted;
+  flowState.borderRejected = borderRejected;
+  flowState.seedClamped = 0;
 
   if (accepted > 0) {
     const medDxQ8 = medianInt(tileDxQ8, accepted, flowState.sortBuf);
