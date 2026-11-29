@@ -1,19 +1,23 @@
 /**
- * M7a — `ar.html` Live Raw Dotted-Wall Capture Controller (`src/ar/app.js`).
+ * M7a / M7b — `ar.html` Live AR Wall Tracker, Compositor & Capture Controller (`src/ar/app.js`).
  *
- * Wave 1 scope:
- *  - Strictly gated behind `arWall` sim flag (`resolveSimFlags` via `evaluateArPageAccess`).
- *    When off, displays "AR wall mode is disabled" and never starts camera or sensors.
- *  - Reuses `src/camera.js` (`startCamera`, `stopCamera`, `setExposure`, `getExposureInfo`,
- *    `setTorch`, `listVideoDevices`, `pickBackCameras`) with zero edits to `camera.js`.
- *  - Reuses `src/array/orient.js` (`createOrientationTracker`, `extractPanTiltRollDeg`) plus
- *    a passive `devicemotion` listener for raw gyro/accel recording.
- *  - Reuses `src/ar/layout.js` (M0) with live layout editor persisted to `localStorage`.
- *  - Reuses `src/ar/tape.js` (wrapping `src/tape/record.js`) to record raw uncomposited
- *    Y-plane frames + sensors + `meta.camera` and download `.dbct` + `.layout.json` sidecar.
+ * Strictly gated behind `arWall` sim flag (`resolveArLiveConfig`). When disabled, displays
+ * "AR wall mode is disabled" and never starts camera, sensors, or Web Worker.
+ *
+ * Live frame pipeline (zero per-frame typed-array allocations in hot loop):
+ *  1. Extract raw camera Y-plane luma into pre-allocated `state.lumaBuf`.
+ *  2. Track on RAW luma (`createWallTracker` M4 + optional `arGyroPrior`) and estimate wall
+ *     photometry (`createPhotometryEstimator` M5).
+ *  3. Record RAW uncomposited frame + `serializeTrackerMeta` + `serializePhotometryMeta`
+ *     to `createArTapeRecorder` (M8) when recording (or opt-in composited frames).
+ *  4. Composite synthetic scene labels (`createCompositor` M6) into a pre-allocated recycled
+ *     worker buffer when Composite is ON and tracker is LOCKED/COASTING.
+ *  5. Dispatch working buffer to `src/worker/scanner.worker.js` with `?flags=` product bitmask.
+ *  6. Render dots, projected label quads, and green worker detections via `mapFrameToScreen`.
  */
 
 import { SIM_STORAGE_KEY } from '../sim/simflags.js';
+import { STORAGE_KEY as PRODUCT_FLAGS_STORAGE_KEY } from '../flags.js';
 import {
   startCamera,
   stopCamera,
@@ -25,7 +29,11 @@ import {
 } from '../camera.js';
 import { formatExposureLabel } from '../capture/exposure.js';
 import { createOrientationTracker, extractPanTiltRollDeg } from '../array/orient.js';
-import { readRealFrameSize, syncOverlayCanvasSize } from '../ui/frame-map.js';
+import {
+  readRealFrameSize,
+  syncOverlayCanvasSize,
+  createFrameToScreenMapper,
+} from '../ui/frame-map.js';
 import {
   createArLayout,
   saveArLayoutToStorage,
@@ -33,21 +41,35 @@ import {
   serializeArLayout,
   deserializeArLayout,
 } from './layout.js';
-import { createArTapeRecorder, extractCameraMeta } from './tape.js';
 import {
-  evaluateArPageAccess,
+  createArTapeRecorder,
+  extractCameraMeta,
+  serializeTrackerMeta,
+  serializePhotometryMeta,
+} from './tape.js';
+import {
+  TRACK_LOCKED,
+  TRACK_COASTING,
+  TRACK_LOST,
+  TRACK_STATE_NAMES,
+} from './tracker.js';
+import { projectSceneLabels } from './score.js';
+import {
+  resolveArLiveConfig,
   buildLayoutFromEditorInput,
   createFpsMeter,
   computeCentreBandCrop,
   estimateRecordingBudget,
   computePreviewWallTransform,
+  createLiveArPipeline,
+  formatArTelemetry,
 } from './app-logic.js';
 
 const YUV_Y_FIRST_FORMATS = new Set(['I420', 'I420A', 'NV12', 'I422', 'I444']);
 
-function readStoredSimFlags() {
+function readStoredJson(key) {
   try {
-    const raw = localStorage.getItem(SIM_STORAGE_KEY);
+    const raw = localStorage.getItem(key);
     if (!raw) return null;
     const parsed = JSON.parse(raw);
     return parsed && typeof parsed === 'object' ? parsed : null;
@@ -61,13 +83,14 @@ export function bootArPage() {
   const appView = document.getElementById('ar-app-view');
   const disabledMsgEl = document.getElementById('ar-disabled-msg');
 
-  const access = evaluateArPageAccess({
+  const liveCfg = resolveArLiveConfig({
     search: window.location.search,
-    stored: readStoredSimFlags(),
+    storedSim: readStoredJson(SIM_STORAGE_KEY),
+    storedFlags: readStoredJson(PRODUCT_FLAGS_STORAGE_KEY),
   });
 
-  if (!access.enabled) {
-    if (disabledMsgEl) disabledMsgEl.textContent = access.message;
+  if (!liveCfg.enabled) {
+    if (disabledMsgEl) disabledMsgEl.textContent = liveCfg.message;
     if (disabledView) disabledView.hidden = false;
     if (appView) appView.hidden = true;
     return;
@@ -77,6 +100,7 @@ export function bootArPage() {
   if (appView) appView.hidden = false;
 
   // DOM references
+  const stageEl = document.getElementById('cam-stage');
   const videoEl = document.getElementById('cam-video');
   const overlayCanvas = document.getElementById('cam-overlay');
   const overlayCtx = overlayCanvas.getContext('2d');
@@ -84,6 +108,8 @@ export function bootArPage() {
   const schematicCtx = schematicCanvas.getContext('2d');
 
   const btnCamera = document.getElementById('btn-camera');
+  const btnCompose = document.getElementById('btn-compose');
+  const btnShowDots = document.getElementById('btn-show-dots');
   const btnRecord = document.getElementById('btn-record');
   const btnDownloadSidecar = document.getElementById('btn-download-sidecar');
   const btnTorch = document.getElementById('btn-torch');
@@ -92,10 +118,21 @@ export function bootArPage() {
   const selRes = document.getElementById('sel-res');
   const selCrop = document.getElementById('sel-crop');
   const selEveryNth = document.getElementById('sel-everynth');
+  const selRecMode = document.getElementById('sel-rec-mode');
+  const selSeedRow = document.getElementById('sel-seed-row');
+  const selSeedCol = document.getElementById('sel-seed-col');
+  const btnSeedCell = document.getElementById('btn-seed-cell');
+  const btnClearSeed = document.getElementById('btn-clear-seed');
+  const hudSeed = document.getElementById('hud-seed');
   const inpLighting = document.getElementById('inp-lighting');
   const inpNotes = document.getElementById('inp-notes');
 
   const hudStatus = document.getElementById('hud-status');
+  const hudTrackState = document.getElementById('hud-track-state');
+  const hudDots = document.getElementById('hud-dots');
+  const hudRms = document.getElementById('hud-rms');
+  const hudArMs = document.getElementById('hud-ar-ms');
+  const hudWorkerMs = document.getElementById('hud-worker-ms');
   const hudRes = document.getElementById('hud-res');
   const hudFps = document.getElementById('hud-fps');
   const hudExp = document.getElementById('hud-exp');
@@ -123,29 +160,53 @@ export function bootArPage() {
   const btnExportLayout = document.getElementById('btn-export-layout');
   const inpImportLayout = document.getElementById('inp-import-layout');
 
-  const activeFlagNames = Object.keys(access.flags).filter((k) => access.flags[k]);
-  hudFlags.textContent = `Flags: ${activeFlagNames.join(', ') || 'none'}`;
+  const activeSimNames = Object.keys(liveCfg.simFlags).filter((k) => liveCfg.simFlags[k]);
+  const activeProdNames = Object.keys(liveCfg.productFlags).filter((k) => liveCfg.productFlags[k]);
+  hudFlags.textContent =
+    `Sim: ${activeSimNames.join(', ') || 'none'} | Flags: ${activeProdNames.join(', ') || 'none'}`;
 
   // Persistent M0 layout state
   let currentLayout = loadArLayoutFromStorage() || createArLayout();
 
-  // Camera, capture & sensor state
-  const orient = createOrientationTracker({ gravityZero: false });
+  // Camera, capture, sensor & live AR pipeline state
+  const orient = createOrientationTracker({ gravityZero: Boolean(liveCfg.productFlags.orientGravityZero) });
   const fpsMeter = createFpsMeter(1000);
   const anglesTmp = { panDeg: 0, tiltDeg: 0, rollDeg: 0 };
+  const ptScratch = { x: 0, y: 0 };
+  const rectScratch = { x: 0, y: 0, w: 0, h: 0 };
 
   const state = {
     running: false,
     stream: null,
     track: null,
+    fullW: 1280,
+    fullH: 720,
     frameW: 1280,
     frameH: 720,
+    cropX: 0,
+    cropY: 0,
+    hfovDeg: 60,
     torchOn: false,
     fastShutterOn: false,
+    composeOn: liveCfg.defaultCompose,
+    showDotsOn: liveCfg.defaultShowDots,
+    gyroPriorOn: liveCfg.defaultGyroPrior,
     frameId: 0,
+    prevFrameMs: null,
     useWebCodecs: typeof VideoFrame !== 'undefined',
     webcodecsBuf: null,
     lumaBuf: null,
+    workerBuf: null,
+    workerBusy: false,
+    worker: null,
+    arPipeline: null,
+    lastArStep: null,
+    lastWorkerDets: [],
+    lastWorkerMs: 0,
+    lastWorkerRoiMs: 0,
+    lastWorkerDecodeMs: 0,
+    lastPayload: '',
+    activeSeed: null,
     fallbackCanvas: null,
     fallbackCtx: null,
     recording: false,
@@ -163,6 +224,36 @@ export function bootArPage() {
     hudStatus.dataset.level = level;
   }
 
+  function syncToggleButtons() {
+    btnCompose.textContent = state.composeOn ? 'Composite: ON' : 'Composite: OFF';
+    btnCompose.classList.toggle('active', state.composeOn);
+    btnShowDots.textContent = state.showDotsOn ? 'Dots: ON' : 'Dots: OFF';
+    btnShowDots.classList.toggle('active', state.showDotsOn);
+  }
+
+  function syncSeedSelectors(layout) {
+    const rows = Math.max(1, (layout.config.rows | 0) || 4);
+    const cols = Math.max(1, (layout.config.cols | 0) || 4);
+    const prevR = Math.min(rows - 1, Math.max(0, Number.parseInt(selSeedRow.value, 10) || 0));
+    const prevC = Math.min(cols - 1, Math.max(0, Number.parseInt(selSeedCol.value, 10) || 0));
+    selSeedRow.innerHTML = '';
+    for (let r = 0; r < rows; r++) {
+      const opt = document.createElement('option');
+      opt.value = String(r);
+      opt.textContent = `R${r + 1}`;
+      selSeedRow.appendChild(opt);
+    }
+    selSeedCol.innerHTML = '';
+    for (let c = 0; c < cols; c++) {
+      const opt = document.createElement('option');
+      opt.value = String(c);
+      opt.textContent = `C${c + 1}`;
+      selSeedCol.appendChild(opt);
+    }
+    selSeedRow.value = String(prevR);
+    selSeedCol.value = String(prevC);
+  }
+
   function populateEditorFromLayout(layout) {
     edTier.value = layout.config.tier;
     edCols.value = String(layout.config.cols);
@@ -177,6 +268,7 @@ export function bootArPage() {
     edDotOverrides.value = Array.isArray(layout.measured?.dots) && layout.measured.dots.length > 0
       ? JSON.stringify(layout.measured.dots)
       : '';
+    syncSeedSelectors(layout);
     renderLayoutSummaryAndWarnings(layout, []);
     drawLayoutSchematic(layout);
   }
@@ -231,7 +323,7 @@ export function bootArPage() {
       schematicCtx.stroke();
     }
 
-    // Label centre markers (faint rectangles)
+    // Label centre markers
     schematicCtx.strokeStyle = 'rgba(16, 185, 129, 0.5)';
     for (let i = 0; i < layout.labels.length; i++) {
       const lb = layout.labels[i];
@@ -274,11 +366,15 @@ export function bootArPage() {
       (est.recommendDownscale ? ' — use 720p or crop for long sessions' : '');
   }
 
-  function ensureCaptureBuffers(w, h) {
+  function ensurePipelineAndBuffers(w, h) {
     state.frameW = w;
     state.frameH = h;
-    if (!state.lumaBuf || state.lumaBuf.byteLength !== w * h) {
-      state.lumaBuf = new Uint8Array(w * h);
+    const bytes = w * h;
+    if (!state.lumaBuf || state.lumaBuf.byteLength !== bytes) {
+      state.lumaBuf = new Uint8Array(bytes);
+    }
+    if (!state.workerBusy && (!state.workerBuf || state.workerBuf.byteLength !== bytes)) {
+      state.workerBuf = new ArrayBuffer(bytes);
     }
     if (!state.fallbackCanvas || state.fallbackCanvas.width !== w || state.fallbackCanvas.height !== h) {
       state.fallbackCanvas = typeof OffscreenCanvas !== 'undefined'
@@ -286,6 +382,93 @@ export function bootArPage() {
         : Object.assign(document.createElement('canvas'), { width: w, height: h });
       state.fallbackCtx = state.fallbackCanvas.getContext('2d', { willReadFrequently: true });
     }
+    if (
+      !state.arPipeline ||
+      state.arPipeline.width !== w ||
+      state.arPipeline.height !== h ||
+      state.arPipeline.layout !== currentLayout
+    ) {
+      state.arPipeline = createLiveArPipeline({
+        layout: currentLayout,
+        width: w,
+        height: h,
+        hfovDeg: state.hfovDeg,
+        fcMode: true,
+        enabled: true,
+      });
+      if (state.activeSeed) {
+        state.arPipeline.seedCell(state.activeSeed.row, state.activeSeed.col, { resetTracker: false });
+      }
+    }
+  }
+
+  function startScannerWorker() {
+    if (state.worker || typeof Worker === 'undefined') return;
+    const worker = new Worker(new URL('../worker/scanner.worker.js', import.meta.url), {
+      type: 'module',
+    });
+    worker.onmessage = (ev) => {
+      const msg = ev.data;
+      if (!msg || msg.type !== 'result') return;
+      if (msg.buffer instanceof ArrayBuffer) {
+        state.workerBuf = msg.buffer;
+      }
+      state.workerBusy = false;
+      state.lastWorkerMs = Number.isFinite(msg.tTotalMs) ? msg.tTotalMs : 0;
+      state.lastWorkerRoiMs = Number.isFinite(msg.tRoiMs) ? msg.tRoiMs : 0;
+      state.lastWorkerDecodeMs = Number.isFinite(msg.tDecodeMs) ? msg.tDecodeMs : 0;
+      state.lastWorkerDets = Array.isArray(msg.detections) ? msg.detections : [];
+      if (state.lastWorkerDets.length > 0 && state.lastWorkerDets[0].payload) {
+        state.lastPayload = state.lastWorkerDets[0].payload;
+      }
+    };
+    worker.onerror = (err) => {
+      state.workerBusy = false;
+      setStatus(`Worker error: ${err && err.message ? err.message : 'unknown'}`, 'error');
+    };
+    worker.postMessage({
+      type: 'init',
+      width: state.frameW,
+      height: state.frameH,
+      flags: liveCfg.workerMask,
+    });
+    state.worker = worker;
+    state.workerBusy = false;
+  }
+
+  function stopScannerWorker() {
+    if (state.worker) {
+      state.worker.terminate();
+      state.worker = null;
+    }
+    state.workerBusy = false;
+    state.lastWorkerDets = [];
+  }
+
+  function applySeedFromSelectors() {
+    const row = Number.parseInt(selSeedRow.value, 10) || 0;
+    const col = Number.parseInt(selSeedCol.value, 10) || 0;
+    if (state.arPipeline) {
+      const qRel = orient.getRelativeQuaternion();
+      extractPanTiltRollDeg(qRel, anglesTmp);
+      const axisDeg = orient.getStatus().active ? -anglesTmp.rollDeg : 0;
+      const prior = state.arPipeline.seedCell(row, col, { axisAngleDeg: axisDeg, resetTracker: true });
+      state.activeSeed = prior;
+      hudSeed.textContent = `Seed: ${prior.cellId} (${prior.centerX.toFixed(1)}", ${prior.centerY.toFixed(1)}")`;
+      setStatus(`Tracker seeded at ${prior.cellId} (${prior.centerX.toFixed(1)}", ${prior.centerY.toFixed(1)}").`, 'ok');
+    } else {
+      state.activeSeed = { row, col, cellId: `R${row + 1}C${col + 1}` };
+      hudSeed.textContent = `Seed queued: R${row + 1}C${col + 1}`;
+    }
+  }
+
+  function clearSeedPrior() {
+    state.activeSeed = null;
+    if (state.arPipeline) {
+      state.arPipeline.clearSeed();
+    }
+    hudSeed.textContent = 'Seed: none (tap video to seed)';
+    setStatus('Tracker seed cleared.');
   }
 
   function startRawMotionListener() {
@@ -338,24 +521,36 @@ export function bootArPage() {
     overlayCtx.setTransform(sync.dpr, 0, 0, sync.dpr, 0, 0);
     overlayCtx.clearRect(0, 0, sync.cssW, sync.cssH);
 
-    // Subtle framing guide / centre-crop band preview
-    const useCrop = selCrop.value === 'centre60';
-    const frac = useCrop ? 0.6 : 0.85;
-    const gw = sync.cssW * frac;
-    const gh = sync.cssH * frac;
-    const gx = (sync.cssW - gw) * 0.5;
-    const gy = (sync.cssH - gh) * 0.5;
+    const mapper = createFrameToScreenMapper({
+      frameW: state.fullW || state.frameW,
+      frameH: state.fullH || state.frameH,
+      cssW: sync.cssW,
+      cssH: sync.cssH,
+      fit: 'cover',
+    });
 
-    overlayCtx.strokeStyle = state.recording ? 'rgba(239, 68, 68, 0.9)' : 'rgba(56, 189, 248, 0.75)';
+    // Framing guide / centre-crop band preview
+    const useCrop = selCrop.value === 'centre60';
+    if (useCrop && state.frameW > 0 && state.frameH > 0) {
+      mapper.mapRectToScreen(state.cropX, state.cropY, state.frameW, state.frameH, rectScratch);
+    } else {
+      const frac = 0.85;
+      rectScratch.w = sync.cssW * frac;
+      rectScratch.h = sync.cssH * frac;
+      rectScratch.x = (sync.cssW - rectScratch.w) * 0.5;
+      rectScratch.y = (sync.cssH - rectScratch.h) * 0.5;
+    }
+
+    overlayCtx.strokeStyle = state.recording ? 'rgba(239, 68, 68, 0.9)' : 'rgba(56, 189, 248, 0.7)';
     overlayCtx.lineWidth = state.recording ? 2.5 : 1.5;
     overlayCtx.setLineDash(useCrop ? [6, 4] : [10, 8]);
-    overlayCtx.strokeRect(gx, gy, gw, gh);
+    overlayCtx.strokeRect(rectScratch.x, rectScratch.y, rectScratch.w, rectScratch.h);
     overlayCtx.setLineDash([]);
 
     // Centre crosshair
     const cx = sync.cssW * 0.5;
     const cy = sync.cssH * 0.5;
-    overlayCtx.strokeStyle = 'rgba(255, 255, 255, 0.6)';
+    overlayCtx.strokeStyle = 'rgba(255, 255, 255, 0.55)';
     overlayCtx.lineWidth = 1;
     overlayCtx.beginPath();
     overlayCtx.moveTo(cx - 12, cy);
@@ -364,31 +559,93 @@ export function bootArPage() {
     overlayCtx.lineTo(cx, cy + 12);
     overlayCtx.stroke();
 
-    if (access.flags.arShowDots) {
-      overlayCtx.fillStyle = 'rgba(15, 23, 42, 0.7)';
-      overlayCtx.fillRect(10, 10, 260, 24);
-      overlayCtx.fillStyle = '#38bdf8';
-      overlayCtx.font = '12px monospace';
-      overlayCtx.fillText(`arShowDots active (Wave 1 preview — ${currentLayout.counts.total} dots)`, 16, 26);
+    const pipe = state.arPipeline;
+    const tr = pipe ? pipe.tracker.status : null;
+    const lockedOrCoasting = tr && (tr.state === TRACK_LOCKED || tr.state === TRACK_COASTING);
+
+    // 1. Optional arShowDots overlay: detected dots + matched inliers
+    if (state.showDotsOn && pipe) {
+      const dots = pipe.tracker.detector.result;
+      const detToModel = pipe.tracker.matcher.result ? pipe.tracker.matcher.result.detToModel : null;
+      for (let i = 0; i < dots.count; i++) {
+        mapper.mapFrameToScreen(dots.x[i] + state.cropX, dots.y[i] + state.cropY, ptScratch);
+        const r = Math.max(3, (dots.diameter[i] * 0.5) * mapper.scale);
+        const isInlier = lockedOrCoasting && detToModel && detToModel[i] >= 0;
+        overlayCtx.beginPath();
+        overlayCtx.arc(ptScratch.x, ptScratch.y, r, 0, Math.PI * 2);
+        overlayCtx.strokeStyle = isInlier ? '#22c55e' : '#38bdf8';
+        overlayCtx.lineWidth = isInlier ? 2 : 1.25;
+        overlayCtx.stroke();
+      }
     }
 
+    // 2. Projected scene label quads when tracker is LOCKED or COASTING
+    if (lockedOrCoasting && pipe) {
+      const projLabels = projectSceneLabels(pipe.scene, tr.H, state.frameW, state.frameH);
+      overlayCtx.strokeStyle = state.composeOn ? 'rgba(56, 189, 248, 0.9)' : 'rgba(245, 158, 11, 0.75)';
+      overlayCtx.lineWidth = 1.75;
+      overlayCtx.font = '11px monospace';
+      for (let i = 0; i < projLabels.length; i++) {
+        const pl = projLabels[i];
+        if (!pl.visible) continue;
+        overlayCtx.beginPath();
+        for (let k = 0; k < 4; k++) {
+          mapper.mapFrameToScreen(pl.corners[k].x + state.cropX, pl.corners[k].y + state.cropY, ptScratch);
+          if (k === 0) overlayCtx.moveTo(ptScratch.x, ptScratch.y);
+          else overlayCtx.lineTo(ptScratch.x, ptScratch.y);
+        }
+        overlayCtx.closePath();
+        overlayCtx.stroke();
+
+        mapper.mapFrameToScreen(pl.cx + state.cropX, pl.cy + state.cropY, ptScratch);
+        overlayCtx.fillStyle = 'rgba(15, 23, 42, 0.72)';
+        overlayCtx.fillRect(ptScratch.x - 24, ptScratch.y - 9, 48, 16);
+        overlayCtx.fillStyle = '#e2e8f0';
+        overlayCtx.fillText(`R${pl.row + 1}C${pl.col + 1}`, ptScratch.x - 19, ptScratch.y + 3);
+      }
+    }
+
+    // 3. Green worker detection boxes via mapFrameToScreen
+    const dets = state.lastWorkerDets;
+    if (dets && dets.length > 0) {
+      overlayCtx.strokeStyle = '#22c55e';
+      overlayCtx.lineWidth = 2.5;
+      overlayCtx.font = 'bold 12px monospace';
+      for (let i = 0; i < dets.length; i++) {
+        const d = dets[i];
+        mapper.mapRectToScreen(d.roiX + state.cropX, d.roiY + state.cropY, d.roiW, d.roiH, rectScratch);
+        overlayCtx.strokeRect(rectScratch.x, rectScratch.y, rectScratch.w, rectScratch.h);
+        if (d.payload) {
+          const labelW = Math.max(88, d.payload.length * 7.8 + 12);
+          overlayCtx.fillStyle = 'rgba(21, 128, 61, 0.9)';
+          overlayCtx.fillRect(rectScratch.x, Math.max(2, rectScratch.y - 20), labelW, 18);
+          overlayCtx.fillStyle = '#ffffff';
+          overlayCtx.fillText(d.payload, rectScratch.x + 6, Math.max(15, rectScratch.y - 7));
+        }
+      }
+    }
+
+    // 4. Recording banner
     if (state.recording && state.recorder) {
       const st = state.recorder.getStats();
       overlayCtx.fillStyle = 'rgba(220, 38, 38, 0.88)';
-      overlayCtx.fillRect(10, sync.cssH - 34, 210, 24);
+      overlayCtx.fillRect(10, sync.cssH - 34, 240, 24);
       overlayCtx.fillStyle = '#ffffff';
       overlayCtx.font = 'bold 12px monospace';
-      overlayCtx.fillText(`REC RAW ${st.frameCount}f | ${st.storedMb.toFixed(1)} MB | ${st.durationSec.toFixed(1)}s`, 18, sync.cssH - 18);
+      const tag = st.composited ? 'REC CMP' : 'REC RAW';
+      overlayCtx.fillText(`${tag} ${st.frameCount}f | ${st.storedMb.toFixed(1)} MB | ${st.durationSec.toFixed(1)}s`, 18, sync.cssH - 18);
     }
   }
 
-  async function captureOneFrame(tFrameMs) {
-    if (!state.running || !state.recording || !state.recorder || state.captureBusy) return;
+  async function processLiveFrame(tFrameMs) {
+    if (!state.running || state.captureBusy) return;
     state.captureBusy = true;
     try {
-      const realSize = readRealFrameSize(videoEl, state.track, null, state.frameW, state.frameH);
-      const fullW = realSize.width || state.frameW;
-      const fullH = realSize.height || state.frameH;
+      const realSize = readRealFrameSize(videoEl, state.track, null, state.fullW, state.fullH);
+      const fullW = realSize.width || state.fullW;
+      const fullH = realSize.height || state.fullH;
+      state.fullW = fullW;
+      state.fullH = fullH;
 
       const useCrop = selCrop.value === 'centre60';
       const cropRect = useCrop ? computeCentreBandCrop(fullW, fullH, 0.6) : null;
@@ -396,9 +653,11 @@ export function bootArPage() {
       const sendH = cropRect ? cropRect.height : fullH;
       const cropX = cropRect ? cropRect.x : 0;
       const cropY = cropRect ? cropRect.y : 0;
+      state.cropX = cropX;
+      state.cropY = cropY;
 
-      ensureCaptureBuffers(sendW, sendH);
-      const outLuma = state.lumaBuf;
+      ensurePipelineAndBuffers(sendW, sendH);
+      const rawLuma = state.lumaBuf;
       let copied = false;
 
       if (state.useWebCodecs) {
@@ -419,11 +678,11 @@ export function bootArPage() {
             const stride = layouts[0].stride;
             const off = layouts[0].offset;
             if (stride === sendW && off === 0) {
-              outLuma.set(state.webcodecsBuf.subarray(0, sendW * sendH));
+              rawLuma.set(state.webcodecsBuf.subarray(0, sendW * sendH));
             } else {
               for (let y = 0; y < sendH; y++) {
                 const srcOff = off + y * stride;
-                outLuma.set(state.webcodecsBuf.subarray(srcOff, srcOff + sendW), y * sendW);
+                rawLuma.set(state.webcodecsBuf.subarray(srcOff, srcOff + sendW), y * sendW);
               }
             }
             copied = true;
@@ -443,38 +702,89 @@ export function bootArPage() {
         }
         const rgba = state.fallbackCtx.getImageData(0, 0, sendW, sendH).data;
         for (let i = 0, j = 0; i < sendW * sendH; i++, j += 4) {
-          outLuma[i] = (77 * rgba[j] + 150 * rgba[j + 1] + 29 * rgba[j + 2]) >> 8;
+          rawLuma[i] = (77 * rgba[j] + 150 * rgba[j + 1] + 29 * rgba[j + 2]) >> 8;
         }
       }
 
       state.frameId++;
-      const stOrient = orient.getStatus();
-      const qNow = orient.getRelativeQuaternion();
-      const measuredFps = fpsMeter.getFps();
-      const camMeta = extractCameraMeta(state.track, {
-        fps: measuredFps,
-        width: sendW,
-        height: sendH,
-      });
+      const dtSec = state.prevFrameMs !== null ? (tFrameMs - state.prevFrameMs) / 1000 : 0;
+      state.prevFrameMs = tFrameMs;
 
-      await state.recorder.pushFrame({
-        frameId: state.frameId,
-        tFrameMs,
-        width: sendW,
-        height: sendH,
-        cropX,
-        cropY,
-        luma: outLuma,
-        camera: camMeta,
-        sensorSample: {
-          q: [qNow[0], qNow[1], qNow[2], qNow[3]],
-          wPanDps: stOrient.wPanDps,
-          wPitchDps: stOrient.wPitchDps,
-          source: stOrient.source,
-          accel: state.lastAccel ? { ...state.lastAccel } : null,
-          rotRate: state.lastRotRate ? { ...state.lastRotRate } : null,
-        },
+      // Determine pre-allocated working luma buffer (only when worker is free)
+      const canDispatchWorker = Boolean(
+        state.worker && !state.workerBusy && state.workerBuf && state.workerBuf.byteLength === sendW * sendH
+      );
+      const workView = canDispatchWorker ? new Uint8Array(state.workerBuf) : null;
+
+      // 1-2. Track on RAW luma, estimate photometry, and composite into pre-allocated workView
+      const stepRes = state.arPipeline.step(rawLuma, workView, {
+        composeEnabled: state.composeOn,
+        gyroPriorEnabled: state.gyroPriorOn,
+        rotRate: state.lastRotRate,
+        dtSec,
       });
+      state.lastArStep = stepRes;
+
+      // 3. Record RAW uncomposited frame (default) + serialized tracker/photometry metadata BEFORE transfer
+      if (state.recording && state.recorder) {
+        const stOrient = orient.getStatus();
+        const qNow = orient.getRelativeQuaternion();
+        const measuredFps = fpsMeter.getFps();
+        const camMeta = extractCameraMeta(state.track, {
+          fps: measuredFps,
+          width: sendW,
+          height: sendH,
+        });
+        const recordComposited = selRecMode.value === 'composited' && Boolean(workView) && stepRes.composited;
+        const recLuma = recordComposited ? workView : rawLuma;
+
+        await state.recorder.pushFrame({
+          frameId: state.frameId,
+          tFrameMs,
+          width: sendW,
+          height: sendH,
+          cropX,
+          cropY,
+          luma: recLuma,
+          composited: recordComposited,
+          camera: camMeta,
+          tracker: serializeTrackerMeta(stepRes.tracker, stepRes.truthCell),
+          photometry: serializePhotometryMeta(stepRes.photometry),
+          sensorSample: {
+            q: [qNow[0], qNow[1], qNow[2], qNow[3]],
+            wPanDps: stOrient.wPanDps,
+            wPitchDps: stOrient.wPitchDps,
+            source: stOrient.source,
+            accel: state.lastAccel ? { ...state.lastAccel } : null,
+            rotRate: state.lastRotRate ? { ...state.lastRotRate } : null,
+          },
+        });
+      }
+
+      // 4. Dispatch composited (or raw) frame to scanner.worker.js with ?flags= product bitmask
+      if (canDispatchWorker && workView) {
+        state.workerBusy = true;
+        const buf = state.workerBuf;
+        state.workerBuf = null;
+        const isLadder = (state.arPipeline.scene.label?.orientation || 'ladder') === 'ladder';
+        state.worker.postMessage(
+          {
+            type: 'frame',
+            frameId: state.frameId,
+            tFrameMs,
+            width: sendW,
+            height: sendH,
+            cropX,
+            cropY,
+            byteOffset: 0,
+            flags: liveCfg.workerMask,
+            vertical: isLadder && liveCfg.verticalModeFlag,
+            multi: true,
+            buffer: buf,
+          },
+          [buf]
+        );
+      }
     } finally {
       state.captureBusy = false;
     }
@@ -487,14 +797,14 @@ export function bootArPage() {
         if (!state.running) return;
         fpsMeter.push(now);
         const ts = (metadata && metadata.captureTime) || now;
-        captureOneFrame(ts);
+        processLiveFrame(ts);
         scheduleVideoLoop();
       });
     } else {
       requestAnimationFrame((now) => {
         if (!state.running) return;
         fpsMeter.push(now);
-        captureOneFrame(now);
+        processLiveFrame(now);
         scheduleVideoLoop();
       });
     }
@@ -505,7 +815,7 @@ export function bootArPage() {
     const fps = fpsMeter.getFps();
     hudFps.textContent = `${fps.toFixed(1)} fps`;
 
-    const realSize = readRealFrameSize(videoEl, state.track, null, state.frameW, state.frameH);
+    const realSize = readRealFrameSize(videoEl, state.track, null, state.fullW, state.fullH);
     hudRes.textContent = `${realSize.width}×${realSize.height}`;
 
     const expInfo = getExposureInfo(state.track);
@@ -517,6 +827,31 @@ export function bootArPage() {
     hudSensor.textContent = st.active
       ? `${st.source} ${st.measuredHz.toFixed(0)}Hz | P:${anglesTmp.panDeg.toFixed(1)}° T:${anglesTmp.tiltDeg.toFixed(1)}° R:${anglesTmp.rollDeg.toFixed(1)}°`
       : `Sensors: ${st.source || 'inactive'}`;
+
+    const step = state.lastArStep;
+    const tr = step ? step.tracker : null;
+    const tel = formatArTelemetry({
+      trackerState: tr ? tr.state : TRACK_LOST,
+      dots: tr ? tr.dots : 0,
+      inliers: tr ? tr.inliers : 0,
+      rmsPx: tr ? tr.rmsPx : 0,
+      trackMs: step ? step.trackMs : 0,
+      photoMs: step ? step.photoMs : 0,
+      composeMs: step ? step.composeMs : 0,
+      arTotalMs: step ? step.arTotalMs : 0,
+      workerMs: state.lastWorkerMs,
+      workerRoiMs: state.lastWorkerRoiMs,
+      workerDecodeMs: state.lastWorkerDecodeMs,
+      workerDetCount: state.lastWorkerDets.length,
+      lastPayload: state.lastPayload,
+    });
+
+    hudTrackState.textContent = tel.stateName;
+    hudTrackState.dataset.state = tel.stateName;
+    hudDots.textContent = tel.dotsText;
+    hudRms.textContent = tel.rmsText;
+    hudArMs.textContent = tel.arTimingText;
+    hudWorkerMs.textContent = tel.workerTimingText;
 
     if (state.recorder) {
       const rs = state.recorder.getStats();
@@ -531,7 +866,7 @@ export function bootArPage() {
 
   async function startCapture() {
     const [reqW, reqH] = selRes.value.split('x').map((v) => Number.parseInt(v, 10));
-    setStatus('Starting camera & sensors…');
+    setStatus('Starting camera, sensors & scanner worker…');
     try {
       const sensRes = await orient.start();
       startRawMotionListener();
@@ -547,12 +882,19 @@ export function bootArPage() {
 
       state.stream = cam.stream;
       state.track = cam.track;
+      state.fullW = cam.width;
+      state.fullH = cam.height;
       state.frameW = cam.width;
       state.frameH = cam.height;
       state.running = true;
       state.torchOn = false;
       state.fastShutterOn = false;
+      state.prevFrameMs = null;
+      state.lastPayload = '';
       fpsMeter.reset();
+
+      ensurePipelineAndBuffers(cam.width, cam.height);
+      startScannerWorker();
 
       btnCamera.textContent = 'Stop Camera';
       btnRecord.disabled = false;
@@ -582,6 +924,7 @@ export function bootArPage() {
       cancelAnimationFrame(state.rafUiId);
       state.rafUiId = 0;
     }
+    stopScannerWorker();
     stopCamera(state.stream);
     state.stream = null;
     state.track = null;
@@ -599,21 +942,28 @@ export function bootArPage() {
   function startRecording() {
     if (!state.running) return;
     const everyNth = Number.parseInt(selEveryNth.value, 10) || 1;
+    const recordComposited = selRecMode.value === 'composited';
     state.frameId = 0;
     state.recorder = createArTapeRecorder({
       layout: currentLayout,
       everyNth,
+      composited: recordComposited,
       device: navigator.userAgent || 'unknown',
       lighting: inpLighting.value.trim(),
       notes: inpNotes.value.trim(),
     });
     state.recorder.start();
     state.recording = true;
-    state.lastTapeBaseName = `dbc-ar-raw-${currentLayout.layoutId}-${Date.now()}`;
-    btnRecord.textContent = 'Stop & Save Raw Tape';
+    state.lastTapeBaseName = `dbc-ar-${recordComposited ? 'cmp' : 'raw'}-${currentLayout.layoutId}-${Date.now()}`;
+    btnRecord.textContent = recordComposited ? 'Stop & Save Composited Tape' : 'Stop & Save Raw Tape';
     btnRecord.classList.add('recording');
     btnDownloadSidecar.disabled = true;
-    setStatus('Recording raw dotted-wall frames (no labels)…', 'ok');
+    setStatus(
+      recordComposited
+        ? 'Recording composited AR frames + tracker metadata…'
+        : 'Recording raw dotted-wall frames + tracker metadata…',
+      'ok'
+    );
   }
 
   function stopAndSaveRecording() {
@@ -640,6 +990,27 @@ export function bootArPage() {
     if (state.running) stopCapture();
     else startCapture();
   });
+
+  btnCompose.addEventListener('click', () => {
+    state.composeOn = !state.composeOn;
+    syncToggleButtons();
+    setStatus(state.composeOn ? 'AR Compositor ON (synthetic labels active when locked).' : 'AR Compositor OFF (raw camera frames to worker).');
+  });
+
+  btnShowDots.addEventListener('click', () => {
+    state.showDotsOn = !state.showDotsOn;
+    syncToggleButtons();
+  });
+
+  btnSeedCell.addEventListener('click', applySeedFromSelectors);
+  btnClearSeed.addEventListener('click', clearSeedPrior);
+
+  if (stageEl) {
+    stageEl.addEventListener('click', () => {
+      if (!state.running) return;
+      applySeedFromSelectors();
+    });
+  }
 
   btnRecord.addEventListener('click', () => {
     if (state.recording) stopAndSaveRecording();
@@ -684,7 +1055,7 @@ export function bootArPage() {
     const next = !state.fastShutterOn;
     const res = await setExposure(state.track, { targetSec: 1 / 250, enableManual: next });
     state.fastShutterOn = next && res.ok;
-    btnFastShutter.textContent = state.fastShutterOn ? `Shutter: ${res.mode}` : 'Shutter: Auto';
+    btnFastShutter.textContent = state.fastShutterOn ? `Exposure: ${res.mode}` : 'Exposure: Auto';
   });
 
   selRes.addEventListener('change', updateBudgetHint);
@@ -711,6 +1082,8 @@ export function bootArPage() {
     }
     currentLayout = res.layout;
     saveArLayoutToStorage(currentLayout);
+    state.arPipeline = null;
+    syncSeedSelectors(currentLayout);
     renderLayoutSummaryAndWarnings(currentLayout, []);
     drawLayoutSchematic(currentLayout);
     setStatus(`Saved layout ${currentLayout.layoutId} to localStorage.`, 'ok');
@@ -719,6 +1092,7 @@ export function bootArPage() {
   btnResetLayout.addEventListener('click', () => {
     currentLayout = createArLayout();
     saveArLayoutToStorage(currentLayout);
+    state.arPipeline = null;
     populateEditorFromLayout(currentLayout);
     setStatus('Reset AR layout to defaults (4×4, 16×14 in, Tier A).');
   });
@@ -746,6 +1120,7 @@ export function bootArPage() {
       const layoutPayload = parsed && parsed.layout ? parsed.layout : parsed;
       currentLayout = deserializeArLayout(layoutPayload);
       saveArLayoutToStorage(currentLayout);
+      state.arPipeline = null;
       populateEditorFromLayout(currentLayout);
       setStatus(`Imported layout ${currentLayout.layoutId}.`, 'ok');
     } catch (err) {
@@ -762,7 +1137,8 @@ export function bootArPage() {
   });
 
   // Initial render
+  syncToggleButtons();
   populateEditorFromLayout(currentLayout);
   updateBudgetHint();
-  setStatus('Ready. Tap "Start Camera & Sensors" to preview the dotted wall.');
+  setStatus('Ready. Tap "Start Camera & Sensors" to run live AR tracking & compositing.');
 }

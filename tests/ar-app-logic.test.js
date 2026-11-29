@@ -11,9 +11,16 @@ import { fileURLToPath } from 'node:url';
 import {
   AR_DISABLED_MESSAGE,
   evaluateArPageAccess,
+  resolveArLiveConfig,
   parseNumberList,
   parseDotOverridesJson,
   buildLayoutFromEditorInput,
+  buildSceneFromLayout,
+  computeCellSeedPrior,
+  computeTruthCellFromPose,
+  computeGyroRotDelta,
+  formatArTelemetry,
+  createLiveArPipeline,
   createFpsMeter,
   computeCentreBandCrop,
   estimateRecordingBudget,
@@ -21,7 +28,16 @@ import {
 } from '../src/ar/app-logic.js';
 import { createArLayout } from '../src/ar/layout.js';
 import { createArTapeRecorder, extractCameraMeta } from '../src/ar/tape.js';
+import { TRACK_LOCKED } from '../src/ar/tracker.js';
+import { WORKER_FLAG_BITS } from '../src/flags.js';
+import {
+  createPipelineState,
+  createPipelineResult,
+  processFrameMulti,
+  extractMultiDetections,
+} from '../src/worker/scanner.worker.js';
 import { parseTapeBytes, replayTape } from '../tools/replay.mjs';
+import { renderDotWall } from './helpers/ar-dot-render.js';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -266,4 +282,150 @@ await test('ar.html contains disabled gate text, minimal module script, and no i
   assert.equal(html.includes('getUserMedia'), false, 'camera logic must live in src/camera.js / src/ar/app.js');
 });
 
-console.log(`All ${passed} M7a AR capture logic & raw tape tests passed.`);
+await test('resolveArLiveConfig resolves sim flags and ?flags= worker bitmask independently', () => {
+  const off = resolveArLiveConfig({ search: '', storedSim: null, storedFlags: null });
+  assert.equal(off.enabled, false);
+  assert.equal(off.message, 'AR wall mode is disabled');
+  assert.equal(off.workerMask, 0);
+
+  const on = resolveArLiveConfig({
+    search: '?sim=arWall,arCompose,arShowDots,arGyroPrior&flags=cribMatch,verticalMode',
+    storedSim: null,
+    storedFlags: null,
+  });
+  assert.equal(on.enabled, true);
+  assert.equal(on.defaultCompose, true);
+  assert.equal(on.defaultShowDots, true);
+  assert.equal(on.defaultGyroPrior, true);
+  assert.ok((on.workerMask & WORKER_FLAG_BITS.cribMatch) !== 0);
+  assert.ok((on.workerMask & WORKER_FLAG_BITS.verticalMode) !== 0);
+  assert.equal(on.verticalModeFlag, true);
+});
+
+await test('buildSceneFromLayout, computeCellSeedPrior, computeTruthCellFromPose, gyro delta & telemetry formatting', () => {
+  const layout = createArLayout({ tier: 'B', cols: 4, rows: 4, pitchX: 16, pitchY: 14 });
+  const scene = buildSceneFromLayout(layout, { fcMode: true, seed: 7 });
+  assert.equal(scene.cols, 4);
+  assert.equal(scene.rows, 4);
+  assert.equal(scene.pitchXIn, 16);
+  assert.equal(scene.pitchYIn, 14);
+  assert.equal(scene.fcMode, true);
+  assert.equal(scene.cells.length, 16);
+
+  const prior = computeCellSeedPrior(layout, 1, 1);
+  assert.equal(prior.cellId, 'R2C2');
+  assert.equal(prior.centerX, 24);
+  assert.equal(prior.centerY, 21);
+  assert.ok(prior.centerTolIn > 0 && prior.centerTolIn <= 10);
+
+  const truthOut = { row: 0, col: 0, index: 0, inBounds: false };
+  const tc = computeTruthCellFromPose(layout, { aimX: 24, aimY: 21 }, truthOut);
+  assert.equal(tc, truthOut);
+  assert.equal(tc.row, 1);
+  assert.equal(tc.col, 1);
+  assert.equal(tc.index, 5);
+  assert.equal(tc.inBounds, true);
+
+  const rotOut = new Float64Array(9);
+  const rd = computeGyroRotDelta({ alpha: 0, beta: 10, gamma: -5 }, 1 / 30, rotOut);
+  assert.equal(rd, rotOut);
+  assert.ok(Math.abs(rotOut[0] - 1) < 0.05);
+  assert.equal(computeGyroRotDelta({ alpha: 0, beta: 0, gamma: 0 }, 0.5, rotOut), null);
+
+  const tel = formatArTelemetry({
+    trackerState: TRACK_LOCKED,
+    dots: 20,
+    inliers: 18,
+    rmsPx: 0.24,
+    trackMs: 1.5,
+    photoMs: 0.4,
+    composeMs: 2.1,
+    arTotalMs: 4.0,
+    workerMs: 8.5,
+    workerRoiMs: 2.0,
+    workerDecodeMs: 6.5,
+    workerDetCount: 1,
+    lastPayload: 'tsX07wz7py1',
+  });
+  assert.equal(tel.stateName, 'LOCKED');
+  assert.equal(tel.dotsText, '20 dots / 18 inl');
+  assert.equal(tel.rmsText, '0.24 px');
+  assert.ok(tel.arTimingText.includes('4.0 ms'));
+  assert.ok(tel.workerTimingText.includes('8.5 ms'));
+  assert.ok(tel.workerTimingText.includes('tsX07wz7py1'));
+});
+
+await test('createLiveArPipeline tracks raw frame, keeps raw luma untouched, composites onto workLuma, and decodes in worker', () => {
+  const W = 1080;
+  const H = 1920;
+  const HFOV = 50;
+  const layout = createArLayout({ tier: 'B', cols: 4, rows: 4, pitchX: 16, pitchY: 14 });
+  const pipe = createLiveArPipeline({ layout, width: W, height: H, hfovDeg: HFOV, fcMode: true, seed: 1 });
+
+  // Seed near R2C2 (24, 21)
+  pipe.seedCell(1, 1);
+
+  const rendered = renderDotWall({
+    layout,
+    width: W,
+    height: H,
+    hfovDeg: HFOV,
+    pose: { aimX: 21.5, aimY: 21.0, distanceIn: 14.0, yawDeg: 0, pitchDeg: 0, rollDeg: 0 },
+    paper: 210,
+    ink: 28,
+    psfSigmaPx: 0.5,
+    noiseSigma: 2.0,
+    seed: 101,
+  });
+
+  const rawCopy = new Uint8Array(rendered.luma);
+  const workLuma = new Uint8Array(W * H);
+
+  // First step with compose OFF: workLuma equals raw
+  const resOff = pipe.step(rendered.luma, workLuma, { composeEnabled: false });
+  assert.equal(resOff.tracker.state, TRACK_LOCKED, 'tracker should lock on synthetic dotted wall');
+  assert.equal(resOff.composited, false);
+  assert.equal(resOff.labelsDrawn, 0);
+  assert.deepEqual(workLuma.subarray(0, 64), rawCopy.subarray(0, 64));
+
+  // Second step with compose ON: raw luma stays untouched, workLuma receives composited label
+  const resOn = pipe.step(rendered.luma, workLuma, { composeEnabled: true, frameSeed: 42 });
+  assert.equal(resOn.tracker.state, TRACK_LOCKED);
+  assert.equal(resOn.composited, true);
+  assert.ok(resOn.labelsDrawn >= 1, `expected >= 1 composited label, got ${resOn.labelsDrawn}`);
+  assert.ok(resOn.arTotalMs >= 0);
+  assert.equal(rendered.luma[0], rawCopy[0]);
+  // Verify raw luma was not mutated at the target label centre
+  const targetIdx = (H >> 1) * W + (W >> 1);
+  assert.equal(rendered.luma[targetIdx], rawCopy[targetIdx]);
+
+  // Verify real Code 128 worker decodes the composited label on workLuma
+  const wState = createPipelineState(W, H);
+  const wResult = createPipelineResult();
+  const detCount = processFrameMulti(workLuma, W, H, wState, wResult, true);
+  assert.ok(detCount >= 1, 'expected worker to decode composited FC label');
+  const dets = extractMultiDetections(wState);
+  assert.equal(dets[0].payload, pipe.scene.cells[5].payload);
+});
+
+await test('ar.html exposes M7b live controls and separate AR vs Worker telemetry HUD hooks', () => {
+  const html = readFileSync(join(ROOT, 'ar.html'), 'utf8');
+  for (const id of [
+    'btn-compose',
+    'btn-show-dots',
+    'sel-rec-mode',
+    'sel-seed-row',
+    'sel-seed-col',
+    'btn-seed-cell',
+    'btn-clear-seed',
+    'hud-track-state',
+    'hud-dots',
+    'hud-rms',
+    'hud-ar-ms',
+    'hud-worker-ms',
+  ]) {
+    assert.ok(html.includes(`id="${id}"`), `ar.html missing M7b element #${id}`);
+  }
+});
+
+console.log(`All ${passed} M7a/M7b AR capture & live pipeline tests passed.`);

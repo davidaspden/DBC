@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
-  <title>DBC AR Wall Capture (Raw)</title>
+  <title>DBC AR Wall Live Scanner &amp; Capture</title>
   <style>
     :root {
       --bg: #0b1120;
@@ -69,8 +69,21 @@
     }
     button { cursor: pointer; font-weight: 600; }
     button.primary { background: #0284c7; border-color: #0369a1; }
+    button.active { background: #15803d; border-color: #166534; }
     button.recording { background: var(--danger); border-color: #b91c1c; }
     button:disabled { opacity: 0.45; cursor: not-allowed; }
+    .badge {
+      display: inline-block;
+      padding: 2px 7px;
+      border-radius: 4px;
+      font-weight: 700;
+      font-size: 0.78rem;
+      background: #1e293b;
+      color: var(--muted);
+    }
+    .badge[data-state="LOCKED"] { background: #14532d; color: #86efac; }
+    .badge[data-state="COASTING"] { background: #78350f; color: #fde68a; }
+    .badge[data-state="LOST"] { background: #7f1d1d; color: #fecaca; }
     .hud-grid {
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
@@ -125,24 +138,26 @@
       </p>
     </section>
 
-    <!-- Active Wave 1 raw capture app (shown only when arWall flag is ON) -->
+    <!-- Active live AR capture & compositing app (shown only when arWall flag is ON) -->
     <section id="ar-app-view" hidden>
       <h1>
-        <span>AR Wall — Raw Capture (Wave 1)</span>
+        <span>AR Wall — Live Tracker, Compositor &amp; Capture</span>
         <span id="hud-flags" class="muted"></span>
       </h1>
 
       <div class="card">
-        <div class="stage">
+        <div id="cam-stage" class="stage" title="Tap stage to seed tracker at selected cell">
           <video id="cam-video" playsinline muted></video>
           <canvas id="cam-overlay"></canvas>
         </div>
 
         <div class="row">
           <button id="btn-camera" class="primary" type="button">Start Camera &amp; Sensors</button>
+          <button id="btn-compose" type="button">Composite: OFF</button>
+          <button id="btn-show-dots" type="button">Dots: OFF</button>
           <button id="btn-record" type="button" disabled>Record Raw Tape (.dbct)</button>
           <button id="btn-download-sidecar" type="button">Download Layout Sidecar</button>
-          <button id="btn-fast-shutter" type="button" disabled>Shutter: Auto</button>
+          <button id="btn-fast-shutter" type="button" disabled>Exposure: Auto</button>
           <button id="btn-torch" type="button" disabled>Torch: OFF</button>
         </div>
 
@@ -162,6 +177,29 @@
             <option value="1" selected>Every frame (1x)</option>
             <option value="2">Every 2nd frame (15 fps)</option>
           </select>
+          <select id="sel-rec-mode" title="Tape recording frames">
+            <option value="raw" selected>Tape: Raw (uncomposited)</option>
+            <option value="composited">Tape: Composited</option>
+          </select>
+        </div>
+
+        <div class="row">
+          <label class="muted" for="sel-seed-row">Seed cell:</label>
+          <select id="sel-seed-row" title="Seed row (1-based)">
+            <option value="0">R1</option>
+            <option value="1" selected>R2</option>
+            <option value="2">R3</option>
+            <option value="3">R4</option>
+          </select>
+          <select id="sel-seed-col" title="Seed column (1-based)">
+            <option value="0">C1</option>
+            <option value="1" selected>C2</option>
+            <option value="2">C3</option>
+            <option value="3">C4</option>
+          </select>
+          <button id="btn-seed-cell" type="button">Seed Cell</button>
+          <button id="btn-clear-seed" type="button">Clear Seed</button>
+          <span id="hud-seed" class="muted">Seed: none (tap video to seed)</span>
         </div>
 
         <div class="row">
@@ -173,11 +211,16 @@
         <div id="hud-budget" class="muted" style="margin-top:6px;"></div>
 
         <div class="hud-grid">
+          <div class="hud-item"><span class="lbl">Tracker State</span><span id="hud-track-state" class="badge" data-state="LOST">LOST</span></div>
+          <div class="hud-item"><span class="lbl">Dots / Inliers</span><span id="hud-dots">0 dots / 0 inl</span></div>
+          <div class="hud-item"><span class="lbl">Reproj RMS</span><span id="hud-rms">—</span></div>
+          <div class="hud-item"><span class="lbl">AR (Track+Compose)</span><span id="hud-ar-ms">0.0 ms</span></div>
+          <div class="hud-item"><span class="lbl">Worker Decoder</span><span id="hud-worker-ms">0.0 ms</span></div>
           <div class="hud-item"><span class="lbl">Resolution</span><span id="hud-res">—</span></div>
           <div class="hud-item"><span class="lbl">Measured FPS</span><span id="hud-fps">0.0 fps</span></div>
           <div class="hud-item"><span class="lbl">Exposure / ISO</span><span id="hud-exp">—</span></div>
           <div class="hud-item"><span class="lbl">Gyro / Accel</span><span id="hud-sensor">inactive</span></div>
-          <div class="hud-item"><span class="lbl">Raw Tape</span><span id="hud-rec">0 frames</span></div>
+          <div class="hud-item"><span class="lbl">Tape Recorder</span><span id="hud-rec">0 frames</span></div>
         </div>
       </div>
 
