@@ -29,6 +29,7 @@ import {
   FLAG_FLOW_TENSOR_TILES,
   FLAG_EARLY_REJECT,
   FLAG_ROI_RANK,
+  FLAG_TILT_SCALE,
 } from './flagbits.js';
 import {
   createScanlineState,
@@ -45,7 +46,7 @@ import {
   SYMBOLOGY_NONE,
 } from './consensus.js';
 import { MAX_CODE128_PAYLOAD, MAX_CODE128_SYMBOLS } from './decoders/code128.js';
-import { createFlowState, computeOpticalFlow, selectTensorFlowTiles } from './flow.js';
+import { createFlowState, resetFlowState, computeOpticalFlow, selectTensorFlowTiles } from './flow.js';
 
 export const MAX_DETECTIONS = MAX_ROI_CLUSTERS;
 
@@ -54,6 +55,11 @@ export const MAX_DETECTIONS = MAX_ROI_CLUSTERS;
  */
 export function createPipelineState(width = 1280, height = 720) {
   const roi = createRoiState(width, height);
+  const scanline = createScanlineState();
+  // P16 (`tiltScale`): pre-initialize tilt scalars on scanline state for monomorphic shape
+  scanline.tiltPitchRad = 0;
+  scanline.tiltCosQ8 = 256;
+  scanline.tiltPerspSlopeQ8 = 0;
   return {
     width: width | 0,
     height: height | 0,
@@ -70,9 +76,12 @@ export function createPipelineState(width = 1280, height = 720) {
     rankBudgetStopped: 0,
     clustersDecoded: 0,
     roi,
-    scanline: createScanlineState(),
+    scanline,
     consensus: createConsensusState(),
     flow: createFlowState(roi.dsW, roi.dsH),
+
+    // P10: pre-allocated scratch for median Stage-1 cluster major length (zero allocations)
+    clusterLenScratch: new Float32Array(MAX_ROI_CLUSTERS),
 
     // Pre-allocated multi-barcode per-frame detection bank (zero hot-loop allocations)
     detCount: 0,
@@ -124,6 +133,8 @@ export function createPipelineResult() {
     flowDy: 0,
     flowConf: 0,
     flowTiles: 0,
+    clusterCount: 0,
+    medianLabelLenPx: 0,
   };
 }
 
@@ -184,6 +195,207 @@ function storeUniqueFrameDetection(state, result) {
 }
 
 /**
+ * P7: Pure-int32 box downscaler mirroring `roi.js` (`downsample4x` / `downsample2x`) so
+ * `processFlowOnlyFrame` populates `roiState.downsampled` bit-identically without running
+ * Stage 1 structure tensors or BFS clustering. Zero allocations.
+ */
+function downsampleLumaToRoi(luma, width, roiState) {
+  const dsW = roiState.dsW | 0;
+  const dsH = roiState.dsH | 0;
+  const dst = roiState.downsampled;
+  const w = width | 0;
+  let dstIdx = 0;
+
+  if ((roiState.dsShift | 0) === 2) {
+    const w2 = (w << 1) | 0;
+    const w3 = (w2 + w) | 0;
+    for (let dy = 0; dy < dsH; dy++) {
+      const row0 = Math.imul(dy << 2, w);
+      const row1 = (row0 + w) | 0;
+      const row2 = (row0 + w2) | 0;
+      const row3 = (row0 + w3) | 0;
+      for (let dx = 0; dx < dsW; dx++) {
+        const sx = dx << 2;
+        const sum =
+          (luma[row0 + sx] + luma[row0 + sx + 1] + luma[row0 + sx + 2] + luma[row0 + sx + 3] +
+           luma[row1 + sx] + luma[row1 + sx + 1] + luma[row1 + sx + 2] + luma[row1 + sx + 3] +
+           luma[row2 + sx] + luma[row2 + sx + 1] + luma[row2 + sx + 2] + luma[row2 + sx + 3] +
+           luma[row3 + sx] + luma[row3 + sx + 1] + luma[row3 + sx + 2] + luma[row3 + sx + 3]) | 0;
+        dst[dstIdx++] = (sum + 8) >> 4;
+      }
+    }
+  } else {
+    for (let dy = 0; dy < dsH; dy++) {
+      const row0 = Math.imul(dy << 1, w);
+      const row1 = (row0 + w) | 0;
+      for (let dx = 0; dx < dsW; dx++) {
+        const sx = dx << 1;
+        const sum = (luma[row0 + sx] + luma[row0 + sx + 1] + luma[row1 + sx] + luma[row1 + sx + 1]) | 0;
+        dst[dstIdx++] = (sum + 2) >> 2;
+      }
+    }
+  }
+}
+
+/**
+ * P10: Populates `result.clusterCount` and `result.medianLabelLenPx` from `state.roi`
+ * using the pre-allocated `state.clusterLenScratch` Float32Array (zero allocations).
+ */
+function populateClusterScalars(state, result) {
+  const roi = state.roi;
+  const kCount = roi.clusterCount | 0;
+  result.clusterCount = kCount;
+  if (kCount <= 0) {
+    result.medianLabelLenPx = 0;
+    return;
+  }
+  const buf = state.clusterLenScratch;
+  const n = kCount < buf.length ? kCount : buf.length;
+  const maj = roi.clusterMajorLen;
+  for (let i = 0; i < n; i++) {
+    buf[i] = maj[i];
+  }
+  // Insertion sort in-place on tiny n (<= 24)
+  for (let i = 1; i < n; i++) {
+    const v = buf[i];
+    let j = i - 1;
+    while (j >= 0 && buf[j] > v) {
+      buf[j + 1] = buf[j];
+      j--;
+    }
+    buf[j + 1] = v;
+  }
+  const mid = n >> 1;
+  result.medianLabelLenPx = (n & 1) === 1 ? buf[mid] : 0.5 * (buf[mid - 1] + buf[mid]);
+}
+
+/**
+ * P7: Runs a single warm-up pass across the pipeline to JIT-compile hot loops before
+ * the first real camera frame, then cleanly resets flow history, detection bank, and result.
+ */
+export function warmupPipeline(state, result) {
+  const w = state.width | 0;
+  const h = state.height | 0;
+  const nPx = Math.imul(w, h);
+  const synth = new Uint8Array(nPx);
+  // Paint a minimal striped block in the center so Stage 1–4 loops all execute once
+  const x0 = Math.max(0, (w >> 1) - 64);
+  const x1 = Math.min(w, (w >> 1) + 64);
+  const y0 = Math.max(0, (h >> 1) - 32);
+  const y1 = Math.min(h, (h >> 1) + 32);
+  for (let y = y0; y < y1; y++) {
+    const row = Math.imul(y, w);
+    for (let x = x0; x < x1; x++) {
+      synth[row + x] = ((x >> 2) & 1) === 0 ? 20 : 235;
+    }
+  }
+
+  processFrameMulti(synth, w, h, state, result, true);
+
+  // Cleanly reset transient state so warm-up leaves no residual flow/detection artifacts
+  resetFlowState(state.flow);
+  state.roi.noRoiStreak = 0;
+  state.roi.clusterCount = 0;
+  state.detCount = 0;
+  state.earlyRejectedClusters = 0;
+  state.roi.earlyRejectedClusters = 0;
+  state.rankBudgetStopped = 0;
+  state.clustersDecoded = 0;
+  result.detected = 0;
+  result.payloadLen = 0;
+  result.symbolCount = 0;
+  result.consensusCount = 0;
+  result.symbologyId = SYMBOLOGY_NONE;
+  result.roiX = 0;
+  result.roiY = 0;
+  result.roiW = 0;
+  result.roiH = 0;
+  result.roiCenterX = 0;
+  result.roiCenterY = 0;
+  result.roiMajorLen = 0;
+  result.roiMinorLen = 0;
+  result.roiConfidence = 0;
+  result.thetaDeg = 0;
+  result.clusterCount = 0;
+  result.medianLabelLenPx = 0;
+  result.flowDx = 0;
+  result.flowDy = 0;
+  result.flowConf = 0;
+  result.flowTiles = 0;
+  result.tRoiMs = 0;
+  result.tScanMs = 0;
+  result.tDecodeMs = 0;
+  result.tFlowMs = 0;
+  result.tTotalMs = 0;
+}
+
+/**
+ * P7 (`fastPoll`): Lightweight flow-only frame pass — downscales luma and runs
+ * `computeOpticalFlow` when `FLAG_FLOW_ON` is enabled, skipping Stage 1 tensors,
+ * RoI clustering, scanline extraction, consensus, and decoding. Zero allocations.
+ *
+ * @returns {number} Always `0` (no detections produced).
+ */
+export function processFlowOnlyFrame(luma, width, height, state, result, measureStages = true) {
+  const t0 = measureStages ? performance.now() : 0;
+  const activeFlags = state.flags | 0;
+
+  state.detCount = 0;
+  state.clustersDecoded = 0;
+  state.earlyRejectedClusters = 0;
+  state.roi.earlyRejectedClusters = 0;
+  state.rankBudgetStopped = 0;
+
+  result.detected = 0;
+  result.payloadLen = 0;
+  result.symbolCount = 0;
+  result.consensusCount = 0;
+  result.symbologyId = SYMBOLOGY_NONE;
+  result.clusterCount = 0;
+  result.medianLabelLenPx = 0;
+  result.tRoiMs = 0;
+  result.tScanMs = 0;
+  result.tDecodeMs = 0;
+
+  downsampleLumaToRoi(luma, width, state.roi);
+
+  if ((activeFlags & FLAG_FLOW_ON) !== 0) {
+    const tensorTilesOn = (activeFlags & FLAG_FLOW_TENSOR_TILES) !== 0;
+    const flowOk = computeOpticalFlow(
+      state.roi.downsampled,
+      state.roi.dsW,
+      state.roi.dsH,
+      state.roi.dsShift,
+      state.predFlowDxDs,
+      state.predFlowDyDs,
+      state.flow,
+      measureStages,
+      tensorTilesOn
+    );
+    if (flowOk === 1 && (state.cropDeltaX !== 0 || state.cropDeltaY !== 0)) {
+      state.flow.dxFullPx += state.cropDeltaX;
+      state.flow.dyFullPx += state.cropDeltaY;
+    }
+    result.flowDx = state.flow.dxFullPx;
+    result.flowDy = state.flow.dyFullPx;
+    result.flowConf = state.flow.conf;
+    result.flowTiles = state.flow.tilesAccepted;
+    result.tFlowMs = state.flow.tFlowMs;
+  } else {
+    result.flowDx = 0;
+    result.flowDy = 0;
+    result.flowConf = 0;
+    result.flowTiles = 0;
+    result.tFlowMs = 0;
+  }
+
+  if (measureStages) {
+    result.tTotalMs = performance.now() - t0;
+  }
+  return 0;
+}
+
+/**
  * Executes Stages 1–5 (single-barcode fast early-exit mode) with zero heap allocations.
  */
 export function processFrame(luma, width, height, state, result, measureStages = false) {
@@ -200,8 +412,11 @@ export function processFrame(luma, width, height, state, result, measureStages =
   state.roi.earlyRejectedClusters = 0;
   state.rankBudgetStopped = 0;
   state.clustersDecoded = 0;
+  result.clusterCount = 0;
+  result.medianLabelLenPx = 0;
 
   const hasRoi = estimateRoi(luma, width, height, state.roi, result);
+  populateClusterScalars(state, result);
   if ((activeFlags & FLAG_FLOW_ON) !== 0) {
     const tensorTilesOn = (activeFlags & FLAG_FLOW_TENSOR_TILES) !== 0;
     const flowOk = computeOpticalFlow(
@@ -378,6 +593,8 @@ export function processFrameMulti(luma, width, height, state, result, measureSta
   state.roi.earlyRejectedClusters = 0;
   state.rankBudgetStopped = 0;
   state.clustersDecoded = 0;
+  result.clusterCount = 0;
+  result.medianLabelLenPx = 0;
 
   // W10 (flagged `verticalMode`): try 11-line vertical plan BEFORE estimateRoi (skips t_roi on decode!)
   const useVertFast = (activeFlags & FLAG_VERTICAL_MODE) !== 0 && (state.scanline.mode | 0) === 1;
@@ -431,6 +648,7 @@ export function processFrameMulti(luma, width, height, state, result, measureSta
   }
 
   const hasRoi = estimateRoi(luma, width, height, state.roi, result);
+  populateClusterScalars(state, result);
   if ((activeFlags & FLAG_FLOW_ON) !== 0) {
     const tensorTilesOn = (activeFlags & FLAG_FLOW_TENSOR_TILES) !== 0;
     const flowOk = computeOpticalFlow(
@@ -791,6 +1009,21 @@ export function prepareWorkerFrameState(state, msg) {
   state.scanline.mode = msg.vertical ? 1 : 0;
   state.scanline.blurPx = Number.isFinite(msg.blurPx) ? msg.blurPx : 0;
 
+  // P16 (`tiltScale`): forward camera pitch and cos(pitch) in Q8 when flagged; else reset to neutral
+  if ((activeFlags & FLAG_TILT_SCALE) !== 0 && Number.isFinite(msg.pitchRad)) {
+    const pitch = msg.pitchRad;
+    state.scanline.tiltPitchRad = pitch;
+    const cosQ8 = Math.round(Math.cos(pitch) * 256) | 0;
+    state.scanline.tiltCosQ8 = cosQ8 < 90 ? 90 : (cosQ8 > 256 ? 256 : cosQ8);
+    state.scanline.tiltPerspSlopeQ8 = Number.isFinite(msg.tiltPerspSlopeQ8)
+      ? (msg.tiltPerspSlopeQ8 | 0)
+      : 0;
+  } else {
+    state.scanline.tiltPitchRad = 0;
+    state.scanline.tiltCosQ8 = 256;
+    state.scanline.tiltPerspSlopeQ8 = 0;
+  }
+
   const cropX = msg.cropX | 0;
   const cropY = msg.cropY | 0;
   let dCropX = 0;
@@ -841,7 +1074,24 @@ if (
       workerState = createPipelineState(w, h);
       workerState.flags = msg.flags | 0;
       workerState.scanline.flags = workerState.flags;
+      workerState.roi.flags = workerState.flags;
       self.postMessage({ type: 'ready', width: w, height: h, flags: workerState.flags });
+      return;
+    }
+
+    if (msg.type === 'warmup') {
+      const w = (msg.width | 0) || (workerState ? workerState.width : 1280);
+      const h = (msg.height | 0) || (workerState ? workerState.height : 720);
+      if (!workerState || workerState.width !== w || workerState.height !== h) {
+        workerState = createPipelineState(w, h);
+      }
+      if (msg.flags !== undefined) {
+        workerState.flags = msg.flags | 0;
+        workerState.scanline.flags = workerState.flags;
+        workerState.roi.flags = workerState.flags;
+      }
+      warmupPipeline(workerState, workerResult);
+      self.postMessage({ type: 'warmed', width: workerState.width, height: workerState.height });
       return;
     }
 
@@ -865,8 +1115,50 @@ if (
       workerResult.flowDy = 0;
       workerResult.flowConf = 0;
       workerResult.flowTiles = 0;
+      workerResult.clusterCount = 0;
+      workerResult.medianLabelLenPx = 0;
 
       const luma = new Uint8Array(buffer, msg.byteOffset | 0, Math.imul(width, height));
+
+      if (msg.flowOnly === true) {
+        processFlowOnlyFrame(luma, width, height, workerState, workerResult, true);
+        self.postMessage(
+          {
+            type: 'result',
+            frameId: msg.frameId | 0,
+            tFrameMs: msg.tFrameMs || 0,
+            cropX: msg.cropX | 0,
+            cropY: msg.cropY | 0,
+            frameW: width,
+            frameH: height,
+            flags: workerState.flags | 0,
+            tCaptureMs: msg.tCaptureMs || 0,
+            flowOnly: true,
+            detected: 0,
+            detectionCount: 0,
+            detections: null,
+            payload: null,
+            payloadHex: null,
+            symbolsHex: null,
+            symbology: null,
+            clusterCount: 0,
+            medianLabelLenPx: 0,
+            tRoiMs: 0,
+            tDecodeMs: 0,
+            tFlowMs: workerResult.tFlowMs,
+            tTotalMs: workerResult.tTotalMs,
+            flowDx: workerResult.flowDx,
+            flowDy: workerResult.flowDy,
+            flowConf: workerResult.flowConf,
+            flowTiles: workerResult.flowTiles,
+            debug: null,
+            buffer,
+          },
+          [buffer]
+        );
+        return;
+      }
+
       const useMulti = msg.multi !== false;
       const detCount = useMulti
         ? processFrameMulti(luma, width, height, workerState, workerResult, true)
@@ -908,6 +1200,8 @@ if (
           roiConfidence: workerResult.roiConfidence,
           thetaDeg: workerResult.thetaDeg,
           consensusCount: workerResult.consensusCount,
+          clusterCount: workerResult.clusterCount,
+          medianLabelLenPx: workerResult.medianLabelLenPx,
           tRoiMs: workerResult.tRoiMs,
           tDecodeMs: workerResult.tDecodeMs,
           tFlowMs: workerResult.tFlowMs,
