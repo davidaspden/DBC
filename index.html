@@ -402,6 +402,26 @@
     }
     #zoom-bar[hidden] { display: none; }
     #zoom-slider { flex: 1 1 auto; accent-color: #38bdf8; }
+    #tape-sidecar-bar {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+      background: rgba(15, 23, 42, 0.86);
+      border: 1px solid rgba(148, 163, 184, 0.28);
+      border-radius: 8px;
+      padding: 5px 8px;
+    }
+    #tape-sidecar-bar[hidden] { display: none; }
+    #tape-sidecar-bar input {
+      background: #020617;
+      color: #f8fafc;
+      border: 1px solid rgba(148, 163, 184, 0.28);
+      border-radius: 6px;
+      padding: 4px 7px;
+      font-family: inherit;
+      font-size: 11px;
+      min-width: 0;
+    }
     #focus-ring {
       position: absolute;
       width: 56px;
@@ -527,6 +547,12 @@
         <span id="zoom-val">1.0×</span>
       </div>
 
+      <div id="tape-sidecar-bar" hidden>
+        <input id="inp-tape-lighting" type="text" placeholder="Lighting (normal/dim/torch)" style="flex: 1.2 1 110px;">
+        <input id="inp-tape-distance" type="number" min="1" max="240" step="1" placeholder="Dist (in)" style="flex: 0 1 76px;">
+        <input id="inp-tape-notes" type="text" placeholder="Tape notes" style="flex: 1.6 1 130px;">
+      </div>
+
       <div class="controls">
         <button id="btn-start" class="primary" type="button">Start Camera</button>
         <button id="btn-res" type="button">720p</button>
@@ -537,6 +563,7 @@
         <button id="btn-pause" type="button" hidden>Hold Pause</button>
         <button id="btn-lens-probe" type="button" hidden>Probe Lens</button>
         <button id="btn-tape" type="button" hidden>Rec Tape</button>
+        <button id="btn-tape-sidecar" type="button" hidden>Save sidecar</button>
         <button id="btn-sound" class="active" type="button">Sound ON</button>
         <button id="btn-debug" type="button">Debug View</button>
         <button id="btn-inventbar" type="button">Random InventBar</button>

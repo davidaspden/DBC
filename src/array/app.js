@@ -14,6 +14,7 @@ import { classifyHold, solveAxisRemap } from './setup.js?v=6';
 import { formatExposureLabel } from '../capture/exposure.js?v=6';
 import { computePredictedLabelCrop, offsetDetectionByCrop } from '../capture/crop.js?v=6';
 import { createTapeRecorder } from '../tape/record.js?v=6';
+import { buildPlainTapeSidecar, downloadPlainTapeSidecar } from '../tape/sidecar.js';
 
 const YUV_Y_FIRST_FORMATS = new Set(['I420', 'I420A', 'NV12', 'I422', 'I444']);
 const PLAIN_TAPE_MAX_FRAMES = 450;
@@ -61,6 +62,11 @@ const btnStandMode = document.getElementById('btn-stand-mode');
 const btnFullBleed = document.getElementById('btn-fullbleed');
 const btnFullBleedExit = document.getElementById('btn-fullbleed-exit');
 const btnTape = document.getElementById('btn-tape');
+const btnTapeSidecar = document.getElementById('btn-tape-sidecar');
+const tapeSidecarBar = document.getElementById('tape-sidecar-bar');
+const inpTapeLighting = document.getElementById('inp-tape-lighting');
+const inpTapeDistance = document.getElementById('inp-tape-distance');
+const inpTapeNotes = document.getElementById('inp-tape-notes');
 const btnSound = document.getElementById('btn-sound');
 const zoomRow = document.getElementById('zoom-row');
 const rngZoom = document.getElementById('rng-zoom');
@@ -169,6 +175,7 @@ const tapeRecorder = flagTapeRecord ? createTapeRecorder({ maxFrames: PLAIN_TAPE
 let tapeRecording = false;
 let tapeInFlight = 0;
 let lastTapeStem = '';
+const tapePayloads = new Set();
 
 // Sync B6 config inputs with active mapper config
 selToteOrient.value = mapper.cfg.toteOrientation;
@@ -193,7 +200,11 @@ if (flagGravityZero) {
   btnStandMode.textContent = 'Stand: In-Front';
 }
 if (flagFullBleed) btnFullBleed.hidden = false;
-if (flagTapeRecord) btnTape.hidden = false;
+if (flagTapeRecord) {
+  btnTape.hidden = false;
+  if (btnTapeSidecar) btnTapeSidecar.hidden = false;
+  if (tapeSidecarBar) tapeSidecarBar.hidden = false;
+}
 let arrayOverlayLevel = 'normal'; // 'normal' | 'dim' | 'min' (B3)
 let fastShutterOn = false;
 if (flagCamAlign) {
@@ -380,6 +391,7 @@ worker.onmessage = (ev) => {
         const detPayloads = Array.isArray(msg.detections) && msg.detections.length > 0
           ? msg.detections.map((d) => d.payload).filter(Boolean)
           : (msg.payload ? [msg.payload] : []);
+        for (let i = 0; i < detPayloads.length; i++) tapePayloads.add(detPayloads[i]);
         tapeInFlight++;
         tapeRecorder.pushFrame({
           frameId: msg.frameId || 0,
@@ -1471,6 +1483,7 @@ btnTape.addEventListener('click', () => {
   if (!tapeRecorder) return;
   if (!tapeRecording) {
     tapeRecorder.start();
+    tapePayloads.clear();
     tapeInFlight = 0;
     tapeRecording = true;
     btnTape.classList.add('active');
@@ -1480,6 +1493,26 @@ btnTape.addEventListener('click', () => {
     finishArrayTapeRecording({ capReached: false });
   }
 });
+
+if (btnTapeSidecar) {
+  btnTapeSidecar.addEventListener('click', () => {
+    const stem = lastTapeStem || makePlainTapeStem('array');
+    lastTapeStem = stem;
+    const rawDist = inpTapeDistance && inpTapeDistance.value !== '' ? inpTapeDistance.value : Math.round(mapper.stance.d);
+    const sidecar = buildPlainTapeSidecar({
+      payloads: tapePayloads,
+      device: (typeof navigator !== 'undefined' && navigator.userAgent) || '',
+      lighting: inpTapeLighting ? inpTapeLighting.value : '',
+      distanceIn: rawDist,
+      orientation: mapper.cfg.labelOrientation || 'ladder',
+      notes: inpTapeNotes ? inpTapeNotes.value : '',
+      tapeFilename: `${stem}.dbct`,
+    });
+    const jsonName = `${stem}.json`;
+    downloadPlainTapeSidecar(sidecar, jsonName);
+    showToast(`Saved sidecar ${jsonName} (${sidecar.labels.length} label${sidecar.labels.length === 1 ? '' : 's'})`);
+  });
+}
 
 let lastZoomApply = 0;
 rngZoom.addEventListener('input', () => {

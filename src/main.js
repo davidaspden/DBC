@@ -36,6 +36,7 @@ import { runLensProbe } from './capture/lensprobe.js';
 import { initOverlayDim } from './ui/overlay-dim.js';
 import { createPauseController } from './ui/pause.js';
 import { createTapeRecorder } from './tape/record.js';
+import { buildPlainTapeSidecar, downloadPlainTapeSidecar } from './tape/sidecar.js';
 import { createFrameToScreenMapper, readRealFrameSize, syncOverlayCanvasSize } from './ui/frame-map.js';
 
 const YUV_Y_FIRST_FORMATS = new Set(['I420', 'I420A', 'NV12', 'I422', 'I444']);
@@ -65,6 +66,11 @@ const els = {
   btnPause: document.getElementById('btn-pause'),
   btnLensProbe: document.getElementById('btn-lens-probe'),
   btnTape: document.getElementById('btn-tape'),
+  btnTapeSidecar: document.getElementById('btn-tape-sidecar'),
+  tapeSidecarBar: document.getElementById('tape-sidecar-bar'),
+  inpTapeLighting: document.getElementById('inp-tape-lighting'),
+  inpTapeDistance: document.getElementById('inp-tape-distance'),
+  inpTapeNotes: document.getElementById('inp-tape-notes'),
   zoomBar: document.getElementById('zoom-bar'),
   zoomSlider: document.getElementById('zoom-slider'),
   zoomVal: document.getElementById('zoom-val'),
@@ -172,6 +178,7 @@ const app = {
   tapeRecording: false,
   tapeInFlight: 0,
   lastTapeStem: '',
+  tapePayloads: new Set(),
   lastCropX: 0,
   lastCropY: 0,
   lastCropW: 0,
@@ -714,6 +721,7 @@ function handleWorkerMessage(event) {
         const detPayloads = Array.isArray(msg.detections) && msg.detections.length > 0
           ? msg.detections.map((d) => d.payload).filter(Boolean)
           : (msg.payload ? [msg.payload] : []);
+        for (let i = 0; i < detPayloads.length; i++) app.tapePayloads.add(detPayloads[i]);
         app.tapeInFlight++;
         app.tapeRecorder.pushFrame({
           frameId: msg.frameId || 0,
@@ -2099,9 +2107,12 @@ function finishIndexTapeRecording({ capReached = false } = {}) {
 
 if (app.tapeRecordEnabled && els.btnTape && app.tapeRecorder) {
   els.btnTape.hidden = false;
+  if (els.btnTapeSidecar) els.btnTapeSidecar.hidden = false;
+  if (els.tapeSidecarBar) els.tapeSidecarBar.hidden = false;
   els.btnTape.addEventListener('click', () => {
     if (!app.tapeRecording) {
       app.tapeRecorder.start();
+      app.tapePayloads.clear();
       app.tapeInFlight = 0;
       app.tapeRecording = true;
       els.btnTape.classList.add('active');
@@ -2110,6 +2121,24 @@ if (app.tapeRecordEnabled && els.btnTape && app.tapeRecorder) {
       finishIndexTapeRecording({ capReached: false });
     }
   });
+  if (els.btnTapeSidecar) {
+    els.btnTapeSidecar.addEventListener('click', () => {
+      const stem = app.lastTapeStem || makePlainTapeStem('index');
+      app.lastTapeStem = stem;
+      const sidecar = buildPlainTapeSidecar({
+        payloads: app.tapePayloads,
+        device: (typeof navigator !== 'undefined' && navigator.userAgent) || '',
+        lighting: els.inpTapeLighting ? els.inpTapeLighting.value : '',
+        distanceIn: els.inpTapeDistance ? els.inpTapeDistance.value : '',
+        orientation: app.verticalMode ? 'ladder' : 'ladder',
+        notes: els.inpTapeNotes ? els.inpTapeNotes.value : '',
+        tapeFilename: `${stem}.dbct`,
+      });
+      const jsonName = `${stem}.json`;
+      downloadPlainTapeSidecar(sidecar, jsonName);
+      setStatus(app.state, `Saved sidecar ${jsonName} (${sidecar.labels.length} label${sidecar.labels.length === 1 ? '' : 's'})`);
+    });
+  }
 }
 
 els.btnSound.addEventListener('click', () => {
