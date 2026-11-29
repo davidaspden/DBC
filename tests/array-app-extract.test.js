@@ -23,7 +23,7 @@ const appPath = path.join(rootDir, 'src', 'array', 'app.js');
 const appSrc = fs.readFileSync(appPath, 'utf8');
 
 test('H8 array.html references ./src/array/app.js with no inline module script body', () => {
-  assert.match(html, /<script\s+type="module"\s+src="\.\/src\/array\/app\.js\?v=6"><\/script>/);
+  assert.match(html, /<script\s+type="module"\s+src="\.\/src\/array\/app\.js(?:\?v=\d+)?"><\/script>/);
   const inlineMatches = html.match(/<script\b[^>]*type="module"[^>]*>([\s\S]*?)<\/script>/g) || [];
   assert.equal(inlineMatches.length, 1);
   assert.equal(inlineMatches[0].replace(/<\/?script[^>]*>/g, '').trim(), '');

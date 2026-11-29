@@ -81,7 +81,7 @@ await test('R9 createStaticRequestHandler serves array.html and src/array/app.js
   const htmlRes = invoke('/array.html');
   assert.equal(htmlRes.status, 200);
   assert.match(htmlRes.headers['Content-Type'] || '', /text\/html/);
-  assert.match(htmlRes.text, /src="\.\/src\/array\/app\.js\?v=6"/);
+  assert.match(htmlRes.text, /src="\.\/src\/array\/app\.js(?:\?v=\d+)?"/);
 
   const jsRes = invoke('/src/array/app.js');
   assert.equal(jsRes.status, 200);

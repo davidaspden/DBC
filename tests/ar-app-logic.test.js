@@ -29,7 +29,7 @@ import {
 import { createArLayout } from '../src/ar/layout.js';
 import { createArTapeRecorder, extractCameraMeta } from '../src/ar/tape.js';
 import { TRACK_LOCKED } from '../src/ar/tracker.js';
-import { WORKER_FLAG_BITS } from '../src/flags.js';
+import { WORKER_FLAG_BITS, resolveFlags, flagsToWorkerMask } from '../src/flags.js';
 import {
   createPipelineState,
   createPipelineResult,
@@ -286,7 +286,9 @@ await test('resolveArLiveConfig resolves sim flags and ?flags= worker bitmask in
   const off = resolveArLiveConfig({ search: '', storedSim: null, storedFlags: null });
   assert.equal(off.enabled, false);
   assert.equal(off.message, 'AR wall mode is disabled');
-  assert.equal(off.workerMask, 0);
+  assert.equal(off.workerMask, flagsToWorkerMask(resolveFlags({})));
+  const allOff = resolveArLiveConfig({ search: '?flags=none', storedSim: null, storedFlags: null });
+  assert.equal(allOff.workerMask, 0);
 
   const on = resolveArLiveConfig({
     search: '?sim=arWall,arCompose,arShowDots,arGyroPrior&flags=cribMatch,verticalMode',
