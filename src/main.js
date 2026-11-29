@@ -39,6 +39,16 @@ import { createTapeRecorder } from './tape/record.js';
 import { createFrameToScreenMapper, readRealFrameSize, syncOverlayCanvasSize } from './ui/frame-map.js';
 
 const YUV_Y_FIRST_FORMATS = new Set(['I420', 'I420A', 'NV12', 'I422', 'I444']);
+const PLAIN_TAPE_MAX_FRAMES = 450;
+
+function formatTapeTimestamp(d = new Date()) {
+  const pad2 = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}${pad2(d.getMonth() + 1)}${pad2(d.getDate())}-${pad2(d.getHours())}${pad2(d.getMinutes())}${pad2(d.getSeconds())}`;
+}
+
+function makePlainTapeStem(page, d = new Date()) {
+  return `dbc-${page}-${formatTapeTimestamp(d)}`;
+}
 const RGB_PACKED_FORMATS = new Set(['RGBA', 'RGBX', 'BGRA', 'BGRX']);
 const MAX_HISTORY_ITEMS = 50;
 const LIVE_DEBOUNCE_MS = 1500;
@@ -158,8 +168,10 @@ const app = {
   fastShutterOn: false,
   closeFocusOn: false,
   pauseCtl: isOn('pauseCtl') ? createPauseController() : null,
-  tapeRecorder: isOn('tapeRecord') ? createTapeRecorder({ maxFrames: 180, everyNth: 1, meta: { page: 'index' } }) : null,
+  tapeRecorder: isOn('tapeRecord') ? createTapeRecorder({ maxFrames: PLAIN_TAPE_MAX_FRAMES, everyNth: 1, meta: { page: 'index' } }) : null,
   tapeRecording: false,
+  tapeInFlight: 0,
+  lastTapeStem: '',
   lastCropX: 0,
   lastCropY: 0,
   lastCropW: 0,
@@ -691,24 +703,40 @@ function handleWorkerMessage(event) {
       app.pendingPgmCapture = false;
       downloadLumaAsPGM(returnedView, msg.frameW || app.frameWidth, msg.frameH || app.frameHeight);
     }
-    // GR3 (`tapeRecord`): capture raw Y-plane frame + golden payloads when recording
+    // GR3/AT4 (`tapeRecord`): capture raw Y-plane frame + golden payloads when recording
     if (app.tapeRecorder && app.tapeRecording) {
-      const detPayloads = Array.isArray(msg.detections) && msg.detections.length > 0
-        ? msg.detections.map((d) => d.payload).filter(Boolean)
-        : (msg.payload ? [msg.payload] : []);
-      app.tapeRecorder.pushFrame({
-        frameId: msg.frameId || 0,
-        tFrameMs: msg.tFrameMs || performance.now(),
-        fps: Math.round(app.fpsValue * 10) / 10,
-        width: msg.frameW || app.frameWidth,
-        height: msg.frameH || app.frameHeight,
-        cropX: msg.cropX || 0,
-        cropY: msg.cropY || 0,
-        luma: returnedView,
-        expectedPayloads: detPayloads,
-      });
-      const st = app.tapeRecorder.getStats();
-      if (els.btnTape) els.btnTape.textContent = `Save .dbct (${st.frameCount})`;
+      const stBefore = app.tapeRecorder.getStats();
+      if (stBefore.frameCount + app.tapeInFlight >= stBefore.maxFrames) {
+        if (stBefore.frameCount >= stBefore.maxFrames) {
+          finishIndexTapeRecording({ capReached: true });
+        }
+      } else {
+        const detPayloads = Array.isArray(msg.detections) && msg.detections.length > 0
+          ? msg.detections.map((d) => d.payload).filter(Boolean)
+          : (msg.payload ? [msg.payload] : []);
+        app.tapeInFlight++;
+        app.tapeRecorder.pushFrame({
+          frameId: msg.frameId || 0,
+          tFrameMs: msg.tFrameMs || performance.now(),
+          fps: Math.round(app.fpsValue * 10) / 10,
+          width: msg.frameW || app.frameWidth,
+          height: msg.frameH || app.frameHeight,
+          cropX: msg.cropX || 0,
+          cropY: msg.cropY || 0,
+          luma: returnedView,
+          expectedPayloads: detPayloads,
+        }).then(() => {
+          app.tapeInFlight = Math.max(0, app.tapeInFlight - 1);
+          if (!app.tapeRecorder) return;
+          const st = app.tapeRecorder.getStats();
+          if (app.tapeRecording) {
+            if (els.btnTape) els.btnTape.textContent = `Save .dbct (${st.frameCount}/${st.maxFrames})`;
+            if (st.frameCount >= st.maxFrames) {
+              finishIndexTapeRecording({ capReached: true });
+            }
+          }
+        });
+      }
     }
     if (lastTransferredWasWebCodecs) {
       app.webcodecsBuf = returnedView;
@@ -2045,23 +2073,41 @@ if (app.lensProbeEnabled && els.btnLensProbe) {
   });
 }
 
+function finishIndexTapeRecording({ capReached = false } = {}) {
+  if (!app.tapeRecorder || !app.tapeRecording) return;
+  app.tapeRecording = false;
+  app.tapeRecorder.stop();
+  if (els.btnTape) {
+    els.btnTape.classList.remove('active');
+    els.btnTape.textContent = 'Rec Tape';
+  }
+  const st = app.tapeRecorder.getStats();
+  if (st.frameCount > 0) {
+    const stem = makePlainTapeStem('index');
+    app.lastTapeStem = stem;
+    const filename = `${stem}.dbct`;
+    app.tapeRecorder.triggerDownload(filename);
+    if (capReached) {
+      setStatus(app.state, `450-frame cap reached (${st.frameCount}/${st.maxFrames}) — saved ${filename}`);
+    } else {
+      setStatus(app.state, `Saved ${st.frameCount}/${st.maxFrames} frames to ${filename}`);
+    }
+  } else if (capReached) {
+    setStatus(app.state, `450-frame cap reached — tape stopped`);
+  }
+}
+
 if (app.tapeRecordEnabled && els.btnTape && app.tapeRecorder) {
   els.btnTape.hidden = false;
   els.btnTape.addEventListener('click', () => {
     if (!app.tapeRecording) {
       app.tapeRecorder.start();
+      app.tapeInFlight = 0;
       app.tapeRecording = true;
       els.btnTape.classList.add('active');
-      els.btnTape.textContent = 'Save .dbct (0)';
+      els.btnTape.textContent = `Save .dbct (0/${PLAIN_TAPE_MAX_FRAMES})`;
     } else {
-      app.tapeRecording = false;
-      app.tapeRecorder.stop();
-      els.btnTape.classList.remove('active');
-      const st = app.tapeRecorder.getStats();
-      if (st.frameCount > 0) {
-        app.tapeRecorder.triggerDownload(`dbc-index-${Date.now()}.dbct`);
-      }
-      els.btnTape.textContent = 'Rec Tape';
+      finishIndexTapeRecording({ capReached: false });
     }
   });
 }

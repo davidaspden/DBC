@@ -51,4 +51,33 @@ await test('Tape recorder encodes gzipped .dbct v1 frames and replay reproduces 
   assert.ok(rep.goldenTotal === 3);
 });
 
+await test('AT4 tape recorder stops cleanly at maxFrames with frameCount === maxFrames', async () => {
+  const maxFrames = 5;
+  const rec = createTapeRecorder({ maxFrames, compress: false, meta: { page: 'index' } });
+  const luma = new Uint8Array(64 * 32).fill(180);
+  rec.start();
+
+  const results = [];
+  for (let i = 0; i < maxFrames + 3; i++) {
+    results.push(await rec.pushFrame({
+      frameId: i + 1,
+      tFrameMs: i * 33.3,
+      width: 64,
+      height: 32,
+      luma,
+    }));
+  }
+
+  assert.deepEqual(results, [true, true, true, true, true, false, false, false]);
+  const st = rec.getStats();
+  assert.equal(st.frameCount, maxFrames);
+  assert.equal(st.maxFrames, maxFrames);
+  assert.equal(st.active, true);
+
+  rec.stop();
+  assert.equal(rec.getStats().active, false);
+  const parsed = parseTapeBytes(rec.exportBytes());
+  assert.equal(parsed.frames.length, maxFrames);
+});
+
 console.log(`All ${passed} GR3 tape record & replay tests passed.`);
