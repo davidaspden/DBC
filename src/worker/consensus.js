@@ -108,6 +108,15 @@ export function createConsensusState() {
     votedPayload: new Uint8Array(MAX_CODE128_PAYLOAD),
     lastLineIdx: 0,
 
+    // P18 (`candidateLock`): read-only partial-read capture (checksum-failed, Stop-anchored reads).
+    // Default OFF; never alters Tier A/B/C results or payload bytes.
+    capturePartials: false,
+    partialValidStart: 0,
+    partialStartCode: 0,
+    partialSymCount: 0,
+    partialLineCount: 0,
+    partialConfidenceQ10: 0,
+    partialSymbols: new Uint8Array(MAX_CODE128_SYMBOLS),
     // W5 (`prefixStack`): pre-allocated per-line crib anchors & stacking scratch
     lineCribMatched: new Uint8Array(MAX_SCANLINES),
     lineCribStartPxQ8: new Int32Array(MAX_SCANLINES),
@@ -180,6 +189,46 @@ function emitResult(result, payloadBytes, payloadLen, symbols, symbolCount, agre
   result.symbologyId = SYMBOLOGY_CODE_128;
   result.payloadLen = maxCopy | 0;
   result.consensusCount = agreeCount | 0;
+}
+
+/**
+ * P18: records a Stop-anchored but checksum-failed read (`c128.symbols[0..count)` = Start, data..., check)
+ * as the best partial of this consensus run (highest average confidence). Read-only side channel.
+ */
+function capturePartialCandidate(cState) {
+  const c128 = cState.c128;
+  const symCount = c128.symbolCount | 0;
+  if (symCount < 4 || symCount > MAX_CODE128_SYMBOLS) return;
+  const start = c128.symbols[0] | 0;
+  if (start < 103 || start > 105) return;
+  cState.partialLineCount = (cState.partialLineCount + 1) | 0;
+  const conf = c128.avgConfidenceQ10 | 0;
+  if (cState.partialSymCount > 0 && conf <= (cState.partialConfidenceQ10 | 0)) return;
+  for (let k = 0; k < symCount; k++) cState.partialSymbols[k] = c128.symbols[k];
+  cState.partialSymCount = symCount;
+  cState.partialStartCode = start;
+  cState.partialValidStart = 1;
+  cState.partialConfidenceQ10 = conf;
+}
+
+/**
+ * P18: copies the captured partial's DATA symbols (excluding the Start code and the unverified
+ * check symbol) into `outSymbols`. Returns the data symbol count (0 when nothing captured).
+ */
+export function extractConsensusPartialSymbols(cState, outSymbols) {
+  if (cState.partialValidStart !== 1) return 0;
+  const n = (cState.partialSymCount | 0) - 2;
+  if (n <= 0) return 0;
+  for (let k = 0; k < n; k++) outSymbols[k] = cState.partialSymbols[(k + 1) | 0];
+  return n;
+}
+
+function resetPartialCapture(cState) {
+  cState.partialValidStart = 0;
+  cState.partialStartCode = 0;
+  cState.partialSymCount = 0;
+  cState.partialLineCount = 0;
+  cState.partialConfidenceQ10 = 0;
 }
 
 /**
@@ -570,6 +619,7 @@ export function runScanlineConsensus(luma, width, height, hasRoi, scanState, cSt
   cState.slotCount = 0;
   cState.softCount = 0;
   cState.lastLineIdx = 0;
+  resetPartialCapture(cState);
 
   const flags = scanState.flags | 0;
   const numLines = (flags & FLAG_EXTRA_LINES) !== 0 ? 13 : 11;
@@ -712,6 +762,7 @@ export function runScanlineConsensus(luma, width, height, hasRoi, scanState, cSt
       }
     } else if (status === 1) {
       storeSoftCandidate(cState);
+      if (cState.capturePartials === true) capturePartialCandidate(cState);
     }
   }
 

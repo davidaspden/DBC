@@ -907,6 +907,7 @@ export function processFrameMulti(luma, width, height, state, result, measureSta
   if (hasRoi === 1) {
     const kCount = state.roi.clusterCount | 0;
     const earlyRejectOn = (activeFlags & FLAG_EARLY_REJECT) !== 0;
+    const lockedSkipOn = (activeFlags & FLAG_SKIP_LOCKED) !== 0 && (state.lockedRectCount | 0) > 0;
     if (roiRankOn) {
       rankRoiClusters(state.roi);
     }
