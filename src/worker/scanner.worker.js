@@ -28,6 +28,7 @@ import {
   FLAG_DECODE_ANCHOR,
   FLAG_FLOW_TENSOR_TILES,
   FLAG_PREDICT_ROI,
+  FLAG_SKIP_LOCKED,
   FLAG_EARLY_REJECT,
   FLAG_ROI_RANK,
   FLAG_TILT_SCALE,
@@ -91,6 +92,13 @@ export function createPipelineState(width = 1280, height = 720) {
     predictedDecodedMask: new Uint16Array(1),
     predictedClustersDecoded: 0,
     predictedSkippedTopK: 0,
+
+    // P13 (`skipLocked`): pre-allocated locked cell rects 16 x [x0, y0, x1, y1] + per-rect skip counters
+    lockedRects: new Float32Array(MAX_PREDICTED_ROIS * 4),
+    lockedSkipCounts: new Uint16Array(MAX_PREDICTED_ROIS),
+    lockedRectCount: 0,
+    lockedRecheckEvery: 10,
+    skippedLockedClusters: 0,
 
     // Pre-allocated multi-barcode per-frame detection bank (zero hot-loop allocations)
     detCount: 0,
@@ -708,6 +716,56 @@ function isClusterInsideDecodedPredicted(state, c, decodedMask) {
 }
 
 /**
+ * P13 (`skipLocked`): stores up to 16 locked cell rects `[x0, y0, x1, y1]` (full-res px) into
+ * `state.lockedRects` (zero allocations) and resets the per-rect skip counters.
+ * @returns {number} Number of locked rects stored.
+ */
+export function setLockedRects(state, flatRects, count, recheckEvery = 10) {
+  let re = recheckEvery | 0;
+  if (re < 1) re = 1;
+  state.lockedRecheckEvery = re;
+  if (!flatRects) {
+    state.lockedRectCount = 0;
+    return 0;
+  }
+  const maxAvail = Math.floor(flatRects.length / 4) | 0;
+  let n = count === undefined ? maxAvail : (count | 0);
+  if (n < 0) n = 0;
+  if (n > maxAvail) n = maxAvail;
+  if (n > MAX_PREDICTED_ROIS) n = MAX_PREDICTED_ROIS;
+  const dst = state.lockedRects;
+  const total = Math.imul(n, 4);
+  for (let i = 0; i < total; i++) dst[i] = flatRects[i];
+  // keep counters for unchanged slots; clear any slot beyond n
+  for (let i = n; i < MAX_PREDICTED_ROIS; i++) state.lockedSkipCounts[i] = 0;
+  state.lockedRectCount = n;
+  return n;
+}
+
+/**
+ * P13: returns 1 when Stage 1 cluster `c` should be skipped because its center is inside a locked
+ * rect that is not yet due for its periodic re-check. Updates the rect's skip counter.
+ */
+function shouldSkipLockedCluster(state, c) {
+  const cx = state.roi.clusterCenterX[c];
+  const cy = state.roi.clusterCenterY[c];
+  const n = state.lockedRectCount | 0;
+  const rects = state.lockedRects;
+  for (let j = 0; j < n; j++) {
+    const off = Math.imul(j, 4);
+    if (cx >= rects[off] && cx <= rects[off + 2] && cy >= rects[off + 1] && cy <= rects[off + 3]) {
+      if (state.lockedSkipCounts[j] < state.lockedRecheckEvery - 1) {
+        state.lockedSkipCounts[j] = (state.lockedSkipCounts[j] + 1) | 0;
+        return 1;
+      }
+      state.lockedSkipCounts[j] = 0;
+      return 0;
+    }
+  }
+  return 0;
+}
+
+/**
  * Copies detection #0 from `state.det*` into `result` for backwards-compatible callers.
  */
 function populatePrimaryResultFromDet0(state, result) {
@@ -755,6 +813,7 @@ export function processFrameMulti(luma, width, height, state, result, measureSta
   state.predictedDecodedMask[0] = 0;
   state.predictedClustersDecoded = 0;
   state.predictedSkippedTopK = 0;
+  state.skippedLockedClusters = 0;
   result.clusterCount = 0;
   result.medianLabelLenPx = 0;
 
@@ -857,6 +916,10 @@ export function processFrameMulti(luma, width, height, state, result, measureSta
       const c = roiRankOn ? order[i] : i;
       if (predDecodedMask !== 0 && isClusterInsideDecodedPredicted(state, c, predDecodedMask) === 1) {
         state.predictedSkippedTopK = (state.predictedSkippedTopK + 1) | 0;
+        continue;
+      }
+      if (lockedSkipOn && shouldSkipLockedCluster(state, c) === 1) {
+        state.skippedLockedClusters = (state.skippedLockedClusters + 1) | 0;
         continue;
       }
       if (earlyRejectOn && shouldRejectClusterEarly(state.roi, c) === 1) {
@@ -1215,6 +1278,18 @@ export function prepareWorkerFrameState(state, msg) {
   } else if (msg.predictedRoiCount === 0) {
     state.predictedRoiCount = 0;
     state.predictedDecodedMask[0] = 0;
+  }
+  if (msg.lockedRects !== undefined) {
+    setLockedRects(state, msg.lockedRects, msg.lockedRectCount, msg.lockedRecheckEvery);
+  } else if (msg.lockedRectCount === 0) {
+    state.lockedRectCount = 0;
+  }
+
+  // P13 (`skipLocked`): copy caller-supplied locked cell rects into pre-allocated bank
+  if (msg.lockedRects !== undefined) {
+    setLockedRects(state, msg.lockedRects, msg.lockedRectCount, msg.lockedRecheckEvery === undefined ? 10 : msg.lockedRecheckEvery);
+  } else if (msg.lockedRectCount === 0) {
+    state.lockedRectCount = 0;
   }
 
   return state;
