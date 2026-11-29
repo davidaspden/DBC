@@ -109,6 +109,7 @@ See `docs/DBC-zero-alloc-buffer-strategies.md` for the concrete buffer additions
 │   │   ├── crop.js             # Even-aligned VideoFrame rect crop & predicted 4K label crop (C5/C7)
 │   │   └── lensprobe.js        # Rear lens capability probe & standback profile selector (C6)
 │   ├── ui/                     # Main-page UI helpers (U2/U4/overlayAlign)
+│   │   ├── debug-panel.js      # Shared debug view: sectioned flags, live readouts & wall matrix
 │   │   ├── frame-map.js        # Unified mapFrameToScreen(x,y), DPR sizing & live frame-size reader
 │   │   ├── overlay-dim.js      # Flagged Normal/Dim/Min overlay & auto-fade controller
 │   │   └── pause.js            # Hold-to-pause & face-down gravity pause controller (U4)

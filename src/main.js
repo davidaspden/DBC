@@ -27,7 +27,9 @@ import {
   pickBackCameras,
 } from './camera.js';
 import { ROI_CONFIDENCE_THRESHOLD } from './worker/roi.js';
-import { isOn, toWorkerMask } from './flags.js';
+import { isOn, setFlag, describe, toWorkerMask, resetToDefaults } from './flags.js';
+import { describeSimFlags, setSimFlag } from './sim/simflags.js';
+import { mountDebugPanel } from './ui/debug-panel.js';
 import { formatExposureLabel } from './capture/exposure.js';
 import { computeEvenCropRect, offsetDetectionByCrop, computeTallGuideCropRect, createFollowCropController } from './capture/crop.js';
 import { runLensProbe } from './capture/lensprobe.js';
@@ -160,6 +162,21 @@ const app = {
   tapeRecording: false,
   lastCropX: 0,
   lastCropY: 0,
+  lastCropW: 0,
+  lastCropH: 0,
+  lastSrcW: 0,
+  lastSrcH: 0,
+  lastP95Ms: 0,
+  lastPpm: 0,
+  lastAnchorErrX: 0,
+  lastAnchorErrY: 0,
+  lastAnchorErrPx: 0,
+  lastDebugUiMs: 0,
+  uboatGrid: null,
+  uboatSweepStartMs: -1,
+  uboatCompleteMs: -1,
+  debugPanel: null,
+  debugSnap: null,
   lastSendW: 1280,
   lastSendH: 720,
 
@@ -528,6 +545,8 @@ async function extractLumaFrame(videoEl) {
               height: effH,
               cropX: effCropX,
               cropY: effCropY,
+              srcW: preCropW,
+              srcH: preCropH,
               tCaptureMs: performance.now() - t0,
               isWebCodecsScratch: true,
             };
@@ -551,6 +570,8 @@ async function extractLumaFrame(videoEl) {
             height: effH,
             cropX: effCropX,
             cropY: effCropY,
+            srcW: preCropW,
+            srcH: preCropH,
             tCaptureMs: performance.now() - t0,
             isWebCodecsScratch: false,
           };
@@ -589,6 +610,8 @@ async function extractLumaFrame(videoEl) {
             height: effH,
             cropX: effCropX,
             cropY: effCropY,
+            srcW: preCropW,
+            srcH: preCropH,
             tCaptureMs: performance.now() - t0,
             isWebCodecsScratch: false,
           };
@@ -630,6 +653,8 @@ async function extractLumaFrame(videoEl) {
     height: outH,
     cropX,
     cropY,
+    srcW: preCropW,
+    srcH: preCropH,
     tCaptureMs: performance.now() - t0,
     isWebCodecsScratch: false,
   };
@@ -725,6 +750,9 @@ function handleWorkerMessage(event) {
   if (app.debugOpen && msg.debug) {
     renderDebugPipeline(msg);
   }
+  if (app.debugOpen) {
+    updateDebugPanelLive(msg, now);
+  }
 }
 
 function estimateCode128Modules(payloadLen) {
@@ -762,6 +790,7 @@ function updateTelemetryHUD(msg, now) {
       const slice = app.tTotalScratch.subarray(0, n);
       slice.sort();
       const p95 = slice[Math.min(n - 1, Math.floor(n * 0.95))];
+      app.lastP95Ms = p95;
       if (els.hudP95) els.hudP95.textContent = `${p95.toFixed(1)}ms`;
       if (app.camera && app.camera.track) {
         const expInfo = getExposureInfo(app.camera.track);
@@ -828,6 +857,7 @@ function updateTelemetryHUD(msg, now) {
       app.sceneLockStartMs = 0;
       if (displayDet.roiMajorLen > 0 && els.hudPpm) {
         const ppm = displayDet.roiMajorLen / estimateCode128Modules(displayDet.payload.length);
+        app.lastPpm = ppm;
         els.hudPpm.textContent = `${ppm.toFixed(2)}ppm`;
       }
     }
@@ -857,6 +887,171 @@ function updateTelemetryHUD(msg, now) {
  * coherence/angle heatmap + Top-K clusters), Stage 2–3 (1D scanline waveform + reconstructed
  * binary bar/space strip), and Stage 4–5 (ASCII Hex + Code 128 raw symbol table).
  */
+
+const DEBUG_UI_INTERVAL_MS = 200;
+
+function applyLiveFlagSideEffects(name, enabled) {
+  if (name === 'verticalMode') app.verticalMode = enabled;
+  else if (name === 'hudStats') {
+    app.hudStatsEnabled = enabled;
+    if (els.hudStatsRow && !enabled) els.hudStatsRow.hidden = true;
+  } else if (name === 'cropFollowRoi') app.cropFollowRoiEnabled = enabled;
+  else if (name === 'overlayAlign') app.overlayAlignEnabled = enabled;
+}
+
+function redispatchStaticIfNeeded() {
+  if (!app.isStaticMode || app.workerBusy) return;
+  if (app.previewImage) {
+    dispatchStaticImage(
+      app.previewImage,
+      app.lastStaticLabel || 'Static image',
+      app.capturePathLabel,
+      app.sourceTag,
+      app.previewGtBbox
+    );
+  } else if (app.syntheticPreviewLuma) {
+    const copy = new Uint8Array(app.syntheticPreviewLuma);
+    lastTransferredWasWebCodecs = false;
+    app.workerBusy = true;
+    ensureWorker().postMessage(
+      {
+        type: 'frame',
+        frameId: ++app.frameId,
+        flags: toWorkerMask(),
+        width: app.frameWidth,
+        height: app.frameHeight,
+        byteOffset: 0,
+        tCaptureMs: 0.0,
+        debug: app.debugOpen,
+        buffer: copy.buffer,
+      },
+      [copy.buffer]
+    );
+  }
+}
+
+function updateDebugPanelLive(msg, now) {
+  const panel = app.debugPanel;
+  if (!panel || !app.debugSnap) return;
+  if (now - app.lastDebugUiMs < DEBUG_UI_INTERVAL_MS) return;
+  app.lastDebugUiMs = now;
+
+  const snap = app.debugSnap;
+  const daOn = isOn('decodeAnchor');
+  snap.decodeAnchor.on = daOn ? 1 : 0;
+  if (daOn && msg) {
+    const det = (Array.isArray(msg.detections) && msg.detections.length > 0) ? msg.detections[0] : msg;
+    if (det && ((det.detected === 1) || (det.roiW | 0) > 0)) {
+      const bx = (det.roiX || 0) + (det.roiW || 0) * 0.5;
+      const by = (det.roiY || 0) + (det.roiH || 0) * 0.5;
+      snap.decodeAnchor.errX = (det.roiCenterX || 0) - bx;
+      snap.decodeAnchor.errY = (det.roiCenterY || 0) - by;
+      snap.decodeAnchor.errPx = Math.hypot(snap.decodeAnchor.errX, snap.decodeAnchor.errY);
+    }
+    snap.theta = typeof msg.thetaDeg === 'number' ? msg.thetaDeg : 0;
+    snap.agree = msg.consensusCount || 0;
+  }
+
+  const cropOn = app.cropFollowRoiEnabled;
+  snap.cropFollow.on = cropOn ? 1 : 0;
+  if (cropOn) {
+    snap.cropFollow.x = app.lastCropX;
+    snap.cropFollow.y = app.lastCropY;
+    snap.cropFollow.w = app.lastCropW || app.lastSendW;
+    snap.cropFollow.h = app.lastCropH || app.lastSendH;
+    snap.cropFollow.srcW = app.lastSrcW;
+    snap.cropFollow.srcH = app.lastSrcH;
+  }
+
+  snap.blurGate.on = 0;
+
+  const hsOn = app.hudStatsEnabled;
+  snap.hudStats.on = hsOn ? 1 : 0;
+  if (hsOn) {
+    snap.hudStats.p95 = app.lastP95Ms;
+    snap.hudStats.lockMs = app.lastLockMs;
+    snap.hudStats.ppm = app.lastPpm;
+    snap.hudStats.speed = els.hudSpeed ? els.hudSpeed.textContent : '--';
+    snap.hudStats.zoom = els.hudZoom ? els.hudZoom.textContent : 'n/a';
+    snap.hudStats.exp = els.hudExp ? els.hudExp.textContent : 'auto';
+  }
+
+  snap.arWall.on = 0;
+  snap.arCompose.on = 0;
+
+  const grid = app.uboatGrid;
+  if (grid) {
+    const total = (grid.rows * grid.cols) | 0;
+    const states = snap.wall.states;
+    const seen = app.seenPayloads;
+    let read = 0;
+    for (let i = 0; i < total; i++) {
+      const hit = seen && grid.payloads[i] && seen.has(grid.payloads[i]) ? 1 : 0;
+      states[i] = hit;
+      read += hit;
+    }
+    if (read === total && app.uboatCompleteMs < 0) app.uboatCompleteMs = now;
+    snap.wall.visible = 1;
+    snap.wall.rows = grid.rows;
+    snap.wall.cols = grid.cols;
+    snap.wall.sweepStartMs = app.uboatSweepStartMs;
+    snap.wall.completeMs = app.uboatCompleteMs;
+    snap.wall.nowMs = now;
+  } else {
+    snap.wall.visible = 0;
+  }
+
+  panel.updateLive(snap);
+}
+
+function mountIndexDebugPanel() {
+  const root = document.getElementById('debug-panel-root');
+  if (!root) return;
+  app.debugSnap = {
+    decodeAnchor: { on: 0, errX: 0, errY: 0, errPx: 0 },
+    blurGate: { on: 0, modules: 0, dps: 0, warn: 0, skip: 0 },
+    cropFollow: { on: 0, x: 0, y: 0, w: 0, h: 0, srcW: 0, srcH: 0 },
+    hudStats: { on: 0, p95: 0, lockMs: 0, ppm: 0, speed: '', zoom: '', exp: '' },
+    arWall: { on: 0, state: 'LOST' },
+    arCompose: { on: 0, composeMs: 0 },
+    theta: 0,
+    agree: 0,
+    wall: {
+      visible: 0,
+      rows: 4,
+      cols: 4,
+      states: new Uint8Array(64),
+      sweepStartMs: -1,
+      completeMs: -1,
+      nowMs: 0,
+    },
+  };
+  const pipeline = document.getElementById('dbg-pipeline');
+  app.debugPanel = mountDebugPanel(root, {
+    document,
+    describeFlags: describe,
+    setFlag,
+    toWorkerMask,
+    resetToDefaults,
+    describeSimFlags,
+    setSimFlag,
+    pipelineSlot: pipeline,
+    showWall: false,
+    onChange(name, enabled, meta) {
+      applyLiveFlagSideEffects(name, enabled);
+      if (!meta.reload) redispatchStaticIfNeeded();
+      if (app.debugOpen) updateDebugPanelLive(app.lastResult, performance.now());
+    },
+    onReset() {
+      applyLiveFlagSideEffects('verticalMode', isOn('verticalMode'));
+      applyLiveFlagSideEffects('hudStats', isOn('hudStats'));
+      applyLiveFlagSideEffects('cropFollowRoi', isOn('cropFollowRoi'));
+      applyLiveFlagSideEffects('overlayAlign', isOn('overlayAlign'));
+      redispatchStaticIfNeeded();
+    },
+  });
+}
+
 function renderDebugPipeline(msg) {
   const dbg = msg.debug;
   if (!dbg) return;
@@ -1272,6 +1467,10 @@ async function pumpVideoFrame() {
       lastTransferredWasWebCodecs = cap.isWebCodecsScratch;
       app.lastCropX = cap.cropX || 0;
       app.lastCropY = cap.cropY || 0;
+      app.lastCropW = cap.width;
+      app.lastCropH = cap.height;
+      app.lastSrcW = cap.srcW || app.lastSrcW || cap.width;
+      app.lastSrcH = cap.srcH || app.lastSrcH || cap.height;
       app.lastSendW = cap.width;
       app.lastSendH = cap.height;
       const frameId = ++app.frameId;
@@ -1550,6 +1749,9 @@ async function runNextUboatGrid() {
 
     app.isStaticMode = true;
     app.sourceTag = 'UBOAT';
+    app.uboatGrid = { rows: fx.rows, cols: fx.cols, payloads: fx.items.map((it) => it.payload) };
+    app.uboatSweepStartMs = performance.now();
+    app.uboatCompleteMs = -1;
     app.lastStaticLabel = `U-Boat [${displayNum}/${UBOAT_GRID_SPECS.length}]: ${spec.id} (${fx.rows}×${fx.cols})`;
     app.frameWidth = fx.width;
     app.frameHeight = fx.height;
@@ -1876,6 +2078,7 @@ els.btnDebug.addEventListener('click', () => {
   els.debugDrawer.hidden = !app.debugOpen;
   els.btnDebug.classList.toggle('active', app.debugOpen);
   els.btnDebug.textContent = app.debugOpen ? 'Debug ON' : 'Debug View';
+  if (app.debugOpen) updateDebugPanelLive(app.lastResult, performance.now());
 
   // If currently inspecting a static image, re-run it immediately so intermediates populate
   if (app.debugOpen && app.isStaticMode && !app.workerBusy) {
@@ -1993,4 +2196,5 @@ if (app.overlayAlignEnabled && typeof ResizeObserver === 'function') {
   if (els.video) ro.observe(els.video);
 }
 
+mountIndexDebugPanel();
 setStatus('IDLE', 'Ready — Start Camera, Random InventBar (Space), or Open Image');

@@ -297,6 +297,17 @@
       z-index: 20;
       box-shadow: 0 8px 28px rgba(0, 0, 0, 0.55);
     }
+    /* A53 portrait (~412 CSS px): full-width sheet above the control bar */
+    @media (max-width: 430px) {
+      #debug-drawer {
+        top: auto;
+        left: 8px;
+        right: 8px;
+        bottom: 210px;
+        width: auto;
+        max-height: min(52dvh, calc(100dvh - 280px));
+      }
+    }
     #debug-drawer[hidden] {
       display: none;
     }
@@ -537,7 +548,9 @@
       </div>
     </section>
 
-    <aside id="debug-drawer" aria-label="Intermediate Pipeline Inspector" hidden>
+    <aside id="debug-drawer" aria-label="Debug View" hidden>
+      <div id="debug-panel-root"></div>
+      <div id="dbg-pipeline">
       <div class="dbg-title">
         <span>Pipeline Intermediates</span>
         <span id="dbg-dims">--</span>
@@ -562,6 +575,7 @@
       <div class="dbg-card">
         <div class="dbg-caption"><span>4–5. Hex &amp; Code 128 Raw Symbols</span></div>
         <div id="dbg-hex-box">Waiting for decode…</div>
+      </div>
       </div>
     </aside>
   </main>

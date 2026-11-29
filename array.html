@@ -506,19 +506,15 @@
         <label><input id="chk-blur-gate" type="checkbox" checked> Pitch-shake blur guard</label>
       </div>
 
-      <details id="labs-panel" style="margin-top: 6px; border-top: 1px solid rgba(148,163,184,0.2); padding-top: 8px;">
+      <details id="debug-panel-wrap" open style="margin-top: 6px; border-top: 1px solid rgba(148,163,184,0.2); padding-top: 8px;">
         <summary style="cursor: pointer; font-size: 12px; font-weight: 700; color: #7dd3fc;">
-          Labs — Feature Flags <span id="labs-mask" class="mono" style="color: #94a3b8; font-weight: 400;">(mask 0x0)</span>
+          Debug — flags, matrix, live readouts
         </summary>
-        <div style="display:flex; gap:8px; align-items:center; margin: 8px 0;">
-          <button id="btn-labs-reset" type="button" style="flex:0 0 auto; min-height:28px; font-size:11px;">Reset All Flags OFF</button>
-          <span class="hint" style="margin:0;">Worker bits apply live; page-layout flags apply after reload.</span>
-        </div>
-        <div id="labs-flags-list" style="display:grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 6px; margin-top: 6px;"></div>
+        <div id="debug-panel-root" style="margin-top: 8px;"></div>
       </details>
     </section>
   </main>
 
-  <script type="module" src="./src/array/app.js?v=6"></script>
+  <script type="module" src="./src/array/app.js?v=7"></script>
 </body>
 </html>

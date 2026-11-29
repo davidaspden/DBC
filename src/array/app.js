@@ -1,5 +1,7 @@
 import { startCamera, stopCamera, setTorch, listVideoDevices, getExposureInfo, setExposure, pickBackCameras } from '../camera.js?v=6';
-import { isOn, setFlag, describe, toWorkerMask, WORKER_FLAG_BITS, STORAGE_KEY } from '../flags.js?v=6';
+import { isOn, setFlag, describe, toWorkerMask, WORKER_FLAG_BITS, resetToDefaults } from '../flags.js?v=7';
+import { describeSimFlags, setSimFlag } from '../sim/simflags.js?v=7';
+import { mountDebugPanel } from '../ui/debug-panel.js?v=7';
 import { createOrientationTracker, extractPanTiltRollDeg } from './orient.js?v=6';
 import { createPanArrayMapper } from './pan-mapper.js?v=6';
 import { createAutoZeroStateMachine } from './autozero.js?v=6';
@@ -72,9 +74,8 @@ const lblStandoff = document.getElementById('lbl-standoff');
 const chkInvPan = document.getElementById('chk-inv-pan');
 const chkInvTilt = document.getElementById('chk-inv-tilt');
 const chkBlurGate = document.getElementById('chk-blur-gate');
-const labsMaskEl = document.getElementById('labs-mask');
-const labsFlagsList = document.getElementById('labs-flags-list');
-const btnLabsReset = document.getElementById('btn-labs-reset');
+const debugPanelRoot = document.getElementById('debug-panel-root');
+const debugPanelWrap = document.getElementById('debug-panel-wrap');
 
 // Audio beep feedback (unlocks on Start tap)
 let audioCtx = null;
@@ -222,11 +223,35 @@ const app = {
   // Desktop manual drag simulation when no gyro exists
   manualPanDeg: 0,
   manualTiltDeg: 0,
+  sweepStartMs: -1,
+  sweepCompleteMs: -1,
+  lastDebugUiMs: 0,
 };
 
 const qFrame = new Float64Array(4);
 const anglesTmp = { panDeg: 0, tiltDeg: 0, rollDeg: 0 };
 const cellStateSnap = new Uint8Array(64); // B6/A9 zero-allocation cell snapshot scratch
+const debugSnap = {
+  decodeAnchor: { on: 0, errX: 0, errY: 0, errPx: 0 },
+  blurGate: { on: 0, modules: 0, dps: 0, warn: 0, skip: 0 },
+  cropFollow: { on: 0, x: 0, y: 0, w: 0, h: 0, srcW: 0, srcH: 0 },
+  hudStats: { on: 0, p95: 0, lockMs: 0, ppm: 0, speed: '', zoom: '', exp: '' },
+  arWall: { on: 0, state: 'LOST' },
+  arCompose: { on: 0, composeMs: 0 },
+  theta: 0,
+  agree: 0,
+  wall: {
+    visible: 1,
+    rows: 4,
+    cols: 4,
+    states: cellStateSnap,
+    sweepStartMs: -1,
+    completeMs: -1,
+    nowMs: 0,
+  },
+};
+let debugPanel = null;
+const DEBUG_UI_INTERVAL_MS = 200;
 const pendingFrameTimes = new Map(); // frameId -> tFrameMs
 
 function setBanner(msg, state = 'idle', tone = '') {
@@ -307,6 +332,9 @@ function activeMapper() {
 function updateSummaryUi() {
   const m = activeMapper();
   const s = m.getSummary();
+  if (s.complete && app.sweepCompleteMs < 0 && app.sweepStartMs >= 0) {
+    app.sweepCompleteMs = performance.now();
+  }
   mCells.textContent = `${s.readCount} / ${s.total}`;
   mCells.className = `metric-val ${s.complete ? 'good' : (s.conflictCount > 0 || s.missingCount > 0 ? 'warn' : 'accent')}`;
   btnCopyCsv.disabled = s.readCount === 0 && s.conflictCount === 0;
@@ -1017,6 +1045,7 @@ function uiLoop() {
     setBanner('Large stance shift detected — tap a cell on the grid to re-anchor', 'cal', 'warn');
   }
 
+  maybeUpdateDebugPanel(performance.now());
   requestAnimationFrame(uiLoop);
 }
 
@@ -1174,6 +1203,7 @@ async function handleStartStop() {
     const sensRes = await orient.start();
     await openCameraStream(null);
     app.running = true;
+    if (app.sweepStartMs < 0) app.sweepStartMs = performance.now();
     btnStart.textContent = 'Stop';
     btnStart.classList.remove('primary');
     btnCal2.disabled = false;
@@ -1466,6 +1496,8 @@ btnReset.addEventListener('click', () => {
   mapper.resetAll();
   slideMapper.reset();
   app.lastResult = null;
+  app.sweepStartMs = -1;
+  app.sweepCompleteMs = -1;
   updateSummaryUi();
   showToast('Array cleared.');
 });
@@ -1517,43 +1549,84 @@ chkInvPan.addEventListener('change', () => mapper.updateConfig({ invertPan: chkI
 chkInvTilt.addEventListener('change', () => mapper.updateConfig({ invertTilt: chkInvTilt.checked }));
 chkBlurGate.addEventListener('change', () => { app.blurGate = chkBlurGate.checked; });
 
-// B6: Render live Labs feature-flag toggles from `src/flags.js`
-function renderLabsFlags() {
-  const mask = toWorkerMask();
-  labsMaskEl.textContent = `(mask 0x${mask.toString(16)})`;
-  labsFlagsList.innerHTML = '';
-  for (const f of describe()) {
-    const lbl = document.createElement('label');
-    lbl.style.cssText = 'display:flex;align-items:center;gap:6px;font-size:11px;color:#cbd5e1;cursor:pointer;';
-    lbl.title = `${f.item}: ${f.desc}`;
-    const cb = document.createElement('input');
-    cb.type = 'checkbox';
-    cb.checked = f.enabled;
-    cb.addEventListener('change', () => {
-      setFlag(f.name, cb.checked, true);
-      const nextMask = toWorkerMask();
-      labsMaskEl.textContent = `(mask 0x${nextMask.toString(16)})`;
-      if (f.name === 'conflictHysteresis') mapper.updateConfig({ conflictHysteresis: cb.checked });
-      else if (f.name === 'dupCheck') mapper.updateConfig({ dupCheck: cb.checked });
-      else if (f.name === 'nudgeDamp') mapper.updateConfig({ nudgeDamp: cb.checked });
-      else if (f.name === 'driftFromLabel') mapper.updateConfig({ driftFromLabel: cb.checked });
-      else if (f.name === 'panKalman') mapper.updateConfig({ panKalman: cb.checked });
-      else if (f.name === 'allocCleanup') mapper.updateConfig({ allocCleanup: cb.checked });
-      showToast(`${f.name} = ${cb.checked ? 'ON' : 'OFF'}`);
-    });
-    const span = document.createElement('span');
-    span.textContent = `${f.name} (${f.item})`;
-    lbl.append(cb, span);
-    labsFlagsList.appendChild(lbl);
-  }
+function applyArrayFlagLive(name, enabled) {
+  if (name === 'conflictHysteresis') mapper.updateConfig({ conflictHysteresis: enabled });
+  else if (name === 'dupCheck') mapper.updateConfig({ dupCheck: enabled });
+  else if (name === 'nudgeDamp') mapper.updateConfig({ nudgeDamp: enabled });
+  else if (name === 'driftFromLabel') mapper.updateConfig({ driftFromLabel: enabled });
+  else if (name === 'panKalman') mapper.updateConfig({ panKalman: enabled });
+  else if (name === 'allocCleanup') mapper.updateConfig({ allocCleanup: enabled });
 }
-btnLabsReset.addEventListener('click', () => {
-  try { localStorage.removeItem(STORAGE_KEY); } catch {}
-  for (const f of describe()) setFlag(f.name, false, false);
-  renderLabsFlags();
-  showToast('All Labs flags reset OFF.');
-});
-renderLabsFlags();
+
+function maybeUpdateDebugPanel(now) {
+  if (!debugPanel) return;
+  if (debugPanelWrap && debugPanelWrap.open === false) return;
+  if (now - app.lastDebugUiMs < DEBUG_UI_INTERVAL_MS) return;
+  app.lastDebugUiMs = now;
+
+  const m = activeMapper();
+  const cfg = m.cfg;
+  debugSnap.wall.visible = 1;
+  debugSnap.wall.rows = cfg.rows;
+  debugSnap.wall.cols = cfg.cols;
+  m.getCellStateSnapshot(cellStateSnap);
+  debugSnap.wall.states = cellStateSnap;
+  debugSnap.wall.sweepStartMs = app.sweepStartMs;
+  debugSnap.wall.completeMs = app.sweepCompleteMs;
+  debugSnap.wall.nowMs = now;
+
+  const daOn = isOn('decodeAnchor');
+  debugSnap.decodeAnchor.on = daOn ? 1 : 0;
+  const msg = app.lastResult;
+  if (daOn && msg) {
+    const det = (Array.isArray(msg.detections) && msg.detections.length > 0) ? msg.detections[0] : msg;
+    if (det && ((det.detected === 1) || (det.roiW | 0) > 0)) {
+      const bx = (det.roiX || 0) + (det.roiW || 0) * 0.5;
+      const by = (det.roiY || 0) + (det.roiH || 0) * 0.5;
+      debugSnap.decodeAnchor.errX = (det.roiCenterX || 0) - bx;
+      debugSnap.decodeAnchor.errY = (det.roiCenterY || 0) - by;
+      debugSnap.decodeAnchor.errPx = Math.hypot(debugSnap.decodeAnchor.errX, debugSnap.decodeAnchor.errY);
+    }
+    debugSnap.theta = typeof msg.thetaDeg === 'number' ? msg.thetaDeg : 0;
+    debugSnap.agree = msg.consensusCount || 0;
+  }
+
+  const blurOn = isOn('blurGateV2');
+  debugSnap.blurGate.on = blurOn ? 1 : 0;
+  if (blurOn) {
+    debugSnap.blurGate.modules = blurGateOut.modules;
+    debugSnap.blurGate.dps = blurGateOut.alongScanDps;
+    debugSnap.blurGate.warn = blurGateOut.warn;
+    debugSnap.blurGate.skip = blurGateOut.skip;
+  }
+
+  debugSnap.cropFollow.on = 0;
+  debugSnap.hudStats.on = 0;
+  debugSnap.arWall.on = 0;
+  debugSnap.arCompose.on = 0;
+  debugPanel.updateLive(debugSnap);
+}
+
+if (debugPanelRoot) {
+  debugPanel = mountDebugPanel(debugPanelRoot, {
+    document,
+    describeFlags: describe,
+    setFlag,
+    toWorkerMask,
+    resetToDefaults,
+    describeSimFlags,
+    setSimFlag,
+    showWall: true,
+    onChange(name, enabled) {
+      applyArrayFlagLive(name, enabled);
+      showToast(`${name} = ${enabled ? 'ON' : 'OFF'}`);
+    },
+    onReset() {
+      for (const f of describe()) applyArrayFlagLive(f.name, f.enabled);
+      showToast('Flags reset to defaults. Reload if a reload-marked flag changed.');
+    },
+  });
+}
 
 // Desktop drag-to-pan fallback when no live gyro is active
 let dragging = false;
