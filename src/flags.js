@@ -1,13 +1,17 @@
 /**
  * GR1 — Central Feature-Flag Registry & Worker Bitmask Plumbing.
  *
- * Resolution priority: defaults (all false) < localStorage['dbc.flags'] < URL ?flags=...
+ * Resolution priority: defaults < localStorage['dbc.flags'] < URL ?flags=...
+ * Defaults are all false except `overlayAlign` and `decodeAnchor` (on), so the live
+ * green box lines up on ladder labels. An explicit `?flags=foo,bar` list is additive:
+ * it enables the named flags and leaves default-on flags on. To turn one off, use
+ * `?flags=-decodeAnchor` or `?flags=none` (forces every flag off, including defaults).
  * Supports:
- *  - ?flags=overlayDim,tallGuide     (enable named flags)
+ *  - ?flags=overlayDim,tallGuide     (enable named flags; default-on flags stay on)
  *  - ?flags=all                      (enable all non-exclusive flags for QA; excludes requirePrefixStrict)
  *  - ?flags=allStrict                (enable every flag including exclusive gates like requirePrefixStrict)
- *  - ?flags=none                     (force all flags off, overriding localStorage)
- *  - ?flags=-flagName                (explicitly disable a flag enabled in localStorage)
+ *  - ?flags=none                     (force all flags off, overriding localStorage and defaults)
+ *  - ?flags=-flagName                (explicitly disable a default-on or stored flag)
  *
  * Worker-side flags map to 32-bit integer bitmasks (`WORKER_FLAG_BITS`) so the worker
  * hot loop checks `(state.flags & BIT) !== 0` with strictly zero allocations.
@@ -36,7 +40,7 @@ export const FLAG_DEFS = Object.freeze([
   { name: 'verticalMode',        bit: WORKER_FLAG_BITS.verticalMode,         default: false, item: 'W10',  desc: 'Fast vertical scanline pass before ROI (S4 worker)' },
   { name: 'deblur1d',            bit: WORKER_FLAG_BITS.deblur1d,             default: false, item: 'W12',  desc: 'Optional 1D along-scan deblur kernel' },
   { name: 'flowOn',              bit: WORKER_FLAG_BITS.flowOn,               default: false, item: 'W13',  desc: 'Downsampled block-matching optical flow stage' },
-  { name: 'decodeAnchor',        bit: WORKER_FLAG_BITS.decodeAnchor,         default: false, item: 'B8',   desc: 'Anchor reported label centre/overlay to the decoded start-stop span on the winning scanlines (fixes ROI-centre offset along the scan axis)' },
+  { name: 'decodeAnchor',        bit: WORKER_FLAG_BITS.decodeAnchor,         default: true,  item: 'B8',   desc: 'Anchor reported label centre/overlay to the decoded start-stop span on the winning scanlines (fixes ROI-centre offset along the scan axis)' },
   { name: 'stopGuard',           bit: WORKER_FLAG_BITS.stopGuard,            default: false, item: 'F1',   desc: 'Stop width, trailing quiet-zone, span and tail-quality guard against oblique-tail false Code 128 decodes' },
   { name: 'moduleEst',           bit: WORKER_FLAG_BITS.moduleEst,            default: false, item: 'BL1',  desc: 'Crib-first / autocorrelation module-width estimation & derived-range early reject' },
   { name: 'blurEdges',           bit: WORKER_FLAG_BITS.blurEdges,            default: false, item: 'BL2',  desc: 'Fallback blur-resilient 2nd-derivative / LoG edge fusion in Q8' },
@@ -76,7 +80,7 @@ export const FLAG_DEFS = Object.freeze([
   // Stream B — Array Page UI
   { name: 'blurGateV2',          bit: null,                                  default: false, item: 'B1',   desc: 'Scan-angle-aware blur gate with real/assumed exposure & 3.5 in constants' },
   { name: 'camAlign',            bit: null,                                  default: false, item: 'B2',   desc: 'Exact aspect-matched contain transform for array camera HUD boxes' },
-  { name: 'overlayAlign',        bit: null,                                  default: false, item: 'B2/U3',desc: 'Unified mapFrameToScreen(x,y) DPR-sized overlay alignment for live camera & uploaded images' },
+  { name: 'overlayAlign',        bit: null,                                  default: true,  item: 'B2/U3',desc: 'Unified mapFrameToScreen(x,y) DPR-sized overlay alignment for live camera & uploaded images' },
   { name: 'arrayDim',            bit: null,                                  default: false, item: 'B3',   desc: 'Dimmable overlay modes on array.html' },
   { name: 'arrayFullBleed',      bit: null,                                  default: false, item: 'B3',   desc: 'Full-bleed camera with 120px picture-in-picture array inset' },
   { name: 'orientPreflight',     bit: null,                                  default: false, item: 'B4',   desc: 'Hold-attitude preflight banner & mis-zero recovery UI' },

@@ -100,7 +100,7 @@ See `docs/DBC-zero-alloc-buffer-strategies.md` for the concrete buffer additions
 ├── src/
 │   ├── main.js                 # App entry, UI state machine, frame dispatch loop
 │   ├── camera.js               # getUserMedia setup, track constraints, focus lock, C4 exposure API
-│   ├── flags.js                # Central feature-flag registry & worker bitmask (GR1; all default OFF)
+│   ├── flags.js                # Central feature-flag registry & worker bitmask (GR1; defaults off except overlayAlign + decodeAnchor)
 │   ├── scanner.js              # Headless drop-in Code 128 scanner API (cross-origin Blob worker support)
 │   ├── wallmap.js              # Part 2 close-range slide-mode wall mapper (A10 `slideMap`)
 │   ├── capture/                # Exposure, lens probe & crop helpers (C4/C5/C6/C7)

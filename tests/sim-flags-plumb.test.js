@@ -14,6 +14,7 @@ import {
   FLAG_VERT_FALLBACK,
   FLAG_CRIB_MATCH,
   FLAG_REQUIRE_PREFIX_STRICT,
+  FLAG_DECODE_ANCHOR,
 } from '../src/worker/flagbits.js';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -83,14 +84,14 @@ test('HUD shows the active flag list and mask', () => {
   assert.match(script, /refreshFlagsHud\(\)/);
 });
 
-test('default (no ?flags=) resolves to mask 0 so flags-off behaviour is unchanged', () => {
-  assert.equal(flagsToWorkerMask(resolveFlags({ search: '' })), 0);
+test('default (no ?flags=) includes decodeAnchor; ?flags=none forces mask 0', () => {
+  assert.equal(flagsToWorkerMask(resolveFlags({ search: '' })), FLAG_DECODE_ANCHOR);
   assert.equal(flagsToWorkerMask(resolveFlags({ search: '?flags=none' })), 0);
 });
 
-test('?flags=vertFallback,cribMatch yields the matching worker mask', () => {
+test('?flags=vertFallback,cribMatch is additive and keeps default-on decodeAnchor', () => {
   const mask = flagsToWorkerMask(resolveFlags({ search: '?flags=vertFallback,cribMatch' }));
-  assert.equal(mask, FLAG_VERT_FALLBACK | FLAG_CRIB_MATCH);
+  assert.equal(mask, FLAG_VERT_FALLBACK | FLAG_CRIB_MATCH | FLAG_DECODE_ANCHOR);
 });
 
 test('?flags=all excludes requirePrefixStrict (H1), allStrict includes it', () => {

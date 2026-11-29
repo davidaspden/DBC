@@ -20,11 +20,15 @@ function test(name, fn) {
   passed++;
 }
 
-test('overlayAlign feature flag exists and defaults to false', () => {
+test('overlayAlign feature flag exists and defaults to true; ?flags=none and -overlayAlign turn it off', () => {
   const def = resolveFlags({ search: '', stored: null });
-  assert.equal(def.overlayAlign, false);
-  const on = resolveFlags({ search: '?flags=overlayAlign', stored: null });
-  assert.equal(on.overlayAlign, true);
+  assert.equal(def.overlayAlign, true);
+  const listed = resolveFlags({ search: '?flags=tallGuide', stored: null });
+  assert.equal(listed.overlayAlign, true);
+  const none = resolveFlags({ search: '?flags=none', stored: null });
+  assert.equal(none.overlayAlign, false);
+  const minus = resolveFlags({ search: '?flags=-overlayAlign', stored: null });
+  assert.equal(minus.overlayAlign, false);
 });
 
 test('Uploaded portrait tote image (1080x2400, contain) preserves exact aspect & box coordinates in portrait and landscape', () => {

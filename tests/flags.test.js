@@ -39,16 +39,42 @@ function test(name, fn) {
 
 console.log('Running GR1 feature-flag unit tests...');
 
-test('All declared flags default to false and worker mask defaults to 0', () => {
+const DEFAULT_ON = new Set(['decodeAnchor', 'overlayAlign']);
+
+test('Declared flags default off except overlayAlign and decodeAnchor; default worker mask is decodeAnchor only', () => {
   assert.ok(FLAG_DEFS.length >= 38, `expected >= 38 flags, got ${FLAG_DEFS.length}`);
   const resolved = resolveFlags({});
   for (const def of FLAG_DEFS) {
-    assert.equal(def.default, false, `flag ${def.name} must default to false`);
-    assert.equal(resolved[def.name], false);
-    assert.equal(isOn(def.name), false);
+    const want = DEFAULT_ON.has(def.name);
+    assert.equal(def.default, want, `flag ${def.name} default should be ${want}`);
+    assert.equal(resolved[def.name], want);
   }
-  assert.equal(flagsToWorkerMask(resolved), 0);
-  assert.equal(toWorkerMask(), 0);
+  assert.equal(isOn('decodeAnchor'), true);
+  assert.equal(isOn('overlayAlign'), true);
+  assert.equal(isOn('vertFallback'), false);
+  assert.equal(flagsToWorkerMask(resolved), WORKER_FLAG_BITS.decodeAnchor);
+  assert.equal(toWorkerMask(), WORKER_FLAG_BITS.decodeAnchor);
+});
+
+test('?flags=none forces default-on flags off; an explicit list is additive; -name disables one', () => {
+  const none = resolveFlags({ stored: { decodeAnchor: true, overlayAlign: true, vertFallback: true }, search: '?flags=none' });
+  assert.equal(none.decodeAnchor, false);
+  assert.equal(none.overlayAlign, false);
+  assert.equal(none.vertFallback, false);
+  assert.equal(flagsToWorkerMask(none), 0);
+
+  const listed = resolveFlags({ search: '?flags=tallGuide,cribMatch', stored: null });
+  assert.equal(listed.tallGuide, true);
+  assert.equal(listed.cribMatch, true);
+  assert.equal(listed.overlayAlign, true, 'default-on overlayAlign stays on under an explicit list');
+  assert.equal(listed.decodeAnchor, true, 'default-on decodeAnchor stays on under an explicit list');
+  assert.equal(listed.vertFallback, false);
+  assert.equal(flagsToWorkerMask(listed), WORKER_FLAG_BITS.decodeAnchor | WORKER_FLAG_BITS.cribMatch);
+
+  const minus = resolveFlags({ search: '?flags=-decodeAnchor,-overlayAlign', stored: null });
+  assert.equal(minus.decodeAnchor, false);
+  assert.equal(minus.overlayAlign, false);
+  assert.equal(flagsToWorkerMask(minus), 0);
 });
 
 test('URL ?flags= overrides localStorage and maps worker flags to exact bitmask', () => {
@@ -63,7 +89,7 @@ test('URL ?flags= overrides localStorage and maps worker flags to exact bitmask'
   assert.equal(resolved.verticalMode, true);
   assert.equal(resolved.cribMatch, false);
 
-  const expectedMask = WORKER_FLAG_BITS.vertFallback | WORKER_FLAG_BITS.verticalMode;
+  const expectedMask = WORKER_FLAG_BITS.vertFallback | WORKER_FLAG_BITS.verticalMode | WORKER_FLAG_BITS.decodeAnchor;
   assert.equal(flagsToWorkerMask(resolved), expectedMask);
 });
 

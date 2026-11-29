@@ -27,9 +27,10 @@ Cause: decoded symbol positions are measured from run 0, but the derivative run 
 run 0 at the first *edge*, not sample 0, when a scanline begins on a bar->space edge (tote
 background -> label paper). Every start/stop span was therefore shifted by the lead-in distance.
 
-`?flags=decodeAnchor` (worker bit 14, default off) adds the run origin to the span and reports the
+`decodeAnchor` (worker bit 14, default on) adds the run origin to the span and reports the
 mean midpoint of the decoded start-stop spans on the winning scanlines as the label centre (also
-corrects `roiX/Y/W/H`, `x0..y1`). Payloads, symbols, angle, confidence and span length are untouched.
+corrects `roiX/Y/W/H`, `x0..y1`). Turn it off with `?flags=none` or `?flags=-decodeAnchor`.
+Payloads, symbols, angle, confidence and span length are untouched.
 Compare: `node tools/overlay-truth.mjs` vs `node tools/overlay-truth.mjs --anchor`.
 
 | R8 matrix (24 cases) | off | `decodeAnchor` |
@@ -50,7 +51,7 @@ decoded bars (the across-axis position stays the RoI's), trims the box length to
 and reports the decoded span length. `node tools/still-anchor-check.mjs` prints the real-image table
 (bars truth measured by eye: y 897..1345, centre (530, 1121)).
 
-| real still, 6 crops | default | `decodeAnchor` |
+| real still, 6 crops | flag off | `decodeAnchor` |
 |---|---|---|
 | worst centre error | 98 px | 7 px |
 | span length reported (true 448) | 531-756 | 445 |

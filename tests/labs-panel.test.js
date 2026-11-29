@@ -128,12 +128,12 @@ await test('R3 panel: mounting changes no flag; toggling a worker flag calls set
   const nWorker = describeFlags().length;
   const nSim = describeSimFlags().length;
   assert.equal(boxes.length, nWorker + nSim);
-  const idx = describeFlags().findIndex((f) => f.name === 'decodeAnchor');
+  const idx = describeFlags().findIndex((f) => f.name === 'vertFallback');
   assert.ok(idx >= 0);
   const before = toWorkerMask();
   boxes[idx].checked = true;
   boxes[idx].fire('change');
-  assert.deepEqual(calls[0], ['decodeAnchor', true, true]);
+  assert.deepEqual(calls[0], ['vertFallback', true, true]);
   assert.notEqual(toWorkerMask(), before);
   assert.equal(store.changes, 1);
   assert.match(panel.ui.mask.textContent, /mask 0x[0-9a-f]+/);

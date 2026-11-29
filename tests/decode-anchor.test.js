@@ -48,15 +48,16 @@ function test(name, fn) {
 const FLAG_VERTICAL_MODE_BIT = WORKER_FLAG_BITS.verticalMode;
 const scene = createSceneForPreset('fc-8-3p5');
 
-test('decodeAnchor flag: default off, bit 14, worker-mask bit, registered in FLAG_DEFS', () => {
+test('decodeAnchor flag: default on, bit 14, worker-mask bit, registered in FLAG_DEFS; ?flags=none turns it off', () => {
   const def = FLAG_DEFS.find((d) => d.name === 'decodeAnchor');
   assert.ok(def);
-  assert.equal(def.default, false);
+  assert.equal(def.default, true);
   assert.equal(def.item, 'B8');
   assert.equal(FLAG_DECODE_ANCHOR, 1 << 14);
   assert.equal(WORKER_FLAG_BITS.decodeAnchor, FLAG_DECODE_ANCHOR);
-  assert.equal(flagsToWorkerMask(resolveFlags({ search: '', stored: null })) & FLAG_DECODE_ANCHOR, 0);
-  assert.equal(flagsToWorkerMask(resolveFlags({ search: '?flags=decodeAnchor', stored: null })) & FLAG_DECODE_ANCHOR, FLAG_DECODE_ANCHOR);
+  assert.equal(flagsToWorkerMask(resolveFlags({ search: '', stored: null })) & FLAG_DECODE_ANCHOR, FLAG_DECODE_ANCHOR);
+  assert.equal(flagsToWorkerMask(resolveFlags({ search: '?flags=none', stored: null })) & FLAG_DECODE_ANCHOR, 0);
+  assert.equal(flagsToWorkerMask(resolveFlags({ search: '?flags=-decodeAnchor', stored: null })) & FLAG_DECODE_ANCHOR, 0);
   const bits = Object.values(WORKER_FLAG_BITS);
   assert.equal(new Set(bits).size, bits.length, 'worker flag bits are unique');
 });
