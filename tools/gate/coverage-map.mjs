@@ -229,6 +229,17 @@ export const PRODUCT_FLAG_COVERAGE = Object.freeze({
     planned: 'S14/R8',
     reason: 'WebCodecs VideoFrame copyTo rect crop math; verified by capture-ui (S14/R8 adds gate crop scenario).',
   },
+  cropFollowRoi: {
+    registry: 'product',
+    scenarios: [],
+    tests: [
+      { file: 'tests/capture-ui.test.js', testName: 'H5 cropFollowRoi flag defaults OFF and tallGuide mode produces even/4-aligned tall crop rect' },
+      { file: 'tests/capture-ui.test.js', testName: 'H5 cropFollowRoi follows drifting off-center label outside 56%x66% box with hysteresis and periodic/loss re-acquire' },
+      { file: 'tests/capture-ui.test.js', testName: 'H5 cropFollowRoi passes R8 overlay truth (<= 3 CSS px) and speeds up 1080x2400 real still decode' },
+    ],
+    planned: 'H5/S14/R8',
+    reason: 'Adaptive crop-at-source following tallGuide or last detection ROI + 25% margin; verified in capture-ui with R8 overlay truth and 1080x2400 still.',
+  },
   lensProbe: {
     registry: 'product',
     scenarios: [],

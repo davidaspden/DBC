@@ -29,7 +29,7 @@ import {
 import { ROI_CONFIDENCE_THRESHOLD } from './worker/roi.js';
 import { isOn, toWorkerMask } from './flags.js';
 import { formatExposureLabel } from './capture/exposure.js';
-import { computeEvenCropRect, offsetDetectionByCrop } from './capture/crop.js';
+import { computeEvenCropRect, offsetDetectionByCrop, computeTallGuideCropRect, createFollowCropController } from './capture/crop.js';
 import { runLensProbe } from './capture/lensprobe.js';
 import { initOverlayDim } from './ui/overlay-dim.js';
 import { createPauseController } from './ui/pause.js';
@@ -146,6 +146,8 @@ const app = {
   focusCtlEnabled: isOn('focusCtl'),
   fastShutterEnabled: isOn('fastShutter'),
   cropAtSourceEnabled: isOn('cropAtSource'),
+  cropFollowRoiEnabled: isOn('cropFollowRoi'),
+  followCropCtl: createFollowCropController(),
   lensProbeEnabled: isOn('lensProbe'),
   pauseCtlEnabled: isOn('pauseCtl'),
   tapeRecordEnabled: isOn('tapeRecord'),
@@ -420,10 +422,15 @@ async function extractLumaFrame(videoEl) {
     height = real.height;
   }
 
-  // C5 (`cropAtSource`): compute even-aligned crop rect around the framing guide when enabled
-  const cropRect = app.cropAtSourceEnabled
-    ? computeEvenCropRect(width, height, { widthFrac: 0.56, heightFrac: 0.66, cxFrac: 0.5, cyFrac: 0.5 })
-    : null;
+  // C5 (`cropAtSource`) & H5 (`cropFollowRoi`): compute even-aligned crop rect when enabled
+  const tallGuideOn = isOn('tallGuide');
+  const preCropW = width;
+  const preCropH = height;
+  const cropRect = app.cropFollowRoiEnabled
+    ? app.followCropCtl.nextCropRect(width, height, { tallGuide: tallGuideOn }).rect
+    : (app.cropAtSourceEnabled
+        ? computeEvenCropRect(width, height, { widthFrac: 0.56, heightFrac: 0.66, cxFrac: 0.5, cyFrac: 0.5 })
+        : null);
   const outW = cropRect ? cropRect.width : width;
   const outH = cropRect ? cropRect.height : height;
   const cropX = cropRect ? cropRect.x : 0;
@@ -454,7 +461,21 @@ async function extractLumaFrame(videoEl) {
         let effCropX = 0;
         let effCropY = 0;
         if (cropRect) {
-          const r = computeEvenCropRect(width, height, { widthFrac: 0.56, heightFrac: 0.66, cxFrac: 0.5, cyFrac: 0.5 });
+          let r = cropRect;
+          if (width !== preCropW || height !== preCropH) {
+            if (app.cropFollowRoiEnabled) {
+              r = tallGuideOn
+                ? computeTallGuideCropRect(width, height)
+                : computeEvenCropRect(width, height, {
+                    widthFrac: cropRect.width / preCropW,
+                    heightFrac: cropRect.height / preCropH,
+                    cxFrac: (cropRect.x + cropRect.width * 0.5) / preCropW,
+                    cyFrac: (cropRect.y + cropRect.height * 0.5) / preCropH,
+                  });
+            } else {
+              r = computeEvenCropRect(width, height, { widthFrac: 0.56, heightFrac: 0.66, cxFrac: 0.5, cyFrac: 0.5 });
+            }
+          }
           copyOpts = { rect: { x: visX + r.x, y: visY + r.y, width: r.width, height: r.height } };
           effW = r.width;
           effH = r.height;
@@ -696,6 +717,9 @@ function handleWorkerMessage(event) {
   }
 
   app.lastResult = msg;
+  if (app.cropFollowRoiEnabled) {
+    app.followCropCtl.updateFromResult(msg);
+  }
   updateTelemetryHUD(msg, now);
   drawHudOverlay(msg);
   if (app.debugOpen && msg.debug) {
@@ -1301,6 +1325,7 @@ async function startScanning(deviceId = null) {
   app.isStaticMode = false;
   app.sourceTag = 'CAM';
   app.lastResult = null;
+  app.followCropCtl.reset();
   app.useWebCodecs = typeof VideoFrame !== 'undefined';
   clearHudCanvas();
 
