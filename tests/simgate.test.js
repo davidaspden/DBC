@@ -6,6 +6,7 @@
 import assert from 'node:assert/strict';
 import {
   buildWave1Scenarios,
+  buildGoalScenarios,
   selectScenarios,
   createScenarioFromPreset,
   resolveFlagSet,
@@ -223,6 +224,29 @@ await test('F6 quick mode labels 10s truncation, disables coverage gate, and fai
   const failGate = evaluateQuickGate([withoutStopGuard]);
   assert.equal(failGate.ok, false, 'expected F6 quick gate to fail when stopGuard is removed from W-fc');
   assert.ok(withoutStopGuard.falsePositivesTotal > 0, `expected FP > 0 without stopGuard, got ${withoutStopGuard.falsePositivesTotal}`);
+});
+
+await test('North Star fc-4s-target scenario configures 4.0s 30fps sweep without altering quick matrix', () => {
+  const goals = buildGoalScenarios();
+  assert.equal(goals.length, 1);
+  assert.equal(goals[0].id, 'fc-4s-target');
+  assert.equal(goals[0].durationSec, 4.0);
+  assert.equal(goals[0].fpsCap, 30);
+  assert.equal(goals[0].profile, 'a53-fc-normal');
+  assert.equal(goals[0].targetTimeToAllSec, 4.0);
+  assert.equal(goals[0].targetCoverage, 16);
+  assert.equal(goals[0].targetFpMax, 0);
+
+  const selected = selectScenarios({ only: 'fc-4s-target' });
+  assert.equal(selected.length, 3);
+  assert.deepEqual(selected.map((s) => s.flags.id), ['off', 'W-fc', 'W-all']);
+  for (const s of selected) {
+    assert.equal(s.durationSec, 4.0);
+    assert.equal(s.fpsCap, 30);
+    assert.equal(s.profile, 'a53-fc-normal');
+  }
+
+  assert.equal(selectScenarios({ quick: true }).length, 6, 'quick subset count must stay unchanged');
 });
 
 console.log(`All ${passed} G2 simgate tests passed.`);

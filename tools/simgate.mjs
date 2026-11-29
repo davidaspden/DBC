@@ -17,7 +17,7 @@
 
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildWave1Scenarios, buildProfileScenarios, selectScenarios, QUICK_MAX_DURATION_SEC } from './gate/scenarios.mjs';
+import { buildWave1Scenarios, buildProfileScenarios, buildGoalScenarios, selectScenarios, QUICK_MAX_DURATION_SEC } from './gate/scenarios.mjs';
 import { runScenarios, evaluateQuickGate } from './gate/score.mjs';
 import {
   PHONE_MS_A53,
@@ -96,6 +96,14 @@ function printScenarioList() {
     console.log(
       `  ${sc.id.padEnd(30)} group=prof profile=${sc.profile.padEnd(24)} preset=${sc.presetId} ` +
       `${sc.width}x${sc.height}  ${sc.fixedDurationSec}s (quick ${sc.quickMaxDurationSec}s)  flags=${sc.flagSets.join(',')}`
+    );
+  }
+  const goal = buildGoalScenarios();
+  console.log(`North Star goal benchmarks (opt-in: --only fc-4s-target or --only goal; ${goal.length} entry):`);
+  for (const sc of goal) {
+    console.log(
+      `  ${sc.id.padEnd(30)} group=goal profile=${sc.profile.padEnd(24)} speed=${sc.speed}in/s ` +
+      `${sc.width}x${sc.height}@${sc.fpsCap}fps  ${sc.durationSec}s (target 16/16 <= ${sc.targetTimeToAllSec}s, 0 FP)  flags=${sc.flagSets.join(',')}`
     );
   }
 }

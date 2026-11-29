@@ -294,13 +294,45 @@ export function buildProfileScenarios() {
 }
 
 /**
+ * North Star 4.0 s 4x4 FC array scan benchmark (`fc-4s-target`, opt-in via `--only fc-4s-target` or `--only goal`).
+ * Completes one full horizontal-snake pass across all 16 totes in 4.0 s at 30 fps (`a53-fc-normal`).
+ */
+export function buildGoalScenarios() {
+  const pathDef = PATH_DEFINITIONS.find((p) => p.id === 'snake-h-fast-step');
+  const pathLengthIn = pathDef && pathDef.lengthIn > 0 ? pathDef.lengthIn : 216;
+  const targetSpeed = Number((pathLengthIn / 4.0).toFixed(3));
+  const sc = createScenarioFromPreset('snake-h-fast-step', {
+    id: 'fc-4s-target',
+    group: 'goal',
+    profile: 'a53-fc-normal',
+    flagSet: 'off',
+    flagSets: ['off', 'W-fc', 'W-all'],
+    seeds: [1, 2, 3],
+    fixedDurationSec: 4.0,
+    durationSec: 4.0,
+    quick: false,
+  });
+  return [{
+    ...sc,
+    speed: targetSpeed,
+    fpsCap: 30,
+    shutterMs: 4.0,
+    loopDurationSec: 4.0,
+    targetTimeToAllSec: 4.0,
+    targetCoverage: 16,
+    targetFpMax: 0,
+  }];
+}
+
+/**
  * Filters and expands Wave 1 scenarios according to CLI switches (`--only`, `--quick`,
  * `--seeds`, `--flags`, `--loops`, `--duration`).
  */
 export function selectScenarios(opts = {}) {
   let scenarios = buildWave1Scenarios();
   const profileScenarios = (opts.profiles || opts.only) ? buildProfileScenarios() : [];
-  if (opts.profiles || opts.only) scenarios = scenarios.concat(profileScenarios);
+  const goalScenarios = opts.only ? buildGoalScenarios() : [];
+  if (opts.profiles || opts.only) scenarios = scenarios.concat(profileScenarios, goalScenarios);
   if (opts.profiles && !opts.only) {
     // `--profiles` alone: only the profile group (the Wave 1 matrix has its own run)
     scenarios = profileScenarios;
@@ -312,10 +344,9 @@ export function selectScenarios(opts = {}) {
       .map((s) => s.trim())
       .filter(Boolean);
     const wantedSet = new Set(wanted);
-    // the K9 `prof` group is matched by id, group or profile id only (never by its shared preset id,
-    // which would pull five slow camera runs into `--only fc-12-3p5-auto`)
-    scenarios = scenarios.filter((sc) => sc.group === 'prof'
-      ? (wantedSet.has(sc.id) || wantedSet.has(sc.group) || wantedSet.has(sc.profile))
+    // the K9 `prof` and `goal` groups are matched by id, group or profile id only (never by shared preset id)
+    scenarios = scenarios.filter((sc) => (sc.group === 'prof' || sc.group === 'goal')
+      ? (wantedSet.has(sc.id) || wantedSet.has(sc.group) || (sc.group === 'prof' && wantedSet.has(sc.profile)))
       : (wantedSet.has(sc.id) || wantedSet.has(sc.presetId) || wantedSet.has(sc.group)));
     if (scenarios.length === 0) {
       throw new Error(`No scenarios match --only=${opts.only}`);
