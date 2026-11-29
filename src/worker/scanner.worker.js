@@ -51,6 +51,11 @@ export function createPipelineState(width = 1280, height = 720) {
     flags: 0,
     predFlowDxDs: 0,
     predFlowDyDs: 0,
+    hasCropOffset: 0,
+    prevCropX: 0,
+    prevCropY: 0,
+    cropDeltaX: 0,
+    cropDeltaY: 0,
     roi,
     scanline: createScanlineState(),
     consensus: createConsensusState(),
@@ -181,7 +186,7 @@ export function processFrame(luma, width, height, state, result, measureStages =
   const hasRoi = estimateRoi(luma, width, height, state.roi, result);
   if ((activeFlags & FLAG_FLOW_ON) !== 0) {
     const tensorTilesOn = (activeFlags & FLAG_FLOW_TENSOR_TILES) !== 0;
-    computeOpticalFlow(
+    const flowOk = computeOpticalFlow(
       state.roi.downsampled,
       state.roi.dsW,
       state.roi.dsH,
@@ -192,6 +197,10 @@ export function processFrame(luma, width, height, state, result, measureStages =
       measureStages,
       tensorTilesOn
     );
+    if (flowOk === 1 && (state.cropDeltaX !== 0 || state.cropDeltaY !== 0)) {
+      state.flow.dxFullPx += state.cropDeltaX;
+      state.flow.dyFullPx += state.cropDeltaY;
+    }
     if (tensorTilesOn) {
       selectTensorFlowTiles(state.roi, state.flow);
     }
@@ -384,7 +393,7 @@ export function processFrameMulti(luma, width, height, state, result, measureSta
   const hasRoi = estimateRoi(luma, width, height, state.roi, result);
   if ((activeFlags & FLAG_FLOW_ON) !== 0) {
     const tensorTilesOn = (activeFlags & FLAG_FLOW_TENSOR_TILES) !== 0;
-    computeOpticalFlow(
+    const flowOk = computeOpticalFlow(
       state.roi.downsampled,
       state.roi.dsW,
       state.roi.dsH,
@@ -395,6 +404,10 @@ export function processFrameMulti(luma, width, height, state, result, measureSta
       measureStages,
       tensorTilesOn
     );
+    if (flowOk === 1 && (state.cropDeltaX !== 0 || state.cropDeltaY !== 0)) {
+      state.flow.dxFullPx += state.cropDeltaX;
+      state.flow.dyFullPx += state.cropDeltaY;
+    }
     if (tensorTilesOn) {
       selectTensorFlowTiles(state.roi, state.flow);
     }
@@ -698,6 +711,57 @@ function buildDebugSnapshot(luma, width, height, state, result) {
   };
 }
 
+/**
+ * P5: Prepares (or lazily rebuilds) pipeline state for an incoming worker frame message.
+ * Only rebuilds state when `(width, height)` changes. On same-size crop moves (`cropX`/`cropY`
+ * changed while `width`/`height` stayed equal), preserves `state.flow` history and subtracts
+ * the downsampled crop-offset delta from the incoming predicted flow seed so `cropFollowRoi`
+ * never resets flow or mistakes crop motion for camera motion.
+ */
+export function prepareWorkerFrameState(state, msg) {
+  const width = msg.width | 0;
+  const height = msg.height | 0;
+
+  if (!state || state.width !== width || state.height !== height) {
+    state = createPipelineState(width, height);
+  }
+  if (msg.flags !== undefined) {
+    state.flags = msg.flags | 0;
+  }
+  const activeFlags = state.flags | 0;
+  state.scanline.flags = activeFlags;
+  state.roi.flags = activeFlags;
+  state.scanline.mode = msg.vertical ? 1 : 0;
+  state.scanline.blurPx = Number.isFinite(msg.blurPx) ? msg.blurPx : 0;
+
+  const cropX = msg.cropX | 0;
+  const cropY = msg.cropY | 0;
+  let dCropX = 0;
+  let dCropY = 0;
+  if (state.hasCropOffset === 1) {
+    dCropX = (cropX - state.prevCropX) | 0;
+    dCropY = (cropY - state.prevCropY) | 0;
+  }
+  state.prevCropX = cropX;
+  state.prevCropY = cropY;
+  state.hasCropOffset = 1;
+  state.cropDeltaX = dCropX;
+  state.cropDeltaY = dCropY;
+
+  const rawPredX = Number.isFinite(msg.predFlowDxDs) ? msg.predFlowDxDs : 0;
+  const rawPredY = Number.isFinite(msg.predFlowDyDs) ? msg.predFlowDyDs : 0;
+  if ((activeFlags & FLAG_FLOW_ON) !== 0 && (dCropX !== 0 || dCropY !== 0)) {
+    const dsShift = state.roi.dsShift | 0;
+    state.predFlowDxDs = rawPredX - (dCropX >> dsShift);
+    state.predFlowDyDs = rawPredY - (dCropY >> dsShift);
+  } else {
+    state.predFlowDxDs = rawPredX;
+    state.predFlowDyDs = rawPredY;
+  }
+
+  return state;
+}
+
 // ============================================================================
 // Web Worker Message Handler (Browser Worker Context Only)
 // ============================================================================
@@ -729,18 +793,7 @@ if (
       const height = msg.height | 0;
       const buffer = msg.buffer;
 
-      if (!workerState || workerState.width !== width || workerState.height !== height) {
-        workerState = createPipelineState(width, height);
-      }
-      if (msg.flags !== undefined) {
-        workerState.flags = msg.flags | 0;
-      }
-      workerState.scanline.flags = workerState.flags | 0;
-      workerState.roi.flags = workerState.flags | 0;
-      workerState.scanline.mode = msg.vertical ? 1 : 0;
-      workerState.scanline.blurPx = Number.isFinite(msg.blurPx) ? msg.blurPx : 0;
-      workerState.predFlowDxDs = Number.isFinite(msg.predFlowDxDs) ? msg.predFlowDxDs : 0;
-      workerState.predFlowDyDs = Number.isFinite(msg.predFlowDyDs) ? msg.predFlowDyDs : 0;
+      workerState = prepareWorkerFrameState(workerState, msg);
 
       workerResult.detected = 0;
       workerResult.consensusCount = 0;
