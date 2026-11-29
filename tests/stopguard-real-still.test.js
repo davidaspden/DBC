@@ -26,4 +26,4 @@ for (const [name, mask] of Object.entries(sets)) {
   assert.ok(decode(mask).includes(STILL_PAYLOAD), `${name} must decode ${STILL_PAYLOAD}`);
   console.log(`  PASS  ${name} decodes the real still`);
 }
-console.log('All stopGuard real-still tests passed.');
+console.log(`All ${Object.keys(sets).length} stopGuard real-still tests passed.`);

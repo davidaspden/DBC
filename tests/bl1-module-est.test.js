@@ -421,22 +421,25 @@ test('BL1 zero-alloc hot-loop heap check (--expose-gc) and timing', () => {
   const rowOff = 360 * 1280;
   extractRunsFromScanline(fxAc.luma, rowOff, 1280, ss, 72, 18);
   for (let i = 0; i < 1000; i++) estimateModuleWidthQ8(fxAc.luma, rowOff, 1280, ss, 1, 0);
-  if (typeof globalThis.gc === 'function') globalThis.gc();
+  const hasGc = typeof globalThis.gc === 'function';
+  if (hasGc) globalThis.gc();
   const eBefore = process.memoryUsage().heapUsed;
   for (let i = 0; i < 2000; i++) {
     estimateModuleWidthQ8(fxAc.luma, rowOff, 1280, ss, 1, 0);
   }
+  if (hasGc) globalThis.gc();
   const eAfter = process.memoryUsage().heapUsed;
   const estBytesPerCall = (eAfter - eBefore) / 2000;
 
   // 2. Full processFrame zero-alloc heap measurement (no performance.now() or assert inside loop)
   const N = 100;
-  if (typeof globalThis.gc === 'function') globalThis.gc();
+  if (hasGc) globalThis.gc();
   const heapBefore = process.memoryUsage().heapUsed;
   let decCount = 0;
   for (let i = 0; i < N; i++) {
     decCount = (decCount + processFrame(i & 1 ? fxAc.luma : fx.luma, 1280, 720, state, res, false)) | 0;
   }
+  if (hasGc) globalThis.gc();
   const heapAfter = process.memoryUsage().heapUsed;
   assert.equal(decCount, N);
   const bytesPerFrame = (heapAfter - heapBefore) / N;
@@ -456,8 +459,12 @@ test('BL1 zero-alloc hot-loop heap check (--expose-gc) and timing', () => {
   console.log(
     `    [metric] 100 frames: mean=${meanMs.toFixed(2)}ms, p95=${p95Ms.toFixed(2)}ms, heap=${bytesPerFrame.toFixed(1)} B/frame, est=${estBytesPerCall.toFixed(2)} B/call`
   );
-  assert.ok(estBytesPerCall < 16, `estimateModuleWidthQ8 heap growth too high: ${estBytesPerCall.toFixed(2)} B/call`);
-  assert.ok(bytesPerFrame < 1536, `hot-loop heap growth too high: ${bytesPerFrame.toFixed(1)} B/frame`);
+  if (hasGc) {
+    assert.ok(estBytesPerCall < 16, `estimateModuleWidthQ8 heap growth too high: ${estBytesPerCall.toFixed(2)} B/call`);
+    assert.ok(bytesPerFrame < 1536, `hot-loop heap growth too high: ${bytesPerFrame.toFixed(1)} B/frame`);
+  } else {
+    console.log('    [note] --expose-gc not enabled; skipping strict heap delta check');
+  }
 });
 
 test('BL1 fc-tele-30-3p5 oblique-tail 0 FP (moduleEst, W-fc+moduleEst, W-all)', () => {

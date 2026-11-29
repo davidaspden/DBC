@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { createHash } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 import {
   parsePgm, encodePgm, unitSquareToQuad, warpQuadToRect, measureWallStats, fillLabelRegion,
   buildWallTexture, preparePhotoWall, samplePhotoWall, applySimPhotoWall, wallMeta, wallFromParts,
@@ -27,7 +28,7 @@ async function test(name, fn) {
   passed++;
 }
 const sha = (u8) => createHash('sha256').update(u8).digest('hex').slice(0, 16);
-const WALL_BASE = new URL('./fixtures-sim/walls/tote-tsX07wz7py1', import.meta.url).pathname;
+const WALL_BASE = fileURLToPath(new URL('./fixtures-sim/walls/tote-tsX07wz7py1', import.meta.url));
 
 // --- synthetic 200x300 "photo": smooth gradient + a 1 px grid, with a white label holding black bars ---
 function syntheticPhoto() {

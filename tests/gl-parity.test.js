@@ -7,6 +7,7 @@ import { existsSync, mkdtempSync, writeFileSync, mkdirSync, copyFileSync } from 
 import { gzipSync, gunzipSync } from 'node:zlib';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { renderFrame } from '../src/sim/cpu-render.js';
 import {
@@ -122,7 +123,7 @@ await test('R6 checker CLI: a directory in the page\'s output format is read, ju
   res = checkFixtureDir(dir);
   assert.equal(res.ok, false);
   assert.match(res.problems[0], new RegExp(c0.id));
-  const cli = spawnSync('node', ['tools/gl-parity-check.mjs', dir], { cwd: new URL('..', import.meta.url).pathname, encoding: 'utf8' });
+  const cli = spawnSync(process.execPath, ['tools/gl-parity-check.mjs', dir], { cwd: fileURLToPath(new URL('..', import.meta.url)), encoding: 'utf8' });
   assert.equal(cli.status, 1);
   assert.match(cli.stdout, /GL PARITY: FAIL/);
   assert.equal(checkFixtureDir(join(dir, 'nowhere')).ok, false);
