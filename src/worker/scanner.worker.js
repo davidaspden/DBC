@@ -13,13 +13,20 @@
  * decoding (`processFrameMulti`, decoding up to 12 simultaneous Code 128 labels per frame).
  */
 
-import { createRoiState, estimateRoi, selectRoiCluster, MAX_ROI_CLUSTERS } from './roi.js';
+import {
+  createRoiState,
+  estimateRoi,
+  selectRoiCluster,
+  shouldRejectClusterEarly,
+  MAX_ROI_CLUSTERS,
+} from './roi.js';
 import {
   FLAG_VERT_FALLBACK,
   FLAG_VERTICAL_MODE,
   FLAG_FLOW_ON,
   FLAG_DECODE_ANCHOR,
   FLAG_FLOW_TENSOR_TILES,
+  FLAG_EARLY_REJECT,
 } from './flagbits.js';
 import {
   createScanlineState,
@@ -56,6 +63,7 @@ export function createPipelineState(width = 1280, height = 720) {
     prevCropY: 0,
     cropDeltaX: 0,
     cropDeltaY: 0,
+    earlyRejectedClusters: 0,
     roi,
     scanline: createScanlineState(),
     consensus: createConsensusState(),
@@ -182,6 +190,8 @@ export function processFrame(luma, width, height, state, result, measureStages =
   state.scanline.matchLinesEvaluated = 0;
   state.scanline.matchLinesRejected = 0;
   state.roi.flags = activeFlags;
+  state.earlyRejectedClusters = 0;
+  state.roi.earlyRejectedClusters = 0;
 
   const hasRoi = estimateRoi(luma, width, height, state.roi, result);
   if ((activeFlags & FLAG_FLOW_ON) !== 0) {
@@ -215,8 +225,14 @@ export function processFrame(luma, width, height, state, result, measureStages =
   let decoded = 0;
   if (hasRoi === 1) {
     const kCount = state.roi.clusterCount | 0;
+    const earlyRejectOn = (activeFlags & FLAG_EARLY_REJECT) !== 0;
     for (let c = 0; c < kCount; c++) {
-      if (c > 0) selectRoiCluster(state.roi, c, result);
+      if (earlyRejectOn && shouldRejectClusterEarly(state.roi, c) === 1) {
+        state.earlyRejectedClusters = (state.earlyRejectedClusters + 1) | 0;
+        state.roi.earlyRejectedClusters = state.earlyRejectedClusters;
+        continue;
+      }
+      selectRoiCluster(state.roi, c, result);
       decoded = runScanlineConsensus(
         luma,
         width,
@@ -338,6 +354,8 @@ export function processFrameMulti(luma, width, height, state, result, measureSta
   state.scanline.matchLinesEvaluated = 0;
   state.scanline.matchLinesRejected = 0;
   state.roi.flags = activeFlags;
+  state.earlyRejectedClusters = 0;
+  state.roi.earlyRejectedClusters = 0;
 
   // W10 (flagged `verticalMode`): try 11-line vertical plan BEFORE estimateRoi (skips t_roi on decode!)
   const useVertFast = (activeFlags & FLAG_VERTICAL_MODE) !== 0 && (state.scanline.mode | 0) === 1;
@@ -421,7 +439,13 @@ export function processFrameMulti(luma, width, height, state, result, measureSta
 
   if (hasRoi === 1) {
     const kCount = state.roi.clusterCount | 0;
+    const earlyRejectOn = (activeFlags & FLAG_EARLY_REJECT) !== 0;
     for (let c = 0; c < kCount; c++) {
+      if (earlyRejectOn && shouldRejectClusterEarly(state.roi, c) === 1) {
+        state.earlyRejectedClusters = (state.earlyRejectedClusters + 1) | 0;
+        state.roi.earlyRejectedClusters = state.earlyRejectedClusters;
+        continue;
+      }
       selectRoiCluster(state.roi, c, result);
       // W10: in verticalMode, reject non-vertical clusters outside 90 +/- 25 deg
       if (useVertFast && (result.thetaDeg < 65 || result.thetaDeg > 115)) {

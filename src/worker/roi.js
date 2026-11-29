@@ -24,10 +24,10 @@ const BLOCK_SIZE = 1 << BLOCK_SHIFT;
 const RAD_TO_DEG = 180 / Math.PI;
 const DEG_TO_RAD = Math.PI / 180;
 
-import { FLAG_ROI_SMALL_CODES, FLAG_ROI_MULTISCALE } from './flagbits.js';
+import { FLAG_ROI_SMALL_CODES, FLAG_ROI_MULTISCALE, FLAG_EARLY_REJECT } from './flagbits.js';
 
 export const MAX_ROI_CLUSTERS = 24;
-export { FLAG_ROI_SMALL_CODES, FLAG_ROI_MULTISCALE };
+export { FLAG_ROI_SMALL_CODES, FLAG_ROI_MULTISCALE, FLAG_EARLY_REJECT };
 
 /**
  * Default RoI confidence threshold separating real barcode clusters from background clutter.
@@ -69,6 +69,7 @@ function createRoiSubState(width, height, dsShift, cropX0, cropY0, minClusterBlo
     minConfidence: ROI_CONFIDENCE_THRESHOLD,
     multiscaleTriggered: 0,
     lastMultiscaleUsed: 0,
+    earlyRejectedClusters: 0,
 
     // Downsampled luma buffer (320x180 = 57,600 B for 720p; 320x240 = 76,800 B for VGA)
     downsampled: new Uint8Array(dsW * dsH),
@@ -387,6 +388,165 @@ export function selectRoiCluster(roiState, clusterIdx, result) {
   result.roiMinorLen = roiState.clusterMinorLen[clusterIdx];
   result.thetaDeg = roiState.clusterThetaDeg[clusterIdx];
   result.roiConfidence = roiState.clusterConfidence[clusterIdx];
+}
+
+// P8 (`earlyReject`): pre-decode cluster filter constants
+const EARLY_MIN_ASPECT = 0.85;
+const EARLY_MAX_ASPECT = 16.0;
+const EARLY_MIN_MAJOR_PX = 48.0;
+const EARLY_EDGE_THRESH = 8;
+const EARLY_MIN_BIPOLARITY = 0.28;
+
+/**
+ * Helper for P8 quiet-zone check: computes the mean |dI| over the outer quiet-zone
+ * window (up to 10 ds-px at the cluster end, clamped inside the frame) along `(cosT, sinT)`.
+ * Zero allocations; integer Q16 stepping.
+ */
+function endMeanGradDs(img, dsW, dsH, cxDs, cyDs, cosT, sinT, sign, halfSpanDs) {
+  const maxX = (dsW - 1) | 0;
+  const maxY = (dsH - 1) | 0;
+  const dx = cosT * sign;
+  const dy = sinT * sign;
+
+  // Clamp outer distance `uMax` to stay inside the downsampled frame
+  let uMax = halfSpanDs;
+  if (dx > 1e-4) {
+    const lim = (maxX - cxDs) / dx;
+    if (lim < uMax) uMax = lim;
+  } else if (dx < -1e-4) {
+    const lim = -cxDs / dx;
+    if (lim < uMax) uMax = lim;
+  }
+  if (dy > 1e-4) {
+    const lim = (maxY - cyDs) / dy;
+    if (lim < uMax) uMax = lim;
+  } else if (dy < -1e-4) {
+    const lim = -cyDs / dy;
+    if (lim < uMax) uMax = lim;
+  }
+
+  const u1 = Math.floor(uMax) | 0;
+  const winLen = Math.min(10, Math.max(4, Math.floor(halfSpanDs * 0.22))) | 0;
+  const u0 = Math.max(1, (u1 - winLen) | 0);
+  if (u1 <= u0 + 1) return 0;
+
+  const stepXQ16 = Math.round(dx * 65536) | 0;
+  const stepYQ16 = Math.round(dy * 65536) | 0;
+  let xQ16 = Math.round((cxDs + dx * u0) * 65536) | 0;
+  let yQ16 = Math.round((cyDs + dy * u0) * 65536) | 0;
+
+  let prevVal = -1;
+  let sumAbs = 0;
+  let nDiffs = 0;
+
+  for (let u = u0; u <= u1; u++) {
+    const ix = xQ16 >> 16;
+    const iy = yQ16 >> 16;
+    xQ16 = (xQ16 + stepXQ16) | 0;
+    yQ16 = (yQ16 + stepYQ16) | 0;
+    if (ix < 0 || ix > maxX || iy < 0 || iy > maxY) {
+      prevVal = -1;
+      continue;
+    }
+    const val = img[(Math.imul(iy, dsW) + ix) | 0];
+    if (prevVal >= 0) {
+      const diff = (val - prevVal) | 0;
+      sumAbs = (sumAbs + (diff < 0 ? -diff : diff)) | 0;
+      nDiffs++;
+    }
+    prevVal = val;
+  }
+
+  return nDiffs > 0 ? (sumAbs / nDiffs) : 0;
+}
+
+/**
+ * P8 (`earlyReject`): Pre-decode false-candidate cluster filter.
+ * Rejects text blocks, tote seams/ribs, borders, and crimp ridges before scanline decode
+ * using (a) aspect ratio bounds, (b) 1D edge density & bipolarity along `theta` in
+ * `roiState.downsampled`, and (c) quiet-zone flatness at both ends along `theta`.
+ * Strictly zero heap allocations.
+ *
+ * @returns {number} 1 to reject cluster, 0 to keep cluster for decode.
+ */
+export function shouldRejectClusterEarly(roiState, clusterIdx) {
+  const major = roiState.clusterMajorLen[clusterIdx];
+  const minor = roiState.clusterMinorLen[clusterIdx];
+  if (major < EARLY_MIN_MAJOR_PX) return 1;
+
+  // (a) Aspect ratio bounds vs expected 1D Code 128 label geometry
+  const safeMinor = minor > 1.0 ? minor : 1.0;
+  const aspect = major / safeMinor;
+  if (aspect < EARLY_MIN_ASPECT || aspect > EARLY_MAX_ASPECT) return 1;
+
+  // (b) Edge density & bipolarity along dominant theta in downsampled luma
+  const img = roiState.downsampled;
+  const dsW = roiState.dsW | 0;
+  const dsH = roiState.dsH | 0;
+  const invScale = 1.0 / (1 << (roiState.dsShift | 0));
+  const cxDs = roiState.clusterCenterX[clusterIdx] * invScale;
+  const cyDs = roiState.clusterCenterY[clusterIdx] * invScale;
+  const halfSpanDs = major * 0.5 * invScale;
+  const rad = roiState.clusterThetaDeg[clusterIdx] * DEG_TO_RAD;
+  const cosT = Math.cos(rad);
+  const sinT = Math.sin(rad);
+
+  const intHalf = Math.max(4, Math.floor(halfSpanDs * 0.78)) | 0;
+  const stepXQ16 = Math.round(cosT * 65536) | 0;
+  const stepYQ16 = Math.round(sinT * 65536) | 0;
+  let xQ16 = Math.round((cxDs - cosT * intHalf) * 65536) | 0;
+  let yQ16 = Math.round((cyDs - sinT * intHalf) * 65536) | 0;
+
+  const maxX = (dsW - 1) | 0;
+  const maxY = (dsH - 1) | 0;
+  let prevVal = -1;
+  let posEdges = 0;
+  let negEdges = 0;
+  let sumGrad = 0;
+  let sumAbsGrad = 0;
+  let sampleCount = 0;
+
+  const totalSteps = (intHalf << 1) | 0;
+  for (let i = 0; i <= totalSteps; i++) {
+    const ix = xQ16 >> 16;
+    const iy = yQ16 >> 16;
+    xQ16 = (xQ16 + stepXQ16) | 0;
+    yQ16 = (yQ16 + stepYQ16) | 0;
+    if (ix < 0 || ix > maxX || iy < 0 || iy > maxY) {
+      prevVal = -1;
+      continue;
+    }
+    const val = img[(Math.imul(iy, dsW) + ix) | 0];
+    if (prevVal >= 0) {
+      const diff = (val - prevVal) | 0;
+      const absD = diff < 0 ? -diff : diff;
+      if (diff >= EARLY_EDGE_THRESH) posEdges++;
+      else if (diff <= -EARLY_EDGE_THRESH) negEdges++;
+      sumGrad = (sumGrad + diff) | 0;
+      sumAbsGrad = (sumAbsGrad + absD) | 0;
+      sampleCount++;
+    }
+    prevVal = val;
+  }
+
+  if (sampleCount < 6) return 1;
+  const totalEdges = (posEdges + negEdges) | 0;
+  const minEdges = Math.max(4, (sampleCount * 0.08) | 0);
+  if (totalEdges < minEdges || posEdges < 2 || negEdges < 2) return 1;
+
+  const absSumGrad = sumGrad < 0 ? -sumGrad : sumGrad;
+  const bipolarity = sumAbsGrad > 0 ? 1.0 - absSumGrad / sumAbsGrad : 0.0;
+  if (bipolarity < EARLY_MIN_BIPOLARITY) return 1;
+
+  // (c) Quiet-zone check at both ends along dominant theta in downsampled luma
+  const interiorMeanGrad = sumAbsGrad / sampleCount;
+  const endGradNeg = endMeanGradDs(img, dsW, dsH, cxDs, cyDs, cosT, sinT, -1, halfSpanDs);
+  const endGradPos = endMeanGradDs(img, dsW, dsH, cxDs, cyDs, cosT, sinT, 1, halfSpanDs);
+
+  const qzLimit = Math.max(12.0, interiorMeanGrad * 0.65);
+  if (endGradNeg > qzLimit && endGradPos > qzLimit) return 1;
+
+  return 0;
 }
 
 /**
