@@ -510,9 +510,14 @@ export const SIM_FLAG_COVERAGE = Object.freeze({
   arWall: {
     registry: 'sim',
     scenarios: [],
-    tests: [{ file: 'tests/simflags.test.js', testName: 'All declared sim and AR flags default to false' }],
-    planned: 'M4/M7/S17',
-    reason: 'AR wall mode tracker & live page (M7a raw capture in Wave 1, M4/M7b/S17 in Waves 2-3).',
+    tests: [
+      { file: 'tests/simflags.test.js', testName: 'All declared sim and AR flags default to false' },
+      { file: 'tests/ar-app-logic.test.js', testName: 'arWall sim flag gate defaults OFF with exact disabled message and enables via ?sim=arWall' },
+      { file: 'tests/ar-tracker.test.js', testName: 'flag gating: arWall is off by default and a disabled tracker does nothing' },
+      { file: 'tests/ar-live-score.test.js', testName: 'M10 live scoring controller matches M9 replayArTape offline metrics within <= 2%' },
+    ],
+    planned: 'M4/M7/M10/S17',
+    reason: 'AR wall mode tracker, live ar.html capture/scoring and offline AR score tests (M11 adds hardware acceptance).',
   },
   arCompose: {
     registry: 'sim',
@@ -520,23 +525,30 @@ export const SIM_FLAG_COVERAGE = Object.freeze({
     tests: [
       { file: 'tests/simflags.test.js', testName: 'All declared sim and AR flags default to false' },
       { file: 'tests/ar-compose.test.js', testName: 'M6 flag off: compose copies the raw frame bit-for-bit and draws nothing' },
+      { file: 'tests/ar-photometry.test.js', testName: 'flag gating: arCompose is off by default; a disabled estimator reports nothing' },
     ],
     planned: 'S17 (AR replay scenario, M9)',
-    reason: 'Wave 2-3 items M5/M6 (AR photometry & label compositor); compositor covered by tests/ar-compose.test.js.',
+    reason: 'Wave 2-3 items M5/M6 (AR photometry & label compositor); covered by ar-compose, ar-photometry and ar-score suites.',
   },
   arGyroPrior: {
     registry: 'sim',
     scenarios: [],
-    tests: [{ file: 'tests/simflags.test.js', testName: 'All declared sim and AR flags default to false' }],
+    tests: [
+      { file: 'tests/simflags.test.js', testName: 'All declared sim and AR flags default to false' },
+      { file: 'tests/ar-tracker.test.js', testName: 'arGyroPrior: a gyro rotation increment keeps the lock through a fast pan that loses it without' },
+    ],
     planned: 'M3/M4',
-    reason: 'Wave 2 items M3/M4 (gyro pre-rotation prior for AR dot tracking); registry tested in simflags.test.js.',
+    reason: 'Gyro pre-rotation prior for AR dot tracking; verified in ar-tracker and ar-score suites.',
   },
   arRecordRaw: {
     registry: 'sim',
     scenarios: [],
-    tests: [{ file: 'tests/simflags.test.js', testName: 'All declared sim and AR flags default to false' }],
+    tests: [
+      { file: 'tests/simflags.test.js', testName: 'All declared sim and AR flags default to false' },
+      { file: 'tests/ar-tape.test.js', testName: '.dbct v1 round-trip preserves meta.ar (tracker, photometry, camera) and replays in tools/replay.mjs' },
+    ],
     planned: 'M8/S17',
-    reason: 'AR raw frame + metadata tape recording (M7a minimal / M8 Wave 3); registry tested in simflags.test.js.',
+    reason: 'AR raw frame + metadata tape recording; verified in ar-tape and ar-app-logic suites.',
   },
   arShowDots: {
     registry: 'sim',

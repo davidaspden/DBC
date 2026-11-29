@@ -44,3 +44,12 @@ The report JSON goes to `gate-results/<commit>-gate-<mode>-<machine>.json` (git-
   unchanged and is still compared by humans, not by this gate.
 - The quick profile rows are 2 s long, so every profile decodes the same 3/16; they gate the camera clock
   (fps, drops) and determinism, not decode quality. Decode quality per profile needs `--full` and G7.
+
+## Flag Promotion Rule
+A default-OFF feature flag may be proposed for default-ON promotion (in a separate PR) **only** when **both** hold:
+1. **SimGate pass across every relevant profile** (`verify.mjs --gate --full`), with acceptable `S18` compute cost and `0` false positives.
+2. **Real floor or AR tape evidence** (`tools/replay.mjs`, `tools/gate/tape-score.mjs`, `tools/ar-replay.mjs`) showing decode coverage `>= flags-off` with `0` new false payloads.
+
+See also:
+- [docs/ar-replay.md](./ar-replay.md) — deterministic offline AR replay & scoring (`tools/ar-replay.mjs`)
+- [docs/floor-capture-kit.md](./floor-capture-kit.md) — Galaxy A53 5G floor capture checklist for tapes & `G7` calibration

@@ -91,7 +91,12 @@ See `docs/DBC-zero-alloc-buffer-strategies.md` for the concrete buffer additions
 ├── index.html                  # Mobile viewport, video layer, canvas HUD overlay
 ├── diag.html                   # Standalone device diagnostics page (Step D0; exempt from 25 ms scan budget)
 ├── sim.html                    # WebGL 4×4 tote wall camera motion simulator (14×16 in totes, 2×6 in Code 128)
-├── array.html                  # Live Tilt & Pan Array Scanner page (Part 3 stand-back gyro/ray-plane test)
+├── array.html                  # Live Tilt & Pan Array Scanner page (loads `src/array/app.js`, H8)
+├── ar.html                     # Live AR Dotted-Wall mode page (behind `arWall`, M7a/M7b/M10)
+├── docs/                       # Gate, floor-capture kit, AR, sim & zero-alloc documentation
+│   ├── gate.md                 # `verify.mjs --gate` usage, threshold rules & flag promotion criteria
+│   ├── floor-capture-kit.md    # Galaxy A53 5G floor capture checklist (G8)
+│   └── DBC-zero-alloc-buffer-strategies.md # Concrete worker buffer contracts (BL1–BL5)
 ├── src/
 │   ├── main.js                 # App entry, UI state machine, frame dispatch loop
 │   ├── camera.js               # getUserMedia setup, track constraints, focus lock, C4 exposure API
@@ -117,7 +122,21 @@ See `docs/DBC-zero-alloc-buffer-strategies.md` for the concrete buffer additions
 │   │   ├── optics.js           # Pixels-per-module (PPM) evaluator (A1)
 │   │   ├── setup.js            # Hold attitude preflight classifier & 8-way D4 axis remap solver (A7)
 │   │   ├── blur.js             # Scan-angle-aware shutter blur-modules gate (B1)
-│   │   └── viewmap.js          # Exact contain/cover camera-to-HUD view transform (B2)
+│   │   ├── viewmap.js          # Exact contain/cover camera-to-HUD view transform (B2)
+│   │   └── app.js              # Extracted `array.html` UI/camera/array controller module (H8)
+│   ├── ar/                     # AR dotted-wall mode modules (`arWall`/`arCompose`/`arRecordRaw`)
+│   │   ├── app.js              # Live AR page controller (`ar.html`, M7a/M7b/M10)
+│   │   ├── app-logic.js        # Pure layout/FPS/crop/scoring helpers for `ar.html`
+│   │   ├── compose.js          # Analytical PSF/shading/noise label compositor (M6)
+│   │   ├── dots.js             # 1/4-res integral-image dot detector & subpixel centroids (M2)
+│   │   ├── homography.js       # Normalised DLT + RANSAC + Huber GN homography solver (M3)
+│   │   ├── lattice.js          # Lattice continuation & landmark matching (M3)
+│   │   ├── layout.js           # Tier A/B dot layout spec & measured-spacing overrides (M0)
+│   │   ├── photometry.js       # Paper/ink/shading/noise/PSF estimator (M5)
+│   │   ├── pose.js             # Planar homography pose & single-view fx decomposition (M4)
+│   │   ├── score.js            # Offline M9 & live M10 AR decode/overlay/mapper scorer
+│   │   ├── tape.js             # Raw/composited `.dbct` + `meta.ar` recorder wrapper (M8)
+│   │   └── tracker.js          # LOCKED/COASTING/LOST wall tracker with gyro prior (M4)
 │   ├── sim/                    # WebGL 4×4 tote wall simulator modules (zero dependencies)
 │   │   ├── paths.js            # Exact 14×16 in wall geometry, optics/PPM, camera paths & mat4 math
 │   │   └── webgl-wall.js       # WebGL2/1 analytical Code 128 shader, shutter blur & GPU luma pack
@@ -142,9 +161,11 @@ See `docs/DBC-zero-alloc-buffer-strategies.md` for the concrete buffer additions
 ├── baseline/                   # Recorded clean d917944 baseline metrics & sim templates (GR0)
 ├── diag/                       # Real device hardware notes (D2: Galaxy A53 5G SM-A536B)
 ├── tools/
-│   ├── verify.mjs              # Automated regression verification gate against baseline (GR2)
+│   ├── verify.mjs              # Automated regression A/B & `--gate` verification runner (G1/G6)
+│   ├── simgate.mjs             # Headless CPU-rendered SimGate scenario runner (G2)
+│   ├── ar-replay.mjs           # Deterministic offline AR tape replay & scorer (M9)
 │   ├── replay.mjs              # Node.js `.dbct` frame/sensor tape replay runner (GR3)
-│   └── tape-format.md          # Binary `.dbct` v1 tape specification
+│   └── tape-format.md          # Binary `.dbct` v1 & `meta.ar` tape specification
 └── tests/
     ├── harness.js              # Offline runner & synthetic/real test image generator
     ├── array.test.js           # Unit tests for A1–A7/B1/B2 array orientation, mapping & blur
@@ -178,3 +199,26 @@ Do not advance to a later phase until the current phase's acceptance criteria ar
 - Do **not** run full test suites, `tools/verify.mjs`, or `tools/simgate.mjs` automatically after each individual patch.
 - Hold full-suite and gate runs back until a **full wave commit** (or when explicitly requested).
 - Ask the user before committing whether they want to run tests or commit directly.
+
+---
+
+## 9. Pre-Floor Gate & Flag Promotion
+
+Full gate documentation lives in [`docs/gate.md`](docs/gate.md), [`docs/ar-replay.md`](docs/ar-replay.md), and [`docs/floor-capture-kit.md`](docs/floor-capture-kit.md).
+
+### Gate Commands
+- `node tools/verify.mjs` — same-machine A/B suite + harness comparison against `HEAD~1` (always-allow prefix).
+- `node tools/verify.mjs --gate` — full suites + quick 12-run SimGate subset judged against `baseline/thresholds.json` (`~2.5 min`).
+- `node tools/verify.mjs --gate --full` — complete scenario + K9 camera-profile matrix (long, explicit wave/release gate).
+- `node tools/simgate.mjs --quick` — headless CPU-rendered SimGate scenarios (report JSON written to `gate-results/`).
+- `node tools/ar-replay.mjs <tape.dbct> [--layout file.json] [--flags=...]` — deterministic offline AR tracker/photometry/compositor/mapper replay.
+
+### Reading Results & Thresholds (`baseline/thresholds.json`)
+- **Flags off:** compared relative to the recorded reference (exact decode coverage, FP not above reference, time-to-first/all within `±10%`, profile fps within `5%`).
+- **Flags on:** compared relative to flags-off in the same run (coverage `>=` off, `0` FP on FP-gated rows, time-to-all `<= off + 5%`, node p50 `<= off + 20%` for `W-fc` / `+30%` others `+ 0.5 ms`).
+- **Fidelity status:** all camera profiles remain `uncalibrated` until Wave 4 `G7` fits them to real A53 floor tapes.
+
+### Flag-Promotion Rule
+A default-OFF feature flag may be promoted to default-ON (in its own separate PR) **only** when:
+1. All relevant `verify.mjs --gate --full` rows pass with `0` FP and acceptable `S18` compute cost, **and**
+2. Real floor or AR tape evidence (`tools/replay.mjs`, `tools/gate/tape-score.mjs`, `tools/ar-replay.mjs`) confirms decode coverage `>= flags-off` with `0` new false payloads.
