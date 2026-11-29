@@ -105,6 +105,23 @@ export const FLAG_DEFS = Object.freeze([
   { name: 'orientPreflight',     bit: null,                                  default: false, item: 'B4',   group: 'array',   reload: true,  desc: 'Hold-attitude preflight banner & mis-zero recovery UI' },
   { name: 'orientLock',          bit: null,                                  default: false, item: 'B4',   group: 'array',   reload: true,  desc: 'Best-effort fullscreen portrait orientation lock on Start' },
   { name: 'rowGuide',            bit: null,                                  default: false, item: 'B5',   group: 'overlay', reload: true,  desc: 'Sideways row-sweep arrow & fast-shutter button on array.html' },
+
+  // Speed Plan v3 (1.0 s North Star: motion prediction, range mode, yield, bottom row & candidates)
+  { name: 'flowTensorTiles',     bit: WORKER_FLAG_BITS.flowTensorTiles,      default: false, item: 'P4',   group: 'motion',  desc: 'Tensor-placed 24px optical flow tiles with 3x3 fallback' },
+  { name: 'predictRoi',          bit: WORKER_FLAG_BITS.predictRoi,           default: false, item: 'P11',  group: 'perf',    desc: 'Decode predicted RoI rects before general Top-K sweep' },
+  { name: 'skipLocked',          bit: WORKER_FLAG_BITS.skipLocked,           default: false, item: 'P13',  group: 'perf',    desc: 'Skip Top-K clusters matching already-locked cells (with periodic re-check)' },
+  { name: 'earlyReject',         bit: WORKER_FLAG_BITS.earlyReject,          default: false, item: 'P8',   group: 'perf',    desc: 'Early reject false clusters (aspect, edge density, quiet zones)' },
+  { name: 'roiRank',             bit: WORKER_FLAG_BITS.roiRank,              default: false, item: 'P9',   group: 'perf',    desc: 'Rank RoI clusters by contrast x sharpness within per-frame budget' },
+  { name: 'tiltScale',           bit: WORKER_FLAG_BITS.tiltScale,            default: false, item: 'P16',  group: 'decode',  desc: 'Scale expected module width & scanline step by cos(pitch) for bottom row' },
+  { name: 'flowSeed',            bit: null,                                  default: false, item: 'P3',   group: 'motion',  desc: 'Gyro/velocity flow seed and tilt-vs-translation split' },
+  { name: 'sweepCapture',        bit: null,                                  default: false, item: 'P6',   group: 'camera',  reload: true,  desc: '30 fps short-shutter sweep capture profile with EV & auto-torch hints' },
+  { name: 'fastPoll',            bit: null,                                  default: false, item: 'P7',   group: 'perf',    reload: true,  desc: 'Worker warmup, queued capture & flow-only dispatch on blur skips' },
+  { name: 'rangeMode',           bit: null,                                  default: false, item: 'P10',  group: 'motion',  desc: 'Stand-back vs close mode from cluster standoff estimate with hysteresis' },
+  { name: 'predictGuard',        bit: null,                                  default: false, item: 'P12',  group: 'motion',  desc: 'Hit/miss & clamped-seed guard dropping stale RoI predictions' },
+  { name: 'latticePredict',      bit: null,                                  default: false, item: 'P14',  group: 'array',   desc: 'Fit 4x4 homography from >= 3 locks to predict remaining unread cells' },
+  { name: 'overlayPredict',      bit: null,                                  default: false, item: 'P15',  group: 'overlay', desc: 'Motion-compensated live detection boxes & purple bars' },
+  { name: 'bottomRowPass',       bit: null,                                  default: false, item: 'P17',  group: 'array',   desc: 'Bottom-row dedicated pass searching lower 4 nodes at steep downward pitch' },
+  { name: 'candidateLock',       bit: null,                                  default: false, item: 'P18',  group: 'array',   desc: 'PeerScanner candidate partial-read lock with multi-read verification' },
 ]);
 
 const FLAG_MAP = new Map(FLAG_DEFS.map((f) => [f.name, f]));

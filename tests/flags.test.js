@@ -182,6 +182,12 @@ test('H3 WORKER_FLAG_BITS matches golden bit positions and has no duplicate decl
     matchFilter:         1 << 17,
     roiMultiscale:       1 << 18,
     softDecode:          1 << 19,
+    flowTensorTiles:     1 << 20,
+    predictRoi:          1 << 21,
+    skipLocked:          1 << 22,
+    earlyReject:         1 << 23,
+    roiRank:             1 << 24,
+    tiltScale:           1 << 25,
   };
   assert.deepEqual(WORKER_FLAG_BITS, GOLDEN_BITS);
   assert.deepEqual(flagBits.WORKER_FLAG_BITS, GOLDEN_BITS);

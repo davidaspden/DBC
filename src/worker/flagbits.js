@@ -26,6 +26,12 @@ export const FLAG_BLUR_EDGES = 1 << 16;            // BL2 - fallback blur-resili
 export const FLAG_MATCH_FILTER = 1 << 17;          // BL3 - matched filter start/stop (extends cribMatch)
 export const FLAG_ROI_MULTISCALE = 1 << 18;        // BL4 - multi-scale structure tensor
 export const FLAG_SOFT_DECODE = 1 << 19;           // BL5 - soft/DP run decoding (guarded)
+export const FLAG_FLOW_TENSOR_TILES = 1 << 20;     // P4  - tensor-placed flow tiles
+export const FLAG_PREDICT_ROI = 1 << 21;           // P11 - predicted RoIs decoded first
+export const FLAG_SKIP_LOCKED = 1 << 22;           // P13 - skip locked cells in Top-K
+export const FLAG_EARLY_REJECT = 1 << 23;          // P8  - early false-candidate reject
+export const FLAG_ROI_RANK = 1 << 24;              // P9  - contrast*sharpness RoI ranking + budget
+export const FLAG_TILT_SCALE = 1 << 25;            // P16 - cos(pitch) tilt scaling for bottom row
 
 export const WORKER_FLAG_BITS = Object.freeze({
   vertFallback:        FLAG_VERT_FALLBACK,
@@ -48,4 +54,10 @@ export const WORKER_FLAG_BITS = Object.freeze({
   matchFilter:         FLAG_MATCH_FILTER,
   roiMultiscale:       FLAG_ROI_MULTISCALE,
   softDecode:          FLAG_SOFT_DECODE,
+  flowTensorTiles:     FLAG_FLOW_TENSOR_TILES,
+  predictRoi:          FLAG_PREDICT_ROI,
+  skipLocked:          FLAG_SKIP_LOCKED,
+  earlyReject:         FLAG_EARLY_REJECT,
+  roiRank:             FLAG_ROI_RANK,
+  tiltScale:           FLAG_TILT_SCALE,
 });
