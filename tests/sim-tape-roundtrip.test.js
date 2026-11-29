@@ -6,7 +6,9 @@
 import assert from 'node:assert/strict';
 import { createScenarioFromPreset } from '../tools/gate/scenarios.mjs';
 import { runScenarioSeed } from '../tools/gate/score.mjs';
-import { parseTapeBytes, replayTape } from '../tools/replay.mjs';
+import { parseTapeBytes, replayTape, formatPerFrameTable } from '../tools/replay.mjs';
+import { scoreParsedTape, formatReport } from '../tools/gate/tape-score.mjs';
+import { FLAG_FLOW_ON } from '../src/worker/flagbits.js';
 import {
   exportScenarioTape,
   replayScenarioTape,
@@ -162,6 +164,61 @@ await test('synthesised sensor sample follows the pose rates', () => {
   const p1 = sampleCameraPose(sc.path, 1.0 - 1 / 120, cfg);
   assert.ok(Math.abs(s.wPanDps - (p2.yawDeg - p1.yawDeg) * 60) < 1e-3);
   assert.equal(s.simPose.z, Math.round(pose.z * 10000) / 10000);
+});
+
+await test('AT7 replay reports per-frame reads, optical flow, gyro and meanReadsPerFrame in tape-score', async () => {
+  const sc = scenario('off');
+  const ex = await exportScenarioTape(sc, 1);
+  const parsed = parseTapeBytes(ex.bytes);
+
+  const repBase = replayTape(parsed, 0);
+  const repFlow = replayTape(parsed, FLAG_FLOW_ON, { perFrame: true });
+
+  // Backwards compatibility and bit-identical payloads with FLAG_FLOW_ON
+  assert.equal(repBase.perFrame, undefined);
+  assert.deepEqual(repFlow.decodedPayloads, repBase.decodedPayloads);
+  assert.deepEqual(repFlow.payloadFrameCounts, repBase.payloadFrameCounts);
+  assert.equal(repFlow.goldenMatched, repBase.goldenMatched);
+  assert.equal(repFlow.pass, true);
+  assert.equal(repFlow.meanReadsPerFrame, repBase.meanReadsPerFrame);
+  assert.ok(repFlow.meanReadsPerFrame > 0, `expected positive meanReadsPerFrame, got ${repFlow.meanReadsPerFrame}`);
+
+  // One row per frame with reads, flow fields, and gyro
+  assert.ok(Array.isArray(repFlow.perFrame));
+  assert.equal(repFlow.perFrame.length, parsed.frames.length);
+  let totalReads = 0;
+  let anyFlowAccepted = false;
+  for (let i = 0; i < repFlow.perFrame.length; i++) {
+    const row = repFlow.perFrame[i];
+    const meta = parsed.frames[i].meta;
+    assert.equal(row.frameId, meta.frameId);
+    assert.equal(row.tFrameMs, meta.tFrameMs);
+    assert.equal(typeof row.reads, 'number');
+    assert.equal(row.reads, row.payloads.length);
+    totalReads += row.reads;
+    assert.ok(Number.isFinite(row.flowDx), `frame ${i} flowDx`);
+    assert.ok(Number.isFinite(row.flowDy), `frame ${i} flowDy`);
+    assert.ok(Number.isFinite(row.flowConf), `frame ${i} flowConf`);
+    assert.ok(Number.isFinite(row.flowTiles), `frame ${i} flowTiles`);
+    if (i > 0 && row.flowTiles > 0) anyFlowAccepted = true;
+    assert.ok(row.gyro && Number.isFinite(row.gyro.wPanDps) && Number.isFinite(row.gyro.wPitchDps), `frame ${i} gyro`);
+  }
+  const expectedMean = Math.round((totalReads / parsed.frames.length) * 1000) / 1000;
+  assert.equal(repFlow.meanReadsPerFrame, expectedMean);
+  assert.equal(anyFlowAccepted, true, 'optical flow should accept tiles on moving sim frames');
+
+  // Table formatter includes flow columns and meanReadsPerFrame summary
+  const table = formatPerFrameTable(repFlow);
+  assert.match(table, /flowDx/);
+  assert.match(table, new RegExp(`meanReadsPerFrame=${expectedMean}`));
+
+  // tape-score.mjs propagates meanReadsPerFrame without altering decoded payloads
+  const scored = scoreParsedTape(parsed, { sets: ['off', 'W-fc'] });
+  const offSet = scored.sets.find((s) => s.id === 'off');
+  assert.deepEqual(offSet.decoded, repBase.decodedPayloads);
+  assert.equal(offSet.meanReadsPerFrame, expectedMean);
+  const report = formatReport({ tapes: [{ name: 'sim-at7', ...scored }], violations: scored.violations, pass: scored.violations.length === 0 });
+  assert.ok(report.includes(`reads/f ${expectedMean}`), `report missing reads/f ${expectedMean}:\n${report}`);
 });
 
 console.log(`  direct runs: off ${summaries.off.decoded}/${summaries.off.total} FP ${summaries.off.fp}; W-all ${summaries.wall.decoded} FP ${summaries.wall.fp}; FP-case FP ${summaries.fp}`);

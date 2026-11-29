@@ -7,11 +7,11 @@
  * recorded payloads, and exits non-zero if any golden payload regresses.
  *
  * Usage:
- *   node tools/replay.mjs path/to/tape.dbct [--flags=vertFallback,cribMatch] [--vertical]
+ *   node tools/replay.mjs path/to/tape.dbct [--flags=vertFallback,cribMatch] [--vertical] [--per-frame] [--json out.json]
  *   (flag-set scoring over tapes/*.dbct with the superset rule: tools/gate/tape-score.mjs)
  */
 
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { gunzipSync } from 'node:zlib';
 import {
   createPipelineState,
@@ -20,6 +20,7 @@ import {
   extractMultiDetections,
 } from '../src/worker/scanner.worker.js';
 import { resolveFlags, flagsToWorkerMask } from '../src/flags.js';
+import { FLAG_FLOW_ON } from '../src/worker/flagbits.js';
 
 /**
  * Parses a `.dbct` v1 Uint8Array into `{ header, frames }`.
@@ -54,6 +55,21 @@ export function parseTapeBytes(bytes) {
   return { header, frames };
 }
 
+function extractGyroRate(s) {
+  if (!s || typeof s !== 'object') return null;
+  const wPan = Number.isFinite(s.wPanDps)
+    ? s.wPanDps
+    : (s.rotRate && Number.isFinite(s.rotRate.gamma) ? s.rotRate.gamma : null);
+  const wPitch = Number.isFinite(s.wPitchDps)
+    ? s.wPitchDps
+    : (s.rotRate && Number.isFinite(s.rotRate.beta) ? s.rotRate.beta : null);
+  const wRoll = Number.isFinite(s.wRollDps)
+    ? s.wRollDps
+    : (s.rotRate && Number.isFinite(s.rotRate.alpha) ? s.rotRate.alpha : null);
+  if (wPan === null && wPitch === null && wRoll === null) return null;
+  return { wPanDps: wPan, wPitchDps: wPitch, wRollDps: wRoll };
+}
+
 /**
  * Replays parsed tape frames through `processFrameMulti` and returns accuracy & timing summary.
  */
@@ -61,12 +77,16 @@ export function replayTape(parsed, workerFlagsMask = 0, opts = {}) {
   // T2: `opts.vertical` (true/false) sets the scanline stage's vertical mode like the live worker does
   // (undefined keeps the old behaviour: leave it untouched). Extra result fields are additive.
   const vertical = opts.vertical;
+  const perFrame = Boolean(opts.perFrame);
+  const flowEnabled = ((workerFlagsMask | 0) & FLAG_FLOW_ON) !== 0;
   const firstSeen = {};
   const payloadFrameCounts = {};
+  const perFrameRows = perFrame ? [] : null;
   const t0Ms = parsed.frames.length ? Number(parsed.frames[0].meta.tFrameMs) || 0 : 0;
   let state = null;
   const result = createPipelineResult();
   const times = [];
+  let totalReads = 0;
   let goldenTotal = 0;
   let goldenMatched = 0;
   let extraDecoded = 0;
@@ -85,6 +105,7 @@ export function replayTape(parsed, workerFlagsMask = 0, opts = {}) {
     times.push(performance.now() - t0);
 
     const dets = extractMultiDetections(state);
+    totalReads += dets.length;
     const gotSet = new Set(dets.map((d) => d.payload));
     const exp = Array.isArray(frame.meta.expectedPayloads) ? frame.meta.expectedPayloads : [];
     for (const p of gotSet) {
@@ -97,6 +118,23 @@ export function replayTape(parsed, workerFlagsMask = 0, opts = {}) {
           tSec: Number.isFinite(tMs) ? Math.round(((tMs - t0Ms) / 1000) * 1e4) / 1e4 : null,
         };
       }
+    }
+
+    if (perFrameRows) {
+      const row = {
+        frameId: frame.meta.frameId,
+        tFrameMs: frame.meta.tFrameMs,
+        reads: dets.length,
+        payloads: [...gotSet],
+        gyro: extractGyroRate(frame.meta.sensorSample),
+      };
+      if (flowEnabled) {
+        row.flowDx = state.flow.dxFullPx;
+        row.flowDy = state.flow.dyFullPx;
+        row.flowConf = state.flow.conf;
+        row.flowTiles = state.flow.tilesAccepted;
+      }
+      perFrameRows.push(row);
     }
 
     for (const p of exp) {
@@ -113,8 +151,11 @@ export function replayTape(parsed, workerFlagsMask = 0, opts = {}) {
   const p50 = times.length ? times[times.length >> 1] : 0;
   const p95 = times.length ? times[Math.min(times.length - 1, Math.floor(times.length * 0.95))] : 0;
   const pass = missingPayloads.length === 0;
+  const meanReadsPerFrame = parsed.frames.length
+    ? Math.round((totalReads / parsed.frames.length) * 1000) / 1000
+    : 0;
 
-  return {
+  const out = {
     frameCount: parsed.frames.length,
     goldenTotal,
     goldenMatched,
@@ -128,7 +169,45 @@ export function replayTape(parsed, workerFlagsMask = 0, opts = {}) {
     decodedPayloads: Object.keys(payloadFrameCounts).sort(),
     payloadFrameCounts,
     firstSeen,
+    // AT7 additions
+    meanReadsPerFrame,
   };
+  if (perFrameRows) out.perFrame = perFrameRows;
+  return out;
+}
+
+/**
+ * Formats per-frame read, optical flow, and gyro telemetry as an aligned text table.
+ */
+export function formatPerFrameTable(rep) {
+  const rows = rep.perFrame || [];
+  const hasFlow = rows.some((r) => r.flowDx !== undefined);
+  const lines = [];
+  lines.push(
+    hasFlow
+      ? 'frameId  tFrameMs   reads  flowDx   flowDy   flowConf  flowTiles  gyro(pan/pitch/roll)      payloads'
+      : 'frameId  tFrameMs   reads  gyro(pan/pitch/roll)      payloads'
+  );
+  for (const r of rows) {
+    const fid = String(r.frameId ?? '-').padStart(7);
+    const tms = Number.isFinite(r.tFrameMs) ? r.tFrameMs.toFixed(1).padStart(9) : '-'.padStart(9);
+    const reads = String(r.reads).padStart(5);
+    const g = r.gyro
+      ? `${r.gyro.wPanDps ?? '-'}/${r.gyro.wPitchDps ?? '-'}/${r.gyro.wRollDps ?? '-'}`
+      : '-';
+    const payloads = r.payloads.length ? r.payloads.join(',') : '-';
+    if (hasFlow) {
+      const fdx = Number.isFinite(r.flowDx) ? r.flowDx.toFixed(2).padStart(7) : '-'.padStart(7);
+      const fdy = Number.isFinite(r.flowDy) ? r.flowDy.toFixed(2).padStart(7) : '-'.padStart(7);
+      const fcf = Number.isFinite(r.flowConf) ? r.flowConf.toFixed(3).padStart(8) : '-'.padStart(8);
+      const ftl = Number.isFinite(r.flowTiles) ? String(r.flowTiles).padStart(9) : '-'.padStart(9);
+      lines.push(`${fid}  ${tms}  ${reads}  ${fdx}  ${fdy}  ${fcf}  ${ftl}  ${g.padEnd(24)}  ${payloads}`);
+    } else {
+      lines.push(`${fid}  ${tms}  ${reads}  ${g.padEnd(24)}  ${payloads}`);
+    }
+  }
+  lines.push(`meanReadsPerFrame=${rep.meanReadsPerFrame}`);
+  return lines.join('\n');
 }
 
 /**
@@ -164,21 +243,51 @@ export function describeTapeCamera(parsed) {
 // CLI entrypoint
 if (typeof process !== 'undefined' && process.argv[1] && process.argv[1].endsWith('replay.mjs')) {
   const args = process.argv.slice(2);
-  const tapePath = args.find((a) => !a.startsWith('--'));
-  const flagsArg = args.find((a) => a.startsWith('--flags='));
+  let tapePath = null;
+  let flagsStr = null;
+  let vertical = false;
+  let perFrame = false;
+  let jsonPath = null;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a.startsWith('--flags=')) {
+      flagsStr = a.slice('--flags='.length);
+    } else if (a === '--flags' && i + 1 < args.length) {
+      flagsStr = args[++i];
+    } else if (a === '--vertical') {
+      vertical = true;
+    } else if (a === '--per-frame') {
+      perFrame = true;
+    } else if (a.startsWith('--json=')) {
+      jsonPath = a.slice('--json='.length);
+    } else if (a === '--json' && i + 1 < args.length) {
+      jsonPath = args[++i];
+    } else if (!a.startsWith('--') && !tapePath) {
+      tapePath = a;
+    }
+  }
   if (!tapePath) {
-    console.error('Usage: node tools/replay.mjs <file.dbct> [--flags=a,b]');
+    console.error('Usage: node tools/replay.mjs <file.dbct> [--flags=a,b] [--vertical] [--per-frame] [--json out.json]');
     process.exit(1);
   }
-  const mask = flagsArg
-    ? flagsToWorkerMask(resolveFlags({ search: `?flags=${flagsArg.slice('--flags='.length)}` }))
+  const mask = flagsStr
+    ? flagsToWorkerMask(resolveFlags({ search: `?flags=${flagsStr}` }))
     : 0;
   const bytes = readFileSync(tapePath);
   const parsed = parseTapeBytes(bytes);
-  const rep = replayTape(parsed, mask, args.includes('--vertical') ? { vertical: true } : {});
+  const opts = {};
+  if (vertical) opts.vertical = true;
+  if (perFrame) opts.perFrame = true;
+  const rep = replayTape(parsed, mask, opts);
   console.log(
     `Replay ${tapePath}: frames=${rep.frameCount} golden=${rep.goldenMatched}/${rep.goldenTotal} ` +
     `extra=${rep.extraDecoded} p50=${rep.p50Ms}ms p95=${rep.p95Ms}ms -> ${rep.pass ? 'PASS' : 'FAIL'}`
   );
+  if (perFrame) {
+    console.log(formatPerFrameTable(rep));
+  }
+  if (jsonPath) {
+    writeFileSync(jsonPath, JSON.stringify(rep, null, 2));
+  }
   process.exit(rep.pass ? 0 : 1);
 }

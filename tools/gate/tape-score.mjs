@@ -109,6 +109,7 @@ export function scoreParsedTape(parsed, opts = {}) {
       timeToFirstSec: ttf,
       workerMs: { p50: rep.p50Ms, p95: rep.p95Ms, max: rep.maxMs },
       frames: rep.frameCount,
+      meanReadsPerFrame: Number.isFinite(rep.meanReadsPerFrame) ? rep.meanReadsPerFrame : null,
     });
   }
   const off = results.find((r) => r.id === 'off');
@@ -203,7 +204,8 @@ export function formatReport(res) {
     lines.push(`${t.name}  frames=${t.frames}  fps=${c.fps}${c.fps === 'unknown' ? ` (derived ${c.derivedFps})` : ''}  exposure=${c.exposureMs}ms  iso=${c.iso}  truth=${t.truth.known ? `${t.truth.payloads.length} (${t.truth.source})` : 'unknown'}`);
     for (const s of t.sets) {
       const ttf = Object.entries(s.timeToFirstSec).map(([p, v]) => `${p}@${v}s`).join(' ') || '-';
-      lines.push(`  ${s.id.padEnd(8)} decoded ${s.decoded.length}${t.truth.known ? ` (${s.expectedDecoded}/${t.truth.payloads.length} expected, ${s.wrong.length} wrong, FP ${s.falsePositiveDetections})` : ''}  worker p50/p95/max ${s.workerMs.p50}/${s.workerMs.p95}/${s.workerMs.max} ms  first: ${ttf}`);
+      const rpf = Number.isFinite(s.meanReadsPerFrame) ? `  reads/f ${s.meanReadsPerFrame}` : '';
+      lines.push(`  ${s.id.padEnd(8)} decoded ${s.decoded.length}${t.truth.known ? ` (${s.expectedDecoded}/${t.truth.payloads.length} expected, ${s.wrong.length} wrong, FP ${s.falsePositiveDetections})` : ''}${rpf}  worker p50/p95/max ${s.workerMs.p50}/${s.workerMs.p95}/${s.workerMs.max} ms  first: ${ttf}`);
     }
   }
   if (!res.tapes.length) lines.push('no tapes to score');
