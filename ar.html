@@ -125,10 +125,32 @@
       height: auto;
     }
     .muted { color: var(--muted); font-size: 0.78rem; }
+    .nav-links {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+      margin-bottom: 10px;
+    }
+    .nav-link {
+      color: var(--accent);
+      text-decoration: none;
+      font-size: 0.78rem;
+      font-weight: 700;
+      padding: 4px 9px;
+      border-radius: 6px;
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      background: rgba(14, 165, 233, 0.1);
+    }
   </style>
 </head>
 <body>
   <main>
+    <nav class="nav-links" aria-label="Page navigation">
+      <a class="nav-link" href="./index.html">&larr; Scanner</a>
+      <a class="nav-link" href="./array.html">Array Scan</a>
+      <a class="nav-link" href="./sim.html">3D Sim</a>
+    </nav>
+
     <!-- Disabled gate when arWall sim flag is OFF -->
     <section id="ar-disabled-view" class="card disabled-box">
       <h1 id="ar-disabled-msg" style="justify-content:center;">AR wall mode is disabled</h1>
@@ -136,6 +158,9 @@
         This page is gated behind the <code>arWall</code> sim flag (off by default).
         To enable raw dotted-wall capture, reload with <code>?sim=arWall</code>.
       </p>
+      <div class="row" style="justify-content:center; margin-top:14px;">
+        <button id="btn-enable-ar" class="primary" type="button">Enable AR wall mode</button>
+      </div>
     </section>
 
     <!-- Active live AR capture & compositing app (shown only when arWall flag is ON) -->

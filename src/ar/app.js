@@ -95,6 +95,21 @@ export function bootArPage() {
     if (disabledMsgEl) disabledMsgEl.textContent = liveCfg.message;
     if (disabledView) disabledView.hidden = false;
     if (appView) appView.hidden = true;
+    const btnEnableAr = document.getElementById('btn-enable-ar');
+    if (btnEnableAr) {
+      btnEnableAr.addEventListener('click', () => {
+        const url = new URL(window.location.href);
+        const existingSim = url.searchParams.get('sim');
+        if (!existingSim) {
+          url.searchParams.set('sim', 'arWall');
+        } else {
+          const tokens = existingSim.split(',').map((s) => s.trim()).filter((t) => t && t !== '-arWall');
+          if (!tokens.includes('arWall')) tokens.push('arWall');
+          url.searchParams.set('sim', tokens.join(','));
+        }
+        window.location.assign(url.toString());
+      });
+    }
     return;
   }
 
