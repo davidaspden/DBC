@@ -1617,9 +1617,13 @@ if (debugPanelRoot) {
     describeSimFlags,
     setSimFlag,
     showWall: true,
-    onChange(name, enabled) {
-      applyArrayFlagLive(name, enabled);
-      showToast(`${name} = ${enabled ? 'ON' : 'OFF'}`);
+    onChange(name, enabled, meta) {
+      if (meta && meta.sim) {
+        showToast(`${name} = ${enabled ? 'ON' : 'OFF'} (saved to dbc.simflags; reload to apply)`);
+      } else {
+        applyArrayFlagLive(name, enabled);
+        showToast(`${name} = ${enabled ? 'ON' : 'OFF'}`);
+      }
     },
     onReset() {
       for (const f of describe()) applyArrayFlagLive(f.name, f.enabled);
