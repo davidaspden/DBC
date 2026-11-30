@@ -44,6 +44,7 @@ import {
   createConsensusState,
   runScanlineConsensus,
   runScanlineConsensusMulti,
+  resetConsensusPartials,
   MIN_CONSENSUS_AGREEMENT,
   SYMBOLOGY_NONE,
 } from './consensus.js';
@@ -810,6 +811,8 @@ export function processFrameMulti(luma, width, height, state, result, measureSta
   state.roi.earlyRejectedClusters = 0;
   state.rankBudgetStopped = 0;
   state.clustersDecoded = 0;
+  // P18 (`candidateLock`): best partial read of this frame across all clusters
+  if (state.consensus.capturePartials === true) resetConsensusPartials(state.consensus);
   state.predictedDecodedMask[0] = 0;
   state.predictedClustersDecoded = 0;
   state.predictedSkippedTopK = 0;

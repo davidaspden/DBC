@@ -223,6 +223,21 @@ export function extractConsensusPartialSymbols(cState, outSymbols) {
   return n;
 }
 
+/**
+ * P18: multi-barcode path. `decodeAllCode128FromRuns` leaves its best Stop-anchored, checksum-failed
+ * read in `c128.symbols` when it found no valid barcode on the line; keep the frame's best one.
+ */
+function captureMultiPartial(cState, hits) {
+  if (hits !== 0 || cState.capturePartials !== true) return;
+  const c128 = cState.c128;
+  if (c128.stopFound === 1 && c128.checksumOk === 0) capturePartialCandidate(cState);
+}
+
+/** P18: clears the captured partial (the multi path keeps one best partial per frame across clusters). */
+export function resetConsensusPartials(cState) {
+  resetPartialCapture(cState);
+}
+
 function resetPartialCapture(cState) {
   cState.partialValidStart = 0;
   cState.partialStartCode = 0;
@@ -956,6 +971,7 @@ export function runScanlineConsensusMulti(luma, width, height, hasRoi, scanState
     let hits1 = 0;
     if (runCount1 >= 25) {
       hits1 = decodeAllCode128FromRuns(scanState.runWidthsQ8, scanState.runIsBar, runCount1, c128);
+      captureMultiPartial(cState, hits1);
       for (let h = 0; h < hits1; h++) {
         if (useStrictPrefix && !hasTsXPrefixBytes(c128.hitPayloads, Math.imul(h, MAX_CODE128_PAYLOAD), c128.hitPayloadLens[h])) continue;
         recordMultiLineHit(cState, scanState, i, h);
@@ -972,6 +988,7 @@ export function runScanlineConsensusMulti(luma, width, height, hasRoi, scanState
       if (runCount2 >= 25) {
         if (useMatchFilter) c128.mfRunOriginQ8 = scanState.runOriginQ8;
         hits2 = decodeAllCode128FromRuns(scanState.runWidthsQ8, scanState.runIsBar, runCount2, c128);
+        captureMultiPartial(cState, hits2);
         for (let h = 0; h < hits2; h++) {
           if (useStrictPrefix && !hasTsXPrefixBytes(c128.hitPayloads, Math.imul(h, MAX_CODE128_PAYLOAD), c128.hitPayloadLens[h])) continue;
           recordMultiLineHit(cState, scanState, i, h);
@@ -987,6 +1004,7 @@ export function runScanlineConsensusMulti(luma, width, height, hasRoi, scanState
       if (rcBlur >= 25) {
         if (useMatchFilter) c128.mfRunOriginQ8 = scanState.runOriginQ8;
         hits3 = decodeAllCode128FromRuns(scanState.runWidthsQ8, scanState.runIsBar, rcBlur, c128);
+        captureMultiPartial(cState, hits3);
         for (let h = 0; h < hits3; h++) {
           if (useStrictPrefix && !hasTsXPrefixBytes(c128.hitPayloads, Math.imul(h, MAX_CODE128_PAYLOAD), c128.hitPayloadLens[h])) continue;
           recordMultiLineHit(cState, scanState, i, h);
@@ -997,6 +1015,7 @@ export function runScanlineConsensusMulti(luma, width, height, hasRoi, scanState
         if (rcBlur >= 25) {
           if (useMatchFilter) c128.mfRunOriginQ8 = scanState.runOriginQ8;
           const hits4 = decodeAllCode128FromRuns(scanState.runWidthsQ8, scanState.runIsBar, rcBlur, c128);
+          captureMultiPartial(cState, hits4);
           for (let h = 0; h < hits4; h++) {
             if (useStrictPrefix && !hasTsXPrefixBytes(c128.hitPayloads, Math.imul(h, MAX_CODE128_PAYLOAD), c128.hitPayloadLens[h])) continue;
             recordMultiLineHit(cState, scanState, i, h);
