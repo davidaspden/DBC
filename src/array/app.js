@@ -16,6 +16,7 @@ import { formatExposureLabel } from '../capture/exposure.js?v=6';
 import { computePredictedLabelCrop, offsetDetectionByCrop } from '../capture/crop.js?v=6';
 import { createTapeRecorder } from '../tape/record.js?v=6';
 import { buildPlainTapeSidecar, downloadPlainTapeSidecar } from '../tape/sidecar.js';
+import { createWorkerHints, projectCells, fillPredictedRois, fillLockedRects } from './worker-hints.js';
 
 const YUV_Y_FIRST_FORMATS = new Set(['I420', 'I420A', 'NV12', 'I422', 'I444']);
 const PLAIN_TAPE_MAX_FRAMES = 450;
@@ -255,6 +256,8 @@ const app = {
 const qFrame = new Float64Array(4);
 const anglesTmp = { panDeg: 0, tiltDeg: 0, rollDeg: 0 };
 const pitchAnglesTmp = { panDeg: 0, tiltDeg: 0, rollDeg: 0 }; // P16 (`tiltScale`) pitch scratch
+const workerHints = createWorkerHints(); // P11/P13 gyro-projected cell boxes (pre-allocated)
+const qHint = new Float64Array(4);
 const cellStateSnap = new Uint8Array(64); // B6/A9 zero-allocation cell snapshot scratch
 const debugSnap = {
   decodeAnchor: { on: 0, errX: 0, errY: 0, errPx: 0 },
@@ -1014,6 +1017,31 @@ async function extractAndSendFrame(tFrameMs) {
     extractPanTiltRollDeg(orient.getRelativeQuaternion(), pitchAnglesTmp);
     pitchRad = pitchAnglesTmp.tiltDeg * (Math.PI / 180);
   }
+  // P11 (`predictRoi`) / P13 (`skipLocked`): gyro-projected boxes for unread cells (decode first) and
+  // READ cells (skip in Top-K). Full-frame coordinates only, so not sent for predictCrop crops.
+  const wantPred = (workerMask & WORKER_FLAG_BITS.predictRoi) !== 0;
+  const wantLocked = (workerMask & WORKER_FLAG_BITS.skipLocked) !== 0;
+  let predictedRois;
+  let predictedRoiCount;
+  let lockedRects;
+  let lockedRectCount;
+  if (wantPred || wantLocked) {
+    predictedRoiCount = 0;
+    lockedRectCount = 0;
+    if (st.active && !slideModeActive && !cropRect) {
+      orient.getQuaternionAt(tFrameMs - mapper.cfg.camSensorOffsetMs, qHint);
+      projectCells(workerHints, mapper, qHint, w, h);
+      mapper.getCellStateSnapshot(cellStateSnap);
+      if (wantPred) {
+        predictedRoiCount = fillPredictedRois(workerHints, mapper, cellStateSnap, w, h);
+        if (predictedRoiCount > 0) predictedRois = workerHints.predRects;
+      }
+      if (wantLocked) {
+        lockedRectCount = fillLockedRects(workerHints, mapper, cellStateSnap, w, h);
+        if (lockedRectCount > 0) lockedRects = workerHints.lockedRects;
+      }
+    }
+  }
   worker.postMessage(
     {
       type: 'frame',
@@ -1021,6 +1049,10 @@ async function extractAndSendFrame(tFrameMs) {
       tFrameMs,
       flags: workerMask,
       pitchRad,
+      predictedRois,
+      predictedRoiCount,
+      lockedRects,
+      lockedRectCount,
       vertical: isOn('verticalMode') ? 1 : 0,
       cropX,
       cropY,
