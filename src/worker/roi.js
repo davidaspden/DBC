@@ -403,12 +403,23 @@ const EARLY_MIN_MAJOR_PX = 48.0;
 const EARLY_EDGE_THRESH = 8;
 const EARLY_MIN_BIPOLARITY = 0.28;
 
+// P8: endMeanGradDs passes doubles through typed scratch (double args / return values to a
+// non-inlined call are heap-boxed): args [cxDs, cyDs, cosT, sinT, halfSpanDs], result sum.
+const endGradArgs = new Float64Array(5);
+const endGradSumScratch = new Int32Array(1);
+
 /**
- * Helper for P8 quiet-zone check: computes the mean |dI| over the outer quiet-zone
- * window (up to 10 ds-px at the cluster end, clamped inside the frame) along `(cosT, sinT)`.
- * Zero allocations; integer Q16 stepping.
+ * Helper for P8 quiet-zone check: sums |dI| over the outer quiet-zone window (up to 10 ds-px at
+ * the cluster end, clamped inside the frame) along `(cosT, sinT)`. Writes the sum to
+ * `endGradSumScratch[0]` and returns the number of differences (mean = sum / count; 0 when none).
+ * Zero allocations; integer Q16 stepping; integer return.
  */
-function endMeanGradDs(img, dsW, dsH, cxDs, cyDs, cosT, sinT, sign, halfSpanDs) {
+function endMeanGradDs(img, dsW, dsH, sign) {
+  const cxDs = endGradArgs[0];
+  const cyDs = endGradArgs[1];
+  const cosT = endGradArgs[2];
+  const sinT = endGradArgs[3];
+  const halfSpanDs = endGradArgs[4];
   const maxX = (dsW - 1) | 0;
   const maxY = (dsH - 1) | 0;
   const dx = cosT * sign;
@@ -434,6 +445,7 @@ function endMeanGradDs(img, dsW, dsH, cxDs, cyDs, cosT, sinT, sign, halfSpanDs) 
   const u1 = Math.floor(uMax) | 0;
   const winLen = Math.min(10, Math.max(4, Math.floor(halfSpanDs * 0.22))) | 0;
   const u0 = Math.max(1, (u1 - winLen) | 0);
+  endGradSumScratch[0] = 0;
   if (u1 <= u0 + 1) return 0;
 
   const stepXQ16 = Math.round(dx * 65536) | 0;
@@ -463,7 +475,8 @@ function endMeanGradDs(img, dsW, dsH, cxDs, cyDs, cosT, sinT, sign, halfSpanDs) 
     prevVal = val;
   }
 
-  return nDiffs > 0 ? (sumAbs / nDiffs) : 0;
+  endGradSumScratch[0] = sumAbs;
+  return nDiffs | 0;
 }
 
 /**
@@ -546,8 +559,15 @@ export function shouldRejectClusterEarly(roiState, clusterIdx) {
 
   // (c) Quiet-zone check at both ends along dominant theta in downsampled luma
   const interiorMeanGrad = sumAbsGrad / sampleCount;
-  const endGradNeg = endMeanGradDs(img, dsW, dsH, cxDs, cyDs, cosT, sinT, -1, halfSpanDs);
-  const endGradPos = endMeanGradDs(img, dsW, dsH, cxDs, cyDs, cosT, sinT, 1, halfSpanDs);
+  endGradArgs[0] = cxDs;
+  endGradArgs[1] = cyDs;
+  endGradArgs[2] = cosT;
+  endGradArgs[3] = sinT;
+  endGradArgs[4] = halfSpanDs;
+  const nNeg = endMeanGradDs(img, dsW, dsH, -1);
+  const endGradNeg = nNeg > 0 ? endGradSumScratch[0] / nNeg : 0;
+  const nPos = endMeanGradDs(img, dsW, dsH, 1);
+  const endGradPos = nPos > 0 ? endGradSumScratch[0] / nPos : 0;
 
   const qzLimit = Math.max(12.0, interiorMeanGrad * 0.65);
   if (endGradNeg > qzLimit && endGradPos > qzLimit) return 1;
