@@ -1,7 +1,7 @@
 import { startCamera, stopCamera, setTorch, listVideoDevices, getExposureInfo, setExposure, pickBackCameras } from '../camera.js?v=6';
-import { isOn, setFlag, describe, toWorkerMask, WORKER_FLAG_BITS, resetToDefaults } from '../flags.js?v=7';
-import { describeSimFlags, setSimFlag } from '../sim/simflags.js?v=7';
-import { mountDebugPanel } from '../ui/debug-panel.js?v=7';
+import { isOn, setFlag, describe, toWorkerMask, WORKER_FLAG_BITS, resetToDefaults } from '../flags.js?v=8';
+import { describeSimFlags, setSimFlag } from '../sim/simflags.js?v=8';
+import { mountDebugPanel } from '../ui/debug-panel.js?v=8';
 import { mountTapeHelp } from '../ui/tape-help.js';
 import { createOrientationTracker, extractPanTiltRollDeg } from './orient.js?v=6';
 import { createPanArrayMapper } from './pan-mapper.js?v=6';
