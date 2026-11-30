@@ -98,7 +98,7 @@ test('P9 ranks sharper, higher-contrast barcode cluster ahead of blurred low-con
   assert.equal(dets[0].payload, 'tsX22SHARP2B', `expected sharp barcode decoded first, got ${dets[0].payload}`);
 });
 
-test('P9 tight rankBudgetMs stops Top-K decode loop cleanly after #1 ranked cluster', () => {
+test('P9 rankMaxClusters stops Top-K decode loop cleanly after #1 ranked cluster', () => {
   const width = 1280;
   const height = 720;
   const luma = new Uint8Array(width * height).fill(128);
@@ -111,9 +111,9 @@ test('P9 tight rankBudgetMs stops Top-K decode loop cleanly after #1 ranked clus
 
   const st = createPipelineState(width, height);
   const res = createPipelineResult();
-  assert.equal(st.rankBudgetMs, 20, 'default rankBudgetMs must be 20 ms');
+  assert.equal(st.rankMaxClusters, 8, 'default rankMaxClusters must be 8');
 
-  // With generous default budget, all clusters are evaluated
+  // With the default cap (>= cluster count here), all clusters are evaluated
   st.flags = FLAG_ROI_RANK;
   processFrameMulti(luma, width, height, st, res, false);
   const totalClusters = st.roi.clusterCount;
@@ -121,14 +121,14 @@ test('P9 tight rankBudgetMs stops Top-K decode loop cleanly after #1 ranked clus
   assert.equal(st.rankBudgetStopped, 0);
   assert.equal(st.clustersDecoded, totalClusters);
 
-  // With ultra-tight budget, loop stops cleanly after decoding the #1 highest-ranked sharp cluster
-  st.rankBudgetMs = 0.001;
+  // With a cap of 1, loop stops cleanly after decoding the #1 highest-ranked sharp cluster (deterministic)
+  st.rankMaxClusters = 1;
   const tightCount = processFrameMulti(luma, width, height, st, res, false);
-  assert.equal(st.rankBudgetStopped, 1, 'expected tight budget to set rankBudgetStopped = 1');
-  assert.equal(st.clustersDecoded, 1, `expected tight budget to stop after 1 cluster, got ${st.clustersDecoded}`);
+  assert.equal(st.rankBudgetStopped, 1, 'expected cap to set rankBudgetStopped = 1');
+  assert.equal(st.clustersDecoded, 1, `expected cap to stop after 1 cluster, got ${st.clustersDecoded}`);
   assert.equal(tightCount, 1);
   const dets = extractMultiDetections(st);
-  assert.equal(dets[0].payload, 'tsX04SHARP04', `expected #1 sharpest barcode decoded under tight budget, got ${dets[0].payload}`);
+  assert.equal(dets[0].payload, 'tsX04SHARP04', `expected #1 sharpest barcode decoded under cap 1, got ${dets[0].payload}`);
 });
 
 test('P9 preserves identical decoded payloads on 14/14 harness positive fixtures', () => {

@@ -76,7 +76,8 @@ export function createPipelineState(width = 1280, height = 720) {
     cropDeltaX: 0,
     cropDeltaY: 0,
     earlyRejectedClusters: 0,
-    rankBudgetMs: 20,
+    // P9 (`roiRank`): decode at most this many ranked clusters per frame (deterministic; no clock reads)
+    rankMaxClusters: 8,
     rankBudgetStopped: 0,
     clustersDecoded: 0,
     roi,
@@ -419,7 +420,7 @@ export function processFlowOnlyFrame(luma, width, height, state, result, measure
 export function processFrame(luma, width, height, state, result, measureStages = false) {
   const activeFlags = state.flags | 0;
   const roiRankOn = (activeFlags & FLAG_ROI_RANK) !== 0;
-  const t0 = (measureStages || roiRankOn) ? performance.now() : 0;
+  const t0 = measureStages ? performance.now() : 0;
   state.scanline.flags = activeFlags;
   state.scanline.linesEvaluated = 0;
   state.scanline.linesRejectedEarly = 0;
@@ -471,7 +472,7 @@ export function processFrame(luma, width, height, state, result, measureStages =
       rankRoiClusters(state.roi);
     }
     const order = state.roi.clusterOrder;
-    const budgetMs = state.rankBudgetMs;
+    const rankMax = state.rankMaxClusters | 0;
     for (let i = 0; i < kCount; i++) {
       const c = roiRankOn ? order[i] : i;
       if (earlyRejectOn && shouldRejectClusterEarly(state.roi, c) === 1) {
@@ -479,7 +480,7 @@ export function processFrame(luma, width, height, state, result, measureStages =
         state.roi.earlyRejectedClusters = state.earlyRejectedClusters;
         continue;
       }
-      if (roiRankOn && state.clustersDecoded > 0 && (performance.now() - t0) >= budgetMs) {
+      if (roiRankOn && state.clustersDecoded >= rankMax && rankMax > 0) {
         state.rankBudgetStopped = 1;
         break;
       }
@@ -799,7 +800,7 @@ function populatePrimaryResultFromDet0(state, result) {
 export function processFrameMulti(luma, width, height, state, result, measureStages = false) {
   const activeFlags = state.flags | 0;
   const roiRankOn = (activeFlags & FLAG_ROI_RANK) !== 0;
-  const t0 = (measureStages || roiRankOn) ? performance.now() : 0;
+  const t0 = measureStages ? performance.now() : 0;
   state.detCount = 0;
   state.scanline.flags = activeFlags;
   state.scanline.linesEvaluated = 0;
@@ -915,7 +916,7 @@ export function processFrameMulti(luma, width, height, state, result, measureSta
       rankRoiClusters(state.roi);
     }
     const order = state.roi.clusterOrder;
-    const budgetMs = state.rankBudgetMs;
+    const rankMax = state.rankMaxClusters | 0;
     for (let i = 0; i < kCount; i++) {
       const c = roiRankOn ? order[i] : i;
       if (predDecodedMask !== 0 && isClusterInsideDecodedPredicted(state, c, predDecodedMask) === 1) {
@@ -931,7 +932,7 @@ export function processFrameMulti(luma, width, height, state, result, measureSta
         state.roi.earlyRejectedClusters = state.earlyRejectedClusters;
         continue;
       }
-      if (roiRankOn && state.clustersDecoded > 0 && (performance.now() - t0) >= budgetMs) {
+      if (roiRankOn && state.clustersDecoded >= rankMax && rankMax > 0) {
         state.rankBudgetStopped = 1;
         break;
       }

@@ -111,7 +111,7 @@ export const FLAG_DEFS = Object.freeze([
   { name: 'predictRoi',          bit: WORKER_FLAG_BITS.predictRoi,           default: false, item: 'P11',  group: 'perf',    desc: 'Decode predicted RoI rects before general Top-K sweep' },
   { name: 'skipLocked',          bit: WORKER_FLAG_BITS.skipLocked,           default: false, item: 'P13',  group: 'perf',    desc: 'Skip Top-K clusters matching already-locked cells (with periodic re-check)' },
   { name: 'earlyReject',         bit: WORKER_FLAG_BITS.earlyReject,          default: false, item: 'P8',   group: 'perf',    desc: 'Early reject false clusters (aspect, edge density, quiet zones)' },
-  { name: 'roiRank',             bit: WORKER_FLAG_BITS.roiRank,              default: false, item: 'P9',   group: 'perf',    desc: 'Rank RoI clusters by contrast x sharpness within per-frame budget' },
+  { name: 'roiRank',             bit: WORKER_FLAG_BITS.roiRank,              default: false, item: 'P9',   group: 'perf',    desc: 'Rank RoI clusters by contrast x sharpness; decode at most 8 per frame' },
   { name: 'tiltScale',           bit: WORKER_FLAG_BITS.tiltScale,            default: false, item: 'P16',  group: 'decode',  desc: 'Scale expected module width & scanline step by cos(pitch) for bottom row' },
   { name: 'flowSeed',            bit: null,                                  default: false, item: 'P3',   group: 'motion',  desc: 'Gyro/velocity flow seed and tilt-vs-translation split' },
   { name: 'sweepCapture',        bit: null,                                  default: false, item: 'P6',   group: 'camera',  reload: true,  desc: '30 fps short-shutter sweep capture profile with EV & auto-torch hints' },
