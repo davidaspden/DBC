@@ -254,6 +254,7 @@ const app = {
 
 const qFrame = new Float64Array(4);
 const anglesTmp = { panDeg: 0, tiltDeg: 0, rollDeg: 0 };
+const pitchAnglesTmp = { panDeg: 0, tiltDeg: 0, rollDeg: 0 }; // P16 (`tiltScale`) pitch scratch
 const cellStateSnap = new Uint8Array(64); // B6/A9 zero-allocation cell snapshot scratch
 const debugSnap = {
   decodeAnchor: { on: 0, errX: 0, errY: 0, errPx: 0 },
@@ -1007,12 +1008,19 @@ async function extractAndSendFrame(tFrameMs) {
   pendingFrameTimes.set(app.frameId, tFrameMs);
   let workerMask = toWorkerMask();
   if (slideModeActive) workerMask |= WORKER_FLAG_BITS.flowOn;
+  // P16 (`tiltScale`): camera pitch vs the wall normal, so the worker can scale module width by cos(pitch)
+  let pitchRad;
+  if ((workerMask & WORKER_FLAG_BITS.tiltScale) !== 0 && st.active) {
+    extractPanTiltRollDeg(orient.getRelativeQuaternion(), pitchAnglesTmp);
+    pitchRad = pitchAnglesTmp.tiltDeg * (Math.PI / 180);
+  }
   worker.postMessage(
     {
       type: 'frame',
       frameId: app.frameId,
       tFrameMs,
       flags: workerMask,
+      pitchRad,
       vertical: isOn('verticalMode') ? 1 : 0,
       cropX,
       cropY,
