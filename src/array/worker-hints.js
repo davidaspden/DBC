@@ -150,3 +150,148 @@ export function fillLockedRects(hints, mapper, cellStates, frameW, frameH, opts 
   hints.lockedCount = k;
   return k;
 }
+
+// ============================================================================
+// P14 (`latticePredict`) on the array page: gyro-carried lock positions
+//
+// When a cell is decoded we store where it really was versus where the gyro projection put it
+// (the residual: zero error, stance error, sensor lag). For ~1 s the cell's current pixel position is
+// carried as `projection now + residual`. With >= 3 carried locks the P14 lattice is fitted on them and
+// gives boxes for unread cells; otherwise unread boxes are the gyro projection shifted by the mean
+// residual. Everything lives in pre-allocated arrays.
+// ============================================================================
+
+/**
+ * @param {object} mapper  pan mapper (cols/rows/pitch)
+ * @param {{createLatticePredictor: Function}|null} predictModule  src/motion/predict.js (optional)
+ */
+export function createLockCarry(mapper, predictModule = null, maxCells = MAX_HINT_CELLS) {
+  const n = maxCells;
+  const cfg = mapper.cfg;
+  const lattice = predictModule && typeof predictModule.createLatticePredictor === 'function' && n <= 32
+    ? predictModule.createLatticePredictor({
+        cols: cfg.cols,
+        rows: cfg.rows,
+        wallConfig: { pitchXIn: cfg.pitchXIn, pitchYIn: cfg.pitchYIn, expectedScanDeg: scanThetaDeg(mapper) },
+      })
+    : null;
+  return {
+    cols: cfg.cols,
+    rows: cfg.rows,
+    pitchXIn: cfg.pitchXIn,
+    pitchYIn: cfg.pitchYIn,
+    labelOrientation: cfg.labelOrientation,
+    ttlMs: 1000,
+    resU: new Float64Array(n),
+    resV: new Float64Array(n),
+    tObsMs: new Float64Array(n).fill(-Infinity),
+    lattice,
+    cellCx: new Float32Array(n),
+    cellCy: new Float32Array(n),
+    cellW: new Float32Array(n),
+    cellH: new Float32Array(n),
+    cellTheta: new Float32Array(n),
+    latticeParams: { lockedMask: 0, cellCx: null, cellCy: null, cellW: null, cellH: null, cellThetaDeg: null, frameW: 0, frameH: 0 },
+    lastMode: 0, // 0 none, 1 gyro projection, 2 residual-shifted, 3 lattice
+  };
+}
+
+/** True when `carry` was built for the mapper's current grid (else rebuild it). */
+export function lockCarryMatches(carry, mapper) {
+  const c = mapper.cfg;
+  return !!carry && carry.cols === c.cols && carry.rows === c.rows && carry.pitchXIn === c.pitchXIn &&
+    carry.pitchYIn === c.pitchYIn && carry.labelOrientation === c.labelOrientation;
+}
+
+/** Clears carried locks (wall reset / re-zero). */
+export function resetLockCarry(carry) {
+  carry.tObsMs.fill(-Infinity);
+}
+
+/**
+ * Records a decoded cell's image centre. `hints` must hold the projection for that frame's quaternion.
+ */
+export function recordLockObservation(hints, carry, cell, u, v, tMs) {
+  if (cell < 0 || cell >= carry.tObsMs.length || cell >= hints.projU.length) return;
+  if (!(Number.isFinite(u) && Number.isFinite(v)) || hints.projLenPx[cell] <= 0) return;
+  carry.resU[cell] = u - hints.projU[cell];
+  carry.resV[cell] = v - hints.projV[cell];
+  carry.tObsMs[cell] = tMs;
+}
+
+/**
+ * P11 boxes for unread cells using carried locks (see above). `hints` must hold the projection for now.
+ * @returns {number} rects written to hints.predRects (stride 5)
+ */
+export function fillCarriedRois(hints, carry, mapper, cellStates, nowMs, frameW, frameH, opts = null) {
+  const padLen = opts && opts.padLen > 0 ? opts.padLen : 1.35;
+  const padWidth = opts && opts.padWidth > 0 ? opts.padWidth : 1.6;
+  const cfg = mapper.cfg;
+  const nCells = Math.min(cfg.rows * cfg.cols, hints.maxCells, carry.tObsMs.length);
+  const theta = scanThetaDeg(mapper);
+  const widthFrac = cfg.labelLenIn > 0 ? cfg.labelWidthIn / cfg.labelLenIn : 0.5;
+  const ttl = carry.ttlMs;
+  let mask = 0;
+  let nFresh = 0;
+  let sumU = 0;
+  let sumV = 0;
+  for (let i = 0; i < nCells; i++) {
+    if (hints.projLenPx[i] > 0 && nowMs - carry.tObsMs[i] <= ttl && nowMs >= carry.tObsMs[i]) {
+      const len = hints.projLenPx[i];
+      carry.cellCx[i] = hints.projU[i] + carry.resU[i];
+      carry.cellCy[i] = hints.projV[i] + carry.resV[i];
+      // ladder: label length runs vertically in the image
+      carry.cellW[i] = theta === 90 ? len * widthFrac : len;
+      carry.cellH[i] = theta === 90 ? len : len * widthFrac;
+      carry.cellTheta[i] = theta;
+      mask |= 1 << i;
+      nFresh++;
+      sumU += carry.resU[i];
+      sumV += carry.resV[i];
+    }
+  }
+  let k = 0;
+  const out = hints.predRects;
+  const lat = carry.lattice;
+  if (lat && nFresh >= 3) {
+    const p = carry.latticeParams;
+    p.lockedMask = mask;
+    p.cellCx = carry.cellCx;
+    p.cellCy = carry.cellCy;
+    p.cellW = carry.cellW;
+    p.cellH = carry.cellH;
+    p.cellThetaDeg = carry.cellTheta;
+    p.frameW = frameW;
+    p.frameH = frameH;
+    lat.update(p);
+    if (lat.trusted) {
+      const src = lat.outRects;
+      for (let j = 0; j < lat.predCount && k < hints.maxCells; j++) {
+        const idx = lat.outCellIdx[j];
+        const s = cellStates[idx];
+        if (s !== 0 && s !== 4) continue;
+        const len = hints.projLenPx[idx] > 0 ? hints.projLenPx[idx] : Math.max(src[j * 5 + 2], src[j * 5 + 3]);
+        writeRect5(out, k, src[j * 5], src[j * 5 + 1], len, widthFrac, theta, padLen, padWidth);
+        k++;
+      }
+      hints.predCount = k;
+      carry.lastMode = 3;
+      return k;
+    }
+  }
+  const du = nFresh > 0 ? sumU / nFresh : 0;
+  const dv = nFresh > 0 ? sumV / nFresh : 0;
+  for (let i = 0; i < nCells && k < hints.maxCells; i++) {
+    const s = cellStates[i];
+    if (s !== 0 && s !== 4) continue;
+    if (hints.projLenPx[i] <= 0) continue;
+    const u = hints.projU[i] + du;
+    const v = hints.projV[i] + dv;
+    if (u < 0 || u > frameW || v < 0 || v > frameH) continue;
+    writeRect5(out, k, u, v, hints.projLenPx[i], widthFrac, theta, padLen, padWidth);
+    k++;
+  }
+  hints.predCount = k;
+  carry.lastMode = nFresh > 0 ? 2 : 1;
+  return k;
+}

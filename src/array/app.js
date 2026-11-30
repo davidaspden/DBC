@@ -16,7 +16,11 @@ import { formatExposureLabel } from '../capture/exposure.js?v=6';
 import { computePredictedLabelCrop, offsetDetectionByCrop } from '../capture/crop.js?v=6';
 import { createTapeRecorder } from '../tape/record.js?v=6';
 import { buildPlainTapeSidecar, downloadPlainTapeSidecar } from '../tape/sidecar.js';
-import { createWorkerHints, projectCells, fillPredictedRois, fillLockedRects } from './worker-hints.js';
+import {
+  createWorkerHints, projectCells, fillPredictedRois, fillLockedRects,
+  createLockCarry, lockCarryMatches, resetLockCarry, recordLockObservation, fillCarriedRois,
+} from './worker-hints.js';
+import * as motionPredict from '../motion/predict.js';
 
 const YUV_Y_FIRST_FORMATS = new Set(['I420', 'I420A', 'NV12', 'I422', 'I444']);
 const PLAIN_TAPE_MAX_FRAMES = 450;
@@ -258,6 +262,11 @@ const anglesTmp = { panDeg: 0, tiltDeg: 0, rollDeg: 0 };
 const pitchAnglesTmp = { panDeg: 0, tiltDeg: 0, rollDeg: 0 }; // P16 (`tiltScale`) pitch scratch
 const workerHints = createWorkerHints(); // P11/P13 gyro-projected cell boxes (pre-allocated)
 const qHint = new Float64Array(4);
+let lockCarry = null; // P14 (`latticePredict`): gyro-carried lock positions + lattice fit
+function getLockCarry() {
+  if (!lockCarryMatches(lockCarry, mapper)) lockCarry = createLockCarry(mapper, motionPredict);
+  return lockCarry;
+}
 const cellStateSnap = new Uint8Array(64); // B6/A9 zero-allocation cell snapshot scratch
 const debugSnap = {
   decodeAnchor: { on: 0, errX: 0, errY: 0, errPx: 0 },
@@ -541,6 +550,11 @@ worker.onmessage = (ev) => {
     );
     if (res.placed && cellStateSnap[res.cell.index] === 0) {
       gotNewCell = true;
+    }
+    // P14 (`latticePredict`): remember where this cell really was vs the gyro projection
+    if (res.placed && res.cell.state === 'READ' && isOn('latticePredict')) {
+      projectCells(workerHints, mapper, qFrame, app.frameW, app.frameH);
+      recordLockObservation(workerHints, getLockCarry(), res.cell.index, d.roiCenterX, d.roiCenterY, tFrameMs);
     }
     // A7 (`axisRemapAuto`): collect recent confident rays to auto-recover axis sign flips if mis-zeroed
     if (flagAxisRemapAuto && res.proj && res.proj.ok) {
@@ -1019,6 +1033,9 @@ async function extractAndSendFrame(tFrameMs) {
   }
   // P11 (`predictRoi`) / P13 (`skipLocked`): gyro-projected boxes for unread cells (decode first) and
   // READ cells (skip in Top-K). Full-frame coordinates only, so not sent for predictCrop crops.
+  // P14 (`latticePredict`): unread-cell boxes from locks carried ~1 s by the gyro (implies predictRoi)
+  const wantLattice = isOn('latticePredict');
+  if (wantLattice) workerMask |= WORKER_FLAG_BITS.predictRoi;
   const wantPred = (workerMask & WORKER_FLAG_BITS.predictRoi) !== 0;
   const wantLocked = (workerMask & WORKER_FLAG_BITS.skipLocked) !== 0;
   let predictedRois;
@@ -1033,7 +1050,9 @@ async function extractAndSendFrame(tFrameMs) {
       projectCells(workerHints, mapper, qHint, w, h);
       mapper.getCellStateSnapshot(cellStateSnap);
       if (wantPred) {
-        predictedRoiCount = fillPredictedRois(workerHints, mapper, cellStateSnap, w, h);
+        predictedRoiCount = wantLattice
+          ? fillCarriedRois(workerHints, getLockCarry(), mapper, cellStateSnap, tFrameMs, w, h)
+          : fillPredictedRois(workerHints, mapper, cellStateSnap, w, h);
         if (predictedRoiCount > 0) predictedRois = workerHints.predRects;
       }
       if (wantLocked) {
@@ -1219,6 +1238,7 @@ function getStartCornerName(corner = app.startCorner) {
 
 function applyZeroAtCorner(corner) {
   app.startCorner = corner;
+  if (lockCarry) resetLockCarry(lockCarry);
   updateStartCornerButtons();
   const aim = mapper.getStartCornerAim(corner);
   mapper.stance.px = 0;
@@ -1611,6 +1631,7 @@ btnCopyCsv.addEventListener('click', async () => {
 
 btnReset.addEventListener('click', () => {
   mapper.resetAll();
+  if (lockCarry) resetLockCarry(lockCarry);
   slideMapper.reset();
   app.lastResult = null;
   app.sweepStartMs = -1;
