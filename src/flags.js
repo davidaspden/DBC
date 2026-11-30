@@ -116,12 +116,12 @@ export const FLAG_DEFS = Object.freeze([
   { name: 'flowSeed',            bit: null,                                  default: false, item: 'P3',   group: 'motion',  desc: 'Gyro/velocity flow seed and tilt-vs-translation split' },
   { name: 'sweepCapture',        bit: null,                                  default: false, item: 'P6',   group: 'camera',  reload: true,  desc: '30 fps short-shutter sweep capture profile with EV & auto-torch hints' },
   { name: 'fastPoll',            bit: null,                                  default: false, item: 'P7',   group: 'perf',    reload: true,  desc: 'Worker warmup, queued capture & flow-only dispatch on blur skips' },
-  { name: 'rangeMode',           bit: null,                                  default: false, item: 'P10',  group: 'motion',  desc: 'Stand-back vs close mode from cluster standoff estimate with hysteresis' },
-  { name: 'predictGuard',        bit: null,                                  default: false, item: 'P12',  group: 'motion',  desc: 'Hit/miss & clamped-seed guard dropping stale RoI predictions' },
+  { name: 'rangeMode',           bit: null,                                  default: false, item: 'P10',  group: 'motion',  desc: '[not implemented: no effect] Stand-back vs close mode from cluster standoff estimate with hysteresis' },
+  { name: 'predictGuard',        bit: null,                                  default: false, item: 'P12',  group: 'motion',  desc: '[not wired on any page yet: no effect] Hit/miss & clamped-seed guard dropping stale RoI predictions' },
   { name: 'latticePredict',      bit: null,                                  default: false, item: 'P14',  group: 'array',   desc: 'Fit 4x4 homography from >= 3 locks to predict remaining unread cells' },
   { name: 'overlayPredict',      bit: null,                                  default: false, item: 'P15',  group: 'overlay', desc: 'Motion-compensated live detection boxes & purple bars' },
-  { name: 'bottomRowPass',       bit: null,                                  default: false, item: 'P17',  group: 'array',   desc: 'Bottom-row dedicated pass searching lower 4 nodes at steep downward pitch' },
-  { name: 'candidateLock',       bit: null,                                  default: false, item: 'P18',  group: 'array',   desc: 'PeerScanner candidate partial-read lock with multi-read verification' },
+  { name: 'bottomRowPass',       bit: null,                                  default: false, item: 'P17',  group: 'array',   desc: '[not implemented: no effect] Bottom-row dedicated pass searching lower 4 nodes at steep downward pitch' },
+  { name: 'candidateLock',       bit: null,                                  default: false, item: 'P18',  group: 'array',   desc: '[engine only: no page consumer or candidate list yet] PeerScanner candidate partial-read lock with multi-read verification' },
 ]);
 
 const FLAG_MAP = new Map(FLAG_DEFS.map((f) => [f.name, f]));
