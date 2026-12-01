@@ -28,6 +28,12 @@ import {
   getExposureInfo,
   setExposure,
   stopCamera,
+  resPresetSize,
+  cycleResPreset,
+  formatGrantedRes,
+  resFallbackLadder,
+  DEFAULT_RES_PRESET,
+  RES_PRESET_ORDER,
 } from '../src/camera.js';
 import {
   LENS_PROBE_STORAGE_KEY,
@@ -581,6 +587,63 @@ await test('lensprobe runLensProbe & selectStandbackLens probe A53 via diag/came
     assert.equal(pureSel.selectedCamera.label, 'camera 4, facing back');
   } finally {
     envTele.restore();
+  }
+});
+
+await test('resolution presets default to 1080p, cycle 720p/1080p/4K, and fall back 4K → 1080p → 720p', async () => {
+  assert.equal(DEFAULT_RES_PRESET, '1080p');
+  assert.deepEqual(RES_PRESET_ORDER, ['720p', '1080p', '4K']);
+  assert.deepEqual(resPresetSize('1080p'), { width: 1920, height: 1080 });
+  assert.deepEqual(resPresetSize('4K'), { width: 3840, height: 2160 });
+  assert.deepEqual(resPresetSize('720p'), { width: 1280, height: 720 });
+  assert.deepEqual(resPresetSize('nope'), { width: 1920, height: 1080 });
+  assert.equal(cycleResPreset('720p'), '1080p');
+  assert.equal(cycleResPreset('1080p'), '4K');
+  assert.equal(cycleResPreset('4K'), '720p');
+  assert.equal(cycleResPreset(undefined), '1080p');
+  assert.equal(formatGrantedRes(1080, 1920, '1080p'), '1080×1920 · 1080p');
+  assert.equal(formatGrantedRes(2160, 3840, '4K'), '2160×3840 · 4K');
+  assert.deepEqual(resFallbackLadder(3840, 2160), [[3840, 2160], [1920, 1080], [1280, 720]]);
+  assert.deepEqual(resFallbackLadder(1920, 1080), [[1920, 1080], [1280, 720]]);
+  assert.deepEqual(resFallbackLadder(1280, 720), [[1280, 720]]);
+});
+
+await test('startCamera 4K ideal on A53 portrait grants 2160×3840, and steps down when getUserMedia throws', async () => {
+  const md = createMockMediaDevices(A53_CC0F88_DIAG);
+  const env = installMockBrowserEnv(md);
+  const origInfo = console.info;
+  console.info = () => {};
+  try {
+    const size4k = resPresetSize('4K');
+    const v1 = createMockVideoElement();
+    const res1 = await startCamera(v1, { width: size4k.width, height: size4k.height });
+    assert.deepEqual(md.calls[0].constraints.video.width, { ideal: 3840 });
+    assert.deepEqual(md.calls[0].constraints.video.height, { ideal: 2160 });
+    assert.equal(res1.width, 2160);
+    assert.equal(res1.height, 3840);
+    stopCamera(res1.stream);
+
+    const origGum = md.getUserMedia.bind(md);
+    const requested = [];
+    md.getUserMedia = async (constraints) => {
+      const idealW = constraints && constraints.video && constraints.video.width
+        ? constraints.video.width.ideal
+        : 0;
+      requested.push(idealW);
+      if (idealW >= 1920) {
+        throw new MockOverconstrainedError('width', 'simulated HAL reject');
+      }
+      return origGum(constraints);
+    };
+    const v2 = createMockVideoElement();
+    const res2 = await startCamera(v2, { width: size4k.width, height: size4k.height });
+    assert.deepEqual(requested, [3840, 1920, 1280]);
+    assert.equal(res2.width, 720);
+    assert.equal(res2.height, 1280);
+    stopCamera(res2.stream);
+  } finally {
+    console.info = origInfo;
+    env.restore();
   }
 });
 

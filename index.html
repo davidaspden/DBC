@@ -488,7 +488,7 @@
       <div class="metrics-grid" style="grid-template-columns: repeat(3, minmax(0, 1fr));">
         <div class="metric">
           <span class="metric-label">Resolution</span>
-          <span id="hud-res" class="metric-val">1280×720</span>
+          <span id="hud-res" class="metric-val">—</span>
         </div>
         <div class="metric">
           <span class="metric-label">Focus Mode</span>
@@ -555,7 +555,7 @@
 
       <div class="controls">
         <button id="btn-start" class="primary" type="button">Start Camera</button>
-        <button id="btn-res" type="button">720p</button>
+        <button id="btn-res" class="active" type="button">1080p</button>
         <button id="btn-switch-cam" type="button" hidden>Switch Cam</button>
         <button id="btn-vertical" type="button" hidden>Vertical</button>
         <button id="btn-shutter" type="button" hidden>Fast 1/500s</button>
@@ -609,6 +609,6 @@
     </aside>
   </main>
 
-  <script type="module" src="./src/main.js"></script>
+  <script type="module" src="./src/main.js?v=9"></script>
 </body>
 </html>

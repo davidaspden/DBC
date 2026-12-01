@@ -9,6 +9,7 @@ import {
   buildScanlinePlan,
   sampleScanlineLuma,
   FLAG_VERT_FALLBACK,
+  MAX_SCANLINE_LEN,
 } from '../src/worker/scanline.js';
 import { createConsensusState, runScanlineConsensus } from '../src/worker/consensus.js';
 import {
@@ -110,7 +111,7 @@ test('W1 sampleScanlineLuma at 90 deg (stepXQ16=0) samples clean vertical strip'
   // Sample line 2 (x = floor(1280 * 3 / 12) = 320)
   const len = sampleScanlineLuma(luma, w, scan, 2);
   assert.equal(len, h - 5);
-  assert.equal(scan.lumaBank[2 * 2304 + 10], 12); // y = 2 + 10 = 12
+  assert.equal(scan.lumaBank[2 * MAX_SCANLINE_LEN + 10], 12); // y = 2 + 10 = 12
 });
 
 console.log(`All ${passed} W11/W1 vertical fallback tests passed.`);

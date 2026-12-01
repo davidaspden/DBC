@@ -25,7 +25,7 @@
  */
 
 export const MAX_SCANLINES = 15;
-export const MAX_SCANLINE_LEN = 2304; // > hypot(1920, 1080) = 2202.9 px
+export const MAX_SCANLINE_LEN = 4608; // > hypot(3840, 2160) = 4406.2 px (4K diagonal)
 export const MAX_RUNS = 512;
 
 // Worker feature-flag bits (canonical source: `src/worker/flagbits.js`)

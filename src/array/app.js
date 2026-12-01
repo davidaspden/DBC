@@ -1,4 +1,4 @@
-import { startCamera, stopCamera, setTorch, listVideoDevices, getExposureInfo, setExposure, pickBackCameras } from '../camera.js?v=6';
+import { startCamera, stopCamera, setTorch, listVideoDevices, getExposureInfo, setExposure, pickBackCameras, resPresetSize, cycleResPreset, formatGrantedRes, DEFAULT_RES_PRESET } from '../camera.js?v=9';
 import { isOn, setFlag, describe, toWorkerMask, WORKER_FLAG_BITS, resetToDefaults } from '../flags.js?v=8';
 import { describeSimFlags, setSimFlag } from '../sim/simflags.js?v=8';
 import { mountDebugPanel } from '../ui/debug-panel.js?v=8';
@@ -43,6 +43,7 @@ const camBanner = document.getElementById('cam-banner');
 const statusDot = document.getElementById('status-dot');
 const statusText = document.getElementById('status-text');
 const hudFps = document.getElementById('hud-fps');
+const hudStream = document.getElementById('hud-stream');
 
 const mCells = document.getElementById('m-cells');
 const mAngles = document.getElementById('m-angles');
@@ -231,7 +232,7 @@ const app = {
   cam: null,
   devices: [],
   deviceIndex: 0,
-  targetRes: '1080p',
+  targetRes: DEFAULT_RES_PRESET,
   torchOn: false,
   zoom: 1,
   frameW: 1280,
@@ -302,9 +303,21 @@ function showToast(msg) {
   setTimeout(() => { if (toastEl.textContent === msg) toastEl.textContent = ''; }, 3000);
 }
 
+function updateStreamHud(width, height) {
+  if (!hudStream) return;
+  const w = (width | 0) || (app.frameW | 0);
+  const h = (height | 0) || (app.frameH | 0);
+  if (w > 0 && h > 0) {
+    hudStream.textContent = formatGrantedRes(w, h, app.targetRes);
+  } else {
+    hudStream.textContent = app.targetRes || DEFAULT_RES_PRESET;
+  }
+}
+
 function ensureBuffers(w, h) {
   app.frameW = w;
   app.frameH = h;
+  updateStreamHud(w, h);
   if (flagCamAlign) {
     camStage.style.aspectRatio = `${w} / ${h}`;
   } else {
@@ -1154,8 +1167,10 @@ async function openCameraStream(deviceId = null) {
     stopCamera(app.cam.stream);
     app.cam = null;
   }
-  const reqW = app.targetRes === '1080p' ? 1920 : 1280;
-  const reqH = app.targetRes === '1080p' ? 1080 : 720;
+  const req = resPresetSize(app.targetRes);
+  const reqW = req.width;
+  const reqH = req.height;
+  updateStreamHud(0, 0);
 
   // Unlock PTZ zoom permission on Chrome Android if not already granted
   if (!deviceId) {
@@ -1420,8 +1435,10 @@ btnSwitchCam.addEventListener('click', async () => {
 });
 
 btnRes.addEventListener('click', async () => {
-  app.targetRes = app.targetRes === '1080p' ? '720p' : '1080p';
+  app.targetRes = cycleResPreset(app.targetRes);
   btnRes.textContent = app.targetRes;
+  btnRes.classList.toggle('active', app.targetRes !== '720p');
+  updateStreamHud(app.running ? app.frameW : 0, app.running ? app.frameH : 0);
   if (app.running) {
     const dev = app.devices[app.deviceIndex];
     await openCameraStream(dev ? dev.deviceId : null).catch(() => {});
@@ -1819,4 +1836,9 @@ mountTapeHelp(document.getElementById('tape-help-root'), { document, page: 'arra
 updateStartCornerButtons();
 applyZeroAtCorner('top-left');
 updateSummaryUi();
+if (btnRes) {
+  btnRes.textContent = app.targetRes;
+  btnRes.classList.toggle('active', app.targetRes !== '720p');
+}
+updateStreamHud(0, 0);
 requestAnimationFrame(uiLoop);

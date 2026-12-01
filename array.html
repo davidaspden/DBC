@@ -131,6 +131,18 @@
       gap: 7px;
       min-width: 0;
     }
+    .cam-banner-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex: 0 0 auto;
+    }
+    #hud-stream, #hud-fps {
+      font-size: 11px;
+      font-weight: 700;
+      color: #e2e8f0;
+      white-space: nowrap;
+    }
     .dot {
       flex: 0 0 auto;
       width: 8px;
@@ -386,7 +398,10 @@
           <span id="status-dot" class="dot" data-state="idle"></span>
           <span id="status-text">Tap Start to enable camera &amp; gyro</span>
         </div>
-        <span id="hud-fps" class="mono">0 fps</span>
+        <div class="cam-banner-right">
+          <span id="hud-stream" class="mono">1080p</span>
+          <span id="hud-fps" class="mono">0 fps</span>
+        </div>
       </div>
     </section>
 
@@ -429,7 +444,7 @@
       </div>
       <div class="btn-row">
         <button id="btn-switch-cam" type="button" hidden>Switch Lens</button>
-        <button id="btn-res" type="button">1080p</button>
+        <button id="btn-res" class="active" type="button">1080p</button>
         <button id="btn-torch" type="button" disabled>Torch</button>
         <button id="btn-shutter" type="button" hidden>Fast 1/500s</button>
         <button id="btn-dim" type="button" hidden>Dim</button>
@@ -539,6 +554,6 @@
     </section>
   </main>
 
-  <script type="module" src="./src/array/app.js?v=8"></script>
+  <script type="module" src="./src/array/app.js?v=9"></script>
 </body>
 </html>

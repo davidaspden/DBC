@@ -25,6 +25,10 @@ import {
   setManualFocusDistance,
   setFocusContinuous,
   pickBackCameras,
+  resPresetSize,
+  cycleResPreset,
+  formatGrantedRes,
+  DEFAULT_RES_PRESET,
 } from './camera.js';
 import { ROI_CONFIDENCE_THRESHOLD } from './worker/roi.js';
 import { isOn, setFlag, describe, toWorkerMask, resetToDefaults } from './flags.js';
@@ -246,9 +250,9 @@ const app = {
   lastSendH: 720,
 
   // Active frame geometry & target resolution preset ('720p' | '1080p' | '4K')
-  targetPreset: '720p',
-  frameWidth: 1280,
-  frameHeight: 720,
+  targetPreset: DEFAULT_RES_PRESET,
+  frameWidth: 1920,
+  frameHeight: 1080,
 
   // Pre-allocated recycled buffers (zero per-frame heap allocations)
   lumaBuffer: null,
@@ -1826,9 +1830,10 @@ async function startScanning(deviceId = null) {
   app.useWebCodecs = typeof VideoFrame !== 'undefined';
   clearHudCanvas();
 
-  const reqW = app.targetPreset === '4K' ? 3840 : (app.targetPreset === '1080p' ? 1920 : 1280);
-  const reqH = app.targetPreset === '4K' ? 2160 : (app.targetPreset === '1080p' ? 1080 : 720);
-  setStatus('STARTING', `Requesting ${reqW}×${reqH} camera...`);
+  const req = resPresetSize(app.targetPreset);
+  const reqW = req.width;
+  const reqH = req.height;
+  setStatus('STARTING', `Requesting ${app.targetPreset} (${reqW}×${reqH} ideal)...`);
   els.btnStart.disabled = true;
 
   try {
@@ -1876,7 +1881,7 @@ async function startScanning(deviceId = null) {
       els.zoomBar.hidden = true;
     }
 
-    els.hudRes.textContent = `${cam.width}×${cam.height}`;
+    els.hudRes.textContent = formatGrantedRes(cam.width, cam.height, app.targetPreset);
     els.hudFocus.textContent = String(cam.focusMode);
     els.btnTorch.disabled = !cam.hasTorch;
     els.btnCapture.disabled = false;
@@ -1889,7 +1894,7 @@ async function startScanning(deviceId = null) {
     app.fpsFrames = 0;
     app.workerBusy = false;
 
-    setStatus('SCANNING', `Live camera (${cam.width}×${cam.height}, Code 128)`);
+    setStatus('SCANNING', `Live camera (${formatGrantedRes(cam.width, cam.height, app.targetPreset)}, Code 128)`);
     els.btnStart.textContent = 'Stop Camera';
     els.btnStart.disabled = false;
     if (app.overlayDim) app.overlayDim.notifyScanActive(true);
@@ -2175,13 +2180,9 @@ els.btnStart.addEventListener('click', () => {
 });
 
 els.btnRes.addEventListener('click', () => {
-  if (app.camProfilesEnabled) {
-    app.targetPreset = app.targetPreset === '720p' ? '1080p' : (app.targetPreset === '1080p' ? '4K' : '720p');
-    if (app.targetPreset === '4K' && !app.cropAtSourceEnabled) {
-      setStatus(app.state, '4K works best with cropAtSource flag enabled (to stay <= 33 ms)');
-    }
-  } else {
-    app.targetPreset = app.targetPreset === '720p' ? '1080p' : '720p';
+  app.targetPreset = cycleResPreset(app.targetPreset);
+  if (app.targetPreset === '4K' && !app.cropAtSourceEnabled) {
+    setStatus(app.state, '4K works best with cropAtSource flag enabled (to stay <= 33 ms)');
   }
   els.btnRes.textContent = app.targetPreset;
   els.btnRes.classList.toggle('active', app.targetPreset !== '720p');

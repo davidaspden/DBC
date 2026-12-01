@@ -1,8 +1,12 @@
 /**
  * Phase 4: Camera Capture & Android Chrome Hardware Configuration.
  *
- * - Requests rear camera (`facingMode: 'environment'`) locked to 1280x720
- *   (avoids 4K overhead while preventing 640x480 sub-pixel bar-merging).
+ * - Requests rear camera (`facingMode: 'environment'`) at an ideal preset
+ *   (`720p` 1280x720, `1080p` 1920x1080, or `4K` 3840x2160). Callers default
+ *   to 1080p so far-row labels stay above ~2 px/module; 4K is opt-in.
+ *   Width/height are `ideal` (never exact) so Chrome can grant portrait
+ *   (1080x1920 / 2160x3840) or step down if the HAL cannot meet the request.
+ *   If getUserMedia still throws, startCamera retries the next-smaller preset.
  * - Explicitly applies `focusMode: 'continuous'` via `track.applyConstraints()` when supported.
  * - Logs `track.getSettings()` & `track.getCapabilities()` on startup for verification.
  */
@@ -11,6 +15,68 @@ import { buildSweepCapturePlan } from './capture/exposure.js';
 
 export const TARGET_WIDTH = 1280;
 export const TARGET_HEIGHT = 720;
+
+/** Ideal landscape size for each named camera-resolution preset. */
+export const RES_PRESETS = {
+  '720p': { width: 1280, height: 720 },
+  '1080p': { width: 1920, height: 1080 },
+  '4K': { width: 3840, height: 2160 },
+};
+export const RES_PRESET_ORDER = ['720p', '1080p', '4K'];
+export const DEFAULT_RES_PRESET = '1080p';
+
+/**
+ * @param {string} [preset]
+ * @returns {{ width: number, height: number }}
+ */
+export function resPresetSize(preset) {
+  return RES_PRESETS[preset] || RES_PRESETS[DEFAULT_RES_PRESET];
+}
+
+/**
+ * Cycles 720p → 1080p → 4K → 720p so a single button can pick a preset.
+ * @param {string} [preset]
+ * @returns {string}
+ */
+export function cycleResPreset(preset) {
+  const i = RES_PRESET_ORDER.indexOf(preset);
+  return RES_PRESET_ORDER[((i < 0 ? 0 : i) + 1) % RES_PRESET_ORDER.length];
+}
+
+/**
+ * Formats the granted stream size (and optional requested preset) for the HUD.
+ * @param {number} width
+ * @param {number} height
+ * @param {string} [preset]
+ * @returns {string}
+ */
+export function formatGrantedRes(width, height, preset) {
+  const w = width | 0;
+  const h = height | 0;
+  const label = (preset && RES_PRESETS[preset]) ? String(preset) : '';
+  return label ? (w + '\u00d7' + h + ' \u00b7 ' + label) : (w + '\u00d7' + h);
+}
+
+/**
+ * Ladder of ideal landscape sizes to retry when getUserMedia throws.
+ * @param {number} reqW
+ * @param {number} reqH
+ * @returns {number[][]}
+ */
+export function resFallbackLadder(reqW, reqH) {
+  const w = reqW | 0;
+  const h = reqH | 0;
+  const ladder = [[w, h]];
+  const add = (nw, nh) => {
+    if (nw === w && nh === h) return;
+    if (ladder.some((p) => p[0] === nw && p[1] === nh)) return;
+    ladder.push([nw, nh]);
+  };
+  const longEdge = w > h ? w : h;
+  if (longEdge >= 3840) add(1920, 1080);
+  if (longEdge > 1280) add(1280, 720);
+  return ladder;
+}
 
 /**
  * Lists available video input devices (labels are populated once camera permission is granted).
@@ -49,24 +115,40 @@ export async function startCamera(videoEl, opts = {}) {
     videoConstraints.facingMode = { ideal: 'environment' };
   }
 
+  const requestStream = () => navigator.mediaDevices.getUserMedia({
+    audio: false,
+    video: videoConstraints,
+  });
+
+  // Try the requested ideal size, then step down 4K → 1080p → 720p if getUserMedia throws.
+  // If lock30fps's min: 30 is rejected, drop to min: 15 at the same size before stepping down.
+  const ladder = resFallbackLadder(reqWidth, reqHeight);
   let stream;
-  try {
-    stream = await navigator.mediaDevices.getUserMedia({
-      audio: false,
-      video: videoConstraints,
-    });
-  } catch (err) {
-    if (lock30fps) {
-      // Fallback cleanly if HAL refuses min: 30
-      videoConstraints.frameRate = { ideal: 30, min: 15 };
-      stream = await navigator.mediaDevices.getUserMedia({
-        audio: false,
-        video: videoConstraints,
-      });
-    } else {
-      throw err;
+  let lastErr = null;
+  let fpsRelaxed = false;
+  for (let i = 0; i < ladder.length; i++) {
+    videoConstraints.width = { ideal: ladder[i][0] };
+    videoConstraints.height = { ideal: ladder[i][1] };
+    try {
+      stream = await requestStream();
+      lastErr = null;
+      break;
+    } catch (err) {
+      lastErr = err;
+      if (lock30fps && !fpsRelaxed) {
+        fpsRelaxed = true;
+        videoConstraints.frameRate = { ideal: 30, min: 15 };
+        try {
+          stream = await requestStream();
+          lastErr = null;
+          break;
+        } catch (err2) {
+          lastErr = err2;
+        }
+      }
     }
   }
+  if (!stream) throw lastErr;
   const track = stream.getVideoTracks()[0];
   if (!track) {
     stopCamera(stream);
