@@ -1,7 +1,7 @@
 import { startCamera, stopCamera, setTorch, listVideoDevices, getExposureInfo, setExposure, pickBackCameras, resPresetSize, cycleResPreset, formatGrantedRes, DEFAULT_RES_PRESET } from '../camera.js?v=9';
 import { isOn, setFlag, describe, toWorkerMask, WORKER_FLAG_BITS, resetToDefaults, applyTransientDefaults } from '../flags.js?v=11';
-import { describeSimFlags, setSimFlag } from '../sim/simflags.js?v=8';
-import { mountDebugPanel } from '../ui/debug-panel.js?v=11';
+import { mountDebugPanel } from '../ui/debug-panel.js?v=12';
+import { buildDebugPipelineSlot, bindDebugPipeline, renderDebugPipeline } from '../ui/debug-pipeline.js?v=12';
 import { mountTapeHelp } from '../ui/tape-help.js';
 import { createOrientationTracker, extractPanTiltRollDeg } from './orient.js?v=6';
 import { createPanArrayMapper } from './pan-mapper.js?v=6';
@@ -293,7 +293,7 @@ const debugSnap = {
   theta: 0,
   agree: 0,
   wall: {
-    visible: 1,
+    visible: 0,
     rows: 4,
     cols: 4,
     states: cellStateSnap,
@@ -303,6 +303,7 @@ const debugSnap = {
   },
 };
 let debugPanel = null;
+let debugPipelineView = null;
 const DEBUG_UI_INTERVAL_MS = 200;
 const pendingFrameTimes = new Map(); // frameId -> tFrameMs
 
@@ -484,6 +485,9 @@ worker.onmessage = (ev) => {
     }
   }
   app.lastResult = msg;
+  if (debugPanelWrap && debugPanelWrap.open && msg.debug && debugPipelineView) {
+    renderDebugPipeline(debugPipelineView, msg, app.frameW, app.frameH);
+  }
   mWorker.textContent = `${msg.tTotalMs.toFixed(1)} ms`;
   mWorker.className = `metric-val ${msg.tTotalMs <= 20 ? 'good' : 'warn'}`;
 
@@ -1187,7 +1191,7 @@ async function extractAndSendFrame(tFrameMs) {
       byteOffset: 0,
       tCaptureMs,
       multi: true,
-      debug: false,
+      debug: !!(debugPanelWrap && debugPanelWrap.open),
       buffer: buf,
     },
     [buf]
@@ -1816,7 +1820,7 @@ function maybeUpdateDebugPanel(now) {
 
   const m = activeMapper();
   const cfg = m.cfg;
-  debugSnap.wall.visible = 1;
+  debugSnap.wall.visible = 0;
   debugSnap.wall.rows = cfg.rows;
   debugSnap.wall.cols = cfg.cols;
   m.getCellStateSnapshot(cellStateSnap);
@@ -1858,28 +1862,34 @@ function maybeUpdateDebugPanel(now) {
 }
 
 if (debugPanelRoot) {
+  const pipelineSlot = buildDebugPipelineSlot(document);
+  debugPipelineView = bindDebugPipeline(pipelineSlot);
   debugPanel = mountDebugPanel(debugPanelRoot, {
     document,
     describeFlags: describe,
     setFlag,
     toWorkerMask,
     resetToDefaults,
-    describeSimFlags,
-    setSimFlag,
-    showWall: true,
-    onChange(name, enabled, meta) {
-      if (meta && meta.sim) {
-        showToast(`${name} = ${enabled ? 'ON' : 'OFF'} (saved to dbc.simflags; reload to apply)`);
-      } else {
-        applyArrayFlagLive(name, enabled);
-        showToast(`${name} = ${enabled ? 'ON' : 'OFF'}`);
-      }
+    pipelineSlot,
+    showWall: false,
+    onChange(name, enabled) {
+      applyArrayFlagLive(name, enabled);
+      showToast(`${name} = ${enabled ? 'ON' : 'OFF'}`);
     },
     onReset() {
       applyTransientDefaults(['requirePrefixStrict']);
       for (const f of describe()) applyArrayFlagLive(f.name, f.enabled);
       showToast('Flags reset to defaults. Reload if a reload-marked flag changed.');
     },
+  });
+}
+if (debugPanelWrap) {
+  debugPanelWrap.addEventListener('toggle', () => {
+    if (!debugPanelWrap.open) return;
+    if (app.lastResult && app.lastResult.debug && debugPipelineView) {
+      renderDebugPipeline(debugPipelineView, app.lastResult, app.frameW, app.frameH);
+    }
+    maybeUpdateDebugPanel(performance.now());
   });
 }
 

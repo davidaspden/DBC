@@ -320,4 +320,57 @@ test('AT2: AR / Sim live section displays state text when snap.arWall.on = 1 and
   assert.equal(composeNode.textContent, '3.25 ms');
 });
 
+test('omitting describeSimFlags hides the AR / Sim flag group; showWall:false keeps the matrix hidden even if wall.visible is 1', () => {
+  const root = new FakeEl('div');
+  const panel = mountDebugPanel(root, { document: fakeDoc, showWall: false });
+
+  const flagGroups = [];
+  panel.ui.groupMounts.walk((n) => {
+    if (n.className === 'dbg-flag-group') flagGroups.push(n);
+  });
+  const arGroup = flagGroups.find((g) => {
+    let text = '';
+    g.walk((c) => { text += ` ${c.textContent}`; });
+    return text.includes('AR / Sim');
+  });
+  assert.equal(arGroup, undefined, 'AR / Sim group is omitted without describeSimFlags');
+
+  const liveSecs = [];
+  panel.root.walk((n) => { if (n.attributes && n.attributes['data-live']) liveSecs.push(n); });
+  const arSec = liveSecs.find((n) => n.attributes['data-live'] === 'ar');
+  assert.ok(arSec, 'AR live section still exists but stays hidden when flags are off');
+
+  const snap = {
+    decodeAnchor: { on: 0, errX: 0, errY: 0, errPx: 0 },
+    blurGate: { on: 0, modules: 0, dps: 0, warn: 0, skip: 0 },
+    cropFollow: { on: 0, x: 0, y: 0, w: 0, h: 0, srcW: 0, srcH: 0 },
+    hudStats: { on: 0, p95: 0, lockMs: 0, ppm: 0, speed: '', zoom: '', exp: '' },
+    arWall: { on: 0, state: 'LOST' },
+    arCompose: { on: 0, composeMs: 0 },
+    wall: { visible: 1, rows: 4, cols: 4, states: new Uint8Array(16).fill(CELL_READ), sweepStartMs: 0, completeMs: 100, nowMs: 100 },
+  };
+  panel.updateLive(snap);
+  assert.equal(arSec.hidden, true, 'always-zero arWall / arCompose stay hidden');
+  assert.equal(panel.ui.wallSec.hidden, true, 'showWall:false hides matrix even if wall.visible is 1');
+  panel.setWallVisible(true);
+  assert.equal(panel.ui.wallSec.hidden, true, 'setWallVisible cannot unhide when showWall is false');
+});
+
+test('pipelineSlot is mounted into a visible Pipeline section', () => {
+  const root = new FakeEl('div');
+  const slot = new FakeEl('div');
+  slot.id = 'dbg-pipeline';
+  const panel = mountDebugPanel(root, { document: fakeDoc, showWall: false, pipelineSlot: slot });
+  assert.equal(panel.ui.pipelineSec.hidden, false);
+  let found = false;
+  panel.ui.pipelineSec.walk((n) => { if (n === slot) found = true; });
+  assert.equal(found, true);
+});
+
+test('mount without pipelineSlot keeps the Pipeline section hidden', () => {
+  const root = new FakeEl('div');
+  const panel = mountDebugPanel(root, { document: fakeDoc, showWall: true });
+  assert.equal(panel.ui.pipelineSec.hidden, true);
+});
+
 console.log(`All ${passed} debug-panel tests passed.`);

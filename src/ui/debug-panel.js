@@ -40,8 +40,9 @@ export const DEBUG_PANEL_CSS = `
 .dbg-panel { display:flex; flex-direction:column; gap:6px; font-size:11px; color:#e2e8f0; font-family:ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; text-align:left; }
 .dbg-panel * { box-sizing:border-box; }
 .dbg-sec { background:rgba(15,23,42,0.88); border:1px solid rgba(148,163,184,0.22); border-radius:6px; padding:0; }
-.dbg-sec > summary { cursor:pointer; list-style:none; display:flex; align-items:center; justify-content:space-between; gap:8px; padding:6px 8px; font-size:10px; font-weight:700; letter-spacing:0.04em; text-transform:uppercase; color:#7dd3fc; user-select:none; }
+.dbg-sec > summary { cursor:pointer; list-style:none; display:flex; align-items:center; justify-content:flex-start; gap:8px; padding:6px 8px; font-size:10px; font-weight:700; letter-spacing:0.04em; text-transform:uppercase; color:#7dd3fc; user-select:none; }
 .dbg-sec > summary::-webkit-details-marker { display:none; }
+.dbg-sec > summary .dbg-v { margin-left:auto; }
 .dbg-sec > summary::before { content:'▸'; color:#64748b; width:10px; flex:0 0 auto; }
 .dbg-sec[open] > summary::before { content:'▾'; }
 .dbg-sec-body { padding:4px 8px 8px; display:flex; flex-direction:column; gap:4px; }
@@ -78,13 +79,13 @@ export const DEBUG_PANEL_CSS = `
 .dbg-wall-cell.missing { background:rgba(51,65,85,0.7); border-color:#475569; color:#94a3b8; }
 .dbg-wall-cell.conflict { background:rgba(239,68,68,0.28); border-color:#ef4444; color:#fecaca; }
 .dbg-live[hidden], .dbg-sec[hidden], .dbg-wall[hidden], .dbg-wall-cell[hidden], .dbg-flag-note[hidden], .dbg-panel button[hidden] { display:none !important; }
-.dbg-slot { margin-top:2px; }
-.dbg-host { margin-top:6px; background:rgba(9,13,20,0.92); border:1px solid rgba(56,189,248,0.45); border-radius:10px; padding:8px 10px; box-shadow:0 8px 28px rgba(0,0,0,0.55); }
+.dbg-slot { margin-top:2px; min-width:0; max-width:100%; overflow-x:hidden; }
+.dbg-host { margin-top:6px; background:rgba(9,13,20,0.92); border:1px solid rgba(56,189,248,0.45); border-radius:10px; padding:8px 10px; box-shadow:0 8px 28px rgba(0,0,0,0.55); min-width:0; max-width:100%; overflow-x:hidden; }
 .dbg-host > summary { cursor:pointer; list-style:none; display:flex; align-items:center; gap:8px; font-size:10px; font-weight:700; letter-spacing:0.04em; text-transform:uppercase; color:#7dd3fc; padding:2px 0 6px; user-select:none; }
 .dbg-host > summary::-webkit-details-marker { display:none; }
 .dbg-host > summary::before { content:'▸'; color:#64748b; width:10px; flex:0 0 auto; }
 .dbg-host[open] > summary::before { content:'▾'; }
-.dbg-host > summary + div { margin-top:4px; max-height:min(52dvh, 480px); overflow-y:auto; -webkit-overflow-scrolling:touch; }
+.dbg-host > summary + div { margin-top:4px; max-height:min(52dvh, 480px); overflow-y:auto; overflow-x:hidden; min-width:0; -webkit-overflow-scrolling:touch; }
 @media (max-width:480px) {
   .dbg-host .dbg-flag-group > summary { padding:8px 0; font-size:11px; }
   .dbg-host .dbg-flag-list { gap:0; }
@@ -366,7 +367,7 @@ export function mountDebugPanel(container, deps) {
 
   // ---- Pipeline slot (existing canvases) ----------------------------------
   ui.pipelineBody = el(doc, 'div', { className: 'dbg-sec-body dbg-slot' });
-  const pipelineSec = el(doc, 'details', { className: 'dbg-sec', open: true, hidden: !deps.pipelineSlot }, [
+  ui.pipelineSec = el(doc, 'details', { className: 'dbg-sec', open: true, hidden: !deps.pipelineSlot }, [
     el(doc, 'summary', {}, [el(doc, 'span', { text: 'Pipeline' })]),
     ui.pipelineBody,
   ]);
@@ -380,7 +381,7 @@ export function mountDebugPanel(container, deps) {
   root.appendChild(live.motion.sec);
   root.appendChild(live.perf.sec);
   root.appendChild(live.ar.sec);
-  root.appendChild(pipelineSec);
+  root.appendChild(ui.pipelineSec);
   container.appendChild(root);
 
   function renderFlags() {
@@ -558,7 +559,9 @@ export function mountDebugPanel(container, deps) {
     }
 
     const wall = snap.wall;
-    if (wall && wall.visible) {
+    if (!deps.showWall) {
+      if (!ui.wallSec.hidden) ui.wallSec.hidden = true;
+    } else if (wall && wall.visible) {
       ui.wallSec.hidden = false;
       const model = buildWallMatrixModel({
         rows: wall.rows,
@@ -604,7 +607,7 @@ export function mountDebugPanel(container, deps) {
   }
 
   function setWallVisible(on) {
-    ui.wallSec.hidden = !on;
+    ui.wallSec.hidden = !deps.showWall || !on;
   }
 
   return {

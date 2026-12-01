@@ -33,7 +33,8 @@ import {
 import { ROI_CONFIDENCE_THRESHOLD } from './worker/roi.js';
 import { isOn, setFlag, describe, toWorkerMask, resetToDefaults } from './flags.js?v=11';
 import { describeSimFlags, setSimFlag } from './sim/simflags.js';
-import { mountDebugPanel } from './ui/debug-panel.js?v=11';
+import { mountDebugPanel } from './ui/debug-panel.js?v=12';
+import { bindDebugPipeline, ensureDebugPipelineStyles, renderDebugPipeline } from './ui/debug-pipeline.js?v=12';
 import { mountTapeHelp } from './ui/tape-help.js';
 import { formatExposureLabel } from './capture/exposure.js';
 import { computeEvenCropRect, offsetDetectionByCrop, computeTallGuideCropRect, createFollowCropController } from './capture/crop.js';
@@ -131,20 +132,11 @@ const els = {
   payloadMeta: document.getElementById('payload-meta'),
   payloadHex: document.getElementById('payload-hex'),
   debugDrawer: document.getElementById('debug-drawer'),
-  dbgDims: document.getElementById('dbg-dims'),
-  dbgDsInfo: document.getElementById('dbg-ds-info'),
-  dbgClusterInfo: document.getElementById('dbg-cluster-info'),
-  dbgRunInfo: document.getElementById('dbg-run-info'),
-  dbgLumaCanvas: document.getElementById('dbg-luma'),
-  dbgTensorCanvas: document.getElementById('dbg-tensor'),
-  dbgWaveCanvas: document.getElementById('dbg-wave'),
-  dbgHexBox: document.getElementById('dbg-hex-box'),
 };
 
 const ctx = els.canvas.getContext('2d');
-const dbgLumaCtx = els.dbgLumaCanvas.getContext('2d');
-const dbgTensorCtx = els.dbgTensorCanvas.getContext('2d');
-const dbgWaveCtx = els.dbgWaveCanvas.getContext('2d');
+ensureDebugPipelineStyles(document);
+const debugPipelineView = bindDebugPipeline(document.getElementById('dbg-pipeline'));
 
 const app = {
   state: 'IDLE', // IDLE | STARTING | SCANNING | PAUSED | ERROR
@@ -1008,7 +1000,7 @@ function handleWorkerMessage(event) {
   updateTelemetryHUD(msg, now);
   drawHudOverlay(msg);
   if (app.debugOpen && msg.debug) {
-    renderDebugPipeline(msg);
+    renderDebugPipeline(debugPipelineView, msg, app.frameWidth, app.frameHeight);
   }
   if (app.debugOpen) {
     updateDebugPanelLive(msg, now);
@@ -1321,184 +1313,6 @@ function mountIndexDebugPanel() {
       redispatchStaticIfNeeded();
     },
   });
-}
-
-function renderDebugPipeline(msg) {
-  const dbg = msg.debug;
-  if (!dbg) return;
-
-  const fullW = app.frameWidth;
-  const fullH = app.frameHeight;
-  const dsScale = 1 << dbg.dsShift;
-  els.dbgDims.textContent = `${fullW}×${fullH} (÷${dsScale})`;
-  els.dbgDsInfo.textContent = `${dbg.dsW}×${dbg.dsH}`;
-  els.dbgClusterInfo.textContent = `${dbg.clusters.length} RoI`;
-  els.dbgRunInfo.textContent = `L${dbg.waveLineIdx} · ${dbg.runCount} runs`;
-
-  // 1a. Downsampled Y Luma + Cast Scanlines
-  const lumaCanvas = els.dbgLumaCanvas;
-  if (lumaCanvas.width !== dbg.dsW || lumaCanvas.height !== dbg.dsH) {
-    lumaCanvas.width = dbg.dsW;
-    lumaCanvas.height = dbg.dsH;
-  }
-  const lumaImg = dbgLumaCtx.createImageData(dbg.dsW, dbg.dsH);
-  const lumaRgba = lumaImg.data;
-  const ds = dbg.downsampled;
-  for (let i = 0, j = 0; i < ds.length; i++, j += 4) {
-    const v = ds[i];
-    lumaRgba[j] = v;
-    lumaRgba[j + 1] = v;
-    lumaRgba[j + 2] = v;
-    lumaRgba[j + 3] = 255;
-  }
-  dbgLumaCtx.putImageData(lumaImg, 0, 0);
-
-  // Overlay Stage 2 scanlines on downsampled luma
-  const invDs = 1 / dsScale;
-  for (let i = 0; i < dbg.scanlines.length; i++) {
-    const s = dbg.scanlines[i];
-    dbgLumaCtx.strokeStyle = s.active ? '#22d3ee' : 'rgba(250, 204, 21, 0.55)';
-    dbgLumaCtx.lineWidth = s.active ? 2 : 1;
-    dbgLumaCtx.beginPath();
-    dbgLumaCtx.moveTo(s.x0 * invDs, s.y0 * invDs);
-    dbgLumaCtx.lineTo(s.x1 * invDs, s.y1 * invDs);
-    dbgLumaCtx.stroke();
-  }
-
-  // 1b. Structure Tensor Coherence & Orientation Pseudo-Image + Top-K Cluster Boxes
-  const tensorCanvas = els.dbgTensorCanvas;
-  if (tensorCanvas.width !== dbg.dsW || tensorCanvas.height !== dbg.dsH) {
-    tensorCanvas.width = dbg.dsW;
-    tensorCanvas.height = dbg.dsH;
-  }
-  dbgTensorCtx.fillStyle = '#020617';
-  dbgTensorCtx.fillRect(0, 0, dbg.dsW, dbg.dsH);
-
-  const cellPx = 8; // 8x8 downsampled pixels per tensor block
-  for (let by = 0; by < dbg.gridH; by++) {
-    for (let bx = 0; bx < dbg.gridW; bx++) {
-      const idx = by * dbg.gridW + bx;
-      const coh = dbg.blockCoherence[idx];
-      if (coh <= 0.1) continue;
-
-      const active = dbg.blockState[idx] > 0;
-      const angRad = 0.5 * Math.atan2(dbg.blockDirSin2[idx], dbg.blockDirCos2[idx]);
-      let deg = (angRad * 180) / Math.PI;
-      if (deg < 0) deg += 180;
-      // Map orientation [0, 180) -> hue [180..540] (cyan=0°, lime=45°, magenta=90°, orange=135°)
-      const hue = (180 + deg * 2) % 360;
-      const light = active ? Math.min(62, 18 + coh * 45) : Math.min(26, coh * 22);
-      const sat = active ? 92 : 35;
-      dbgTensorCtx.fillStyle = `hsl(${hue.toFixed(0)}, ${sat}%, ${light.toFixed(0)}%)`;
-      dbgTensorCtx.fillRect(bx * cellPx, by * cellPx, cellPx - 1, cellPx - 1);
-    }
-  }
-
-  // Draw raw Stage 1 RoI cluster boxes subtly in amber, then decoded detections cleanly in bright green
-  const detList = Array.isArray(msg.detections) && msg.detections.length > 0 ? msg.detections : null;
-  dbgTensorCtx.font = 'bold 10px monospace';
-  const showClusterLabels = dbg.clusters.length <= 6;
-  for (let c = 0; c < dbg.clusters.length; c++) {
-    const cl = dbg.clusters[c];
-    dbgTensorCtx.strokeStyle = detList ? 'rgba(245, 158, 11, 0.5)' : (c === 0 ? '#4ade80' : '#f59e0b');
-    dbgTensorCtx.lineWidth = 1;
-    const rx = cl.x * invDs;
-    const ry = cl.y * invDs;
-    const rw = cl.w * invDs;
-    const rh = cl.h * invDs;
-    dbgTensorCtx.strokeRect(rx, ry, rw, rh);
-    if (showClusterLabels) {
-      dbgTensorCtx.fillStyle = c === 0 ? '#4ade80' : '#f59e0b';
-      dbgTensorCtx.fillText(`#${c}`, rx + 2, Math.max(10, ry + 10));
-    }
-  }
-  if (detList) {
-    dbgTensorCtx.strokeStyle = '#4ade80';
-    dbgTensorCtx.lineWidth = 2;
-    for (let d = 0; d < detList.length; d++) {
-      const det = detList[d];
-      dbgTensorCtx.strokeRect(det.roiX * invDs, det.roiY * invDs, det.roiW * invDs, det.roiH * invDs);
-    }
-    els.dbgClusterInfo.textContent = `${detList.length} hit / ${dbg.clusters.length} RoI`;
-  }
-
-  // 2–3. 1D Scanline Luma Waveform (top) + Reconstructed Bar/Space Pseudo-Barcode Strip (bottom)
-  const wCanvas = els.dbgWaveCanvas;
-  const wW = wCanvas.width;
-  const wH = wCanvas.height;
-  dbgWaveCtx.fillStyle = '#020617';
-  dbgWaveCtx.fillRect(0, 0, wW, wH);
-
-  const wave = dbg.waveLuma;
-  const waveTop = 4;
-  const waveH = 54;
-  const stripTop = 64;
-  const stripH = 24;
-
-  // Midline grid
-  dbgWaveCtx.strokeStyle = 'rgba(148, 163, 184, 0.2)';
-  dbgWaveCtx.lineWidth = 1;
-  dbgWaveCtx.beginPath();
-  dbgWaveCtx.moveTo(0, waveTop + waveH * 0.5);
-  dbgWaveCtx.lineTo(wW, waveTop + waveH * 0.5);
-  dbgWaveCtx.stroke();
-
-  if (wave.length > 1) {
-    const xScale = wW / (wave.length - 1);
-    dbgWaveCtx.strokeStyle = '#38bdf8';
-    dbgWaveCtx.lineWidth = 1.25;
-    dbgWaveCtx.beginPath();
-    for (let i = 0; i < wave.length; i++) {
-      const px = i * xScale;
-      const py = waveTop + waveH - (wave[i] / 255) * waveH;
-      if (i === 0) dbgWaveCtx.moveTo(px, py);
-      else dbgWaveCtx.lineTo(px, py);
-    }
-    dbgWaveCtx.stroke();
-
-    // Draw reconstructed binary bars/spaces directly from Stage 3 runWidthsQ8 & runIsBar
-    dbgWaveCtx.fillStyle = '#e2e8f0';
-    dbgWaveCtx.fillRect(0, stripTop, wW, stripH);
-
-    let posPx = 0;
-    const scaleRun = wW / wave.length;
-    for (let r = 0; r < dbg.runCount; r++) {
-      const runPx = dbg.runWidthsQ8[r] / 256;
-      const x0 = posPx * scaleRun;
-      const rw = Math.max(0.75, runPx * scaleRun);
-      if (dbg.runIsBar[r] === 1) {
-        dbgWaveCtx.fillStyle = '#090d14';
-        dbgWaveCtx.fillRect(x0, stripTop, rw, stripH);
-      }
-      // Subtle edge transition tick above strip
-      dbgWaveCtx.fillStyle = dbg.runIsBar[r] === 1 ? '#22c55e' : '#f43f5e';
-      dbgWaveCtx.fillRect(x0, stripTop - 4, 1, 4);
-      posPx += runPx;
-    }
-  }
-
-  // 4–5. Hex & Code 128 Symbol Breakdown (supports both single and multi-barcode arrays)
-  if (detList && detList.length > 1) {
-    let html = `<div style="color:#4ade80;font-weight:700;margin-bottom:3px;">${detList.length} CODE 128 DECODED (wave shows #1: ${escapeHtml(detList[0].payload)})</div>`;
-    html += `<div style="color:#facc15;margin-bottom:4px;">#1 SYMS: ${escapeHtml(detList[0].symbolsHex || '')}</div>`;
-    for (let i = 0; i < detList.length; i++) {
-      const d = detList[i];
-      html += `<div><span style="color:#4ade80;">#${i + 1} ${escapeHtml(d.payload)}</span> <span style="color:#7dd3fc;">[${escapeHtml(d.payloadHex || '')}]</span></div>`;
-    }
-    els.dbgHexBox.innerHTML = html;
-  } else if (msg.detected === 1 && msg.payload) {
-    els.dbgHexBox.innerHTML =
-      `<div style="color:#4ade80;font-weight:700;">ASCII: ${escapeHtml(msg.payload)}</div>` +
-      `<div style="color:#7dd3fc;">HEX  : ${escapeHtml(msg.payloadHex || '')}</div>` +
-      `<div style="color:#facc15;">SYMS : ${escapeHtml(msg.symbolsHex || '')}</div>`;
-  } else {
-    els.dbgHexBox.textContent =
-      `No Code 128 lock (RoI conf=${(msg.roiConfidence || 0).toFixed(2)}, θ=${(msg.thetaDeg || 0).toFixed(1)}°, runs=${dbg.runCount})`;
-  }
-}
-
-function escapeHtml(s) {
-  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
 function drawHudOverlay(msg) {
