@@ -35,16 +35,17 @@ function test(name, fn) {
 
 console.log('Running R1 barBloom unit tests...');
 
-test('barBloom flag: default off, bit 26, registered in FLAG_DEFS, unique worker bit', () => {
+test('barBloom flag: default on, bit 26, registered in FLAG_DEFS, unique worker bit', () => {
   const def = FLAG_DEFS.find((d) => d.name === 'barBloom');
   assert.ok(def, 'barBloom registered in FLAG_DEFS');
-  assert.equal(def.default, false);
+  assert.equal(def.default, true);
   assert.equal(def.item, 'R1');
   assert.equal(def.group, 'decode');
   assert.equal(FLAG_BAR_BLOOM, 1 << 26);
   assert.equal(WORKER_FLAG_BITS.barBloom, FLAG_BAR_BLOOM);
-  assert.equal(flagsToWorkerMask(resolveFlags({ search: '', stored: null })) & FLAG_BAR_BLOOM, 0);
-  assert.equal(flagsToWorkerMask(resolveFlags({ search: '?flags=barBloom', stored: null })) & FLAG_BAR_BLOOM, FLAG_BAR_BLOOM);
+  assert.equal(flagsToWorkerMask(resolveFlags({ search: '', stored: null })) & FLAG_BAR_BLOOM, FLAG_BAR_BLOOM);
+  assert.equal(flagsToWorkerMask(resolveFlags({ search: '?flags=-barBloom', stored: null })) & FLAG_BAR_BLOOM, 0);
+  assert.equal(flagsToWorkerMask(resolveFlags({ search: '?flags=none', stored: null })) & FLAG_BAR_BLOOM, 0);
   const bits = Object.values(WORKER_FLAG_BITS);
   assert.equal(new Set(bits).size, bits.length, 'worker flag bits are unique');
 });

@@ -2,8 +2,11 @@
  * GR1 — Central Feature-Flag Registry & Worker Bitmask Plumbing.
  *
  * Resolution priority: defaults < localStorage['dbc.flags'] < URL ?flags=...
- * Defaults are all false except `overlayAlign` and `decodeAnchor` (on), so the live
- * green box lines up on ladder labels. An explicit `?flags=foo,bar` list is additive:
+ * Defaults are all false except `overlayAlign`, `decodeAnchor`, `barBloom`,
+ * `predictRoi` and `latticePredict` (on). `requirePrefixStrict` stays off
+ * globally (it would reject non-tsX payloads on the main scanner and in the
+ * harness); array.html turns it on in-memory as a page-local default.
+ * An explicit `?flags=foo,bar` list is additive:
  * it enables the named flags and leaves default-on flags on. To turn one off, use
  * `?flags=-decodeAnchor` or `?flags=none` (forces every flag off, including defaults).
  * Supports:
@@ -50,7 +53,7 @@ export const FLAG_DEFS = Object.freeze([
   { name: 'extraLines',          bit: WORKER_FLAG_BITS.extraLines,           default: false, item: 'W2',   group: 'decode',  warn: true, desc: 'Use 13 scanlines instead of 11 on ROI path' },
   { name: 'cribMatch',           bit: WORKER_FLAG_BITS.cribMatch,            default: false, item: 'W3',   group: 'decode',  desc: 'Match tsX Code 128B prefix crib for scale and alignment' },
   { name: 'requirePrefix',       bit: WORKER_FLAG_BITS.requirePrefix,        default: false, item: 'W4',   group: 'decode',  desc: 'Prefix bonus with mandatory plain-decode fallback' },
-  { name: 'requirePrefixStrict', bit: WORKER_FLAG_BITS.requirePrefixStrict,  default: false, exclusive: true, item: 'W4', group: 'decode', warn: true, desc: 'Strict tsX prefix gate (FC array page only)' },
+  { name: 'requirePrefixStrict', bit: WORKER_FLAG_BITS.requirePrefixStrict,  default: false, exclusive: true, item: 'W4', group: 'decode', warn: true, desc: 'Strict tsX prefix gate (off globally; array.html enables it in-memory as a page-local default)' },
   { name: 'prefixStack',         bit: WORKER_FLAG_BITS.prefixStack,          default: false, item: 'W5',   group: 'decode',  desc: 'Prefix-aligned scanline profile stacking' },
   { name: 'illumNorm',           bit: WORKER_FLAG_BITS.illumNorm,            default: false, item: 'W6',   group: 'decode',  desc: 'Per-scanline running-mean illumination normalisation' },
   { name: 'subpixEdges',         bit: WORKER_FLAG_BITS.subpixEdges,          default: false, item: 'W7',   group: 'decode',  desc: 'Sub-pixel mid-crossing edge default at low px/module' },
@@ -108,18 +111,18 @@ export const FLAG_DEFS = Object.freeze([
 
   // Speed Plan v3 (1.0 s North Star: motion prediction, range mode, yield, bottom row & candidates)
   { name: 'flowTensorTiles',     bit: WORKER_FLAG_BITS.flowTensorTiles,      default: false, item: 'P4',   group: 'motion',  desc: 'Tensor-placed 24px optical flow tiles with 3x3 fallback' },
-  { name: 'predictRoi',          bit: WORKER_FLAG_BITS.predictRoi,           default: false, item: 'P11',  group: 'perf',    desc: 'Decode predicted RoI rects before general Top-K sweep' },
+  { name: 'predictRoi',          bit: WORKER_FLAG_BITS.predictRoi,           default: true,  item: 'P11',  group: 'perf',    desc: 'Decode predicted RoI rects before general Top-K sweep' },
   { name: 'skipLocked',          bit: WORKER_FLAG_BITS.skipLocked,           default: false, item: 'P13',  group: 'perf',    desc: 'Skip Top-K clusters matching already-locked cells (with periodic re-check)' },
   { name: 'earlyReject',         bit: WORKER_FLAG_BITS.earlyReject,          default: false, item: 'P8',   group: 'perf',    desc: 'Early reject false clusters (aspect, edge density, quiet zones)' },
   { name: 'roiRank',             bit: WORKER_FLAG_BITS.roiRank,              default: false, item: 'P9',   group: 'perf',    desc: 'Rank RoI clusters by contrast x sharpness; decode at most 8 per frame' },
   { name: 'tiltScale',           bit: WORKER_FLAG_BITS.tiltScale,            default: false, item: 'P16',  group: 'decode',  desc: 'Scale expected module width & scanline step by cos(pitch) for bottom row' },
-  { name: 'barBloom',            bit: WORKER_FLAG_BITS.barBloom,             default: false, item: 'R1',   group: 'decode',  desc: 'Retry mid-crossing at 5/8 and 11/16 when the 50% mid misses shallow 1-module bars (thermal print gain / blur)' },
+  { name: 'barBloom',            bit: WORKER_FLAG_BITS.barBloom,             default: true,  item: 'R1',   group: 'decode',  desc: 'Retry mid-crossing at 5/8 and 11/16 when the 50% mid misses shallow 1-module bars (thermal print gain / blur)' },
   { name: 'flowSeed',            bit: null,                                  default: false, item: 'P3',   group: 'motion',  desc: 'Gyro/velocity flow seed and tilt-vs-translation split' },
   { name: 'sweepCapture',        bit: null,                                  default: false, item: 'P6',   group: 'camera',  reload: true,  desc: '30 fps short-shutter sweep capture profile with EV & auto-torch hints' },
   { name: 'fastPoll',            bit: null,                                  default: false, item: 'P7',   group: 'perf',    reload: true,  desc: 'Worker warmup, queued capture & flow-only dispatch on blur skips' },
   { name: 'rangeMode',           bit: null,                                  default: false, item: 'P10',  group: 'motion',  desc: '[not implemented: no effect] Stand-back vs close mode from cluster standoff estimate with hysteresis' },
   { name: 'predictGuard',        bit: null,                                  default: false, item: 'P12',  group: 'motion',  desc: '[not wired on any page yet: no effect] Hit/miss & clamped-seed guard dropping stale RoI predictions' },
-  { name: 'latticePredict',      bit: null,                                  default: false, item: 'P14',  group: 'array',   desc: 'Fit 4x4 homography from >= 3 locks to predict remaining unread cells' },
+  { name: 'latticePredict',      bit: null,                                  default: true,  item: 'P14',  group: 'array',   desc: 'Fit 4x4 homography from >= 3 locks to predict remaining unread cells' },
   { name: 'overlayPredict',      bit: null,                                  default: false, item: 'P15',  group: 'overlay', desc: 'Motion-compensated live detection boxes & purple bars' },
   { name: 'bottomRowPass',       bit: null,                                  default: false, item: 'P17',  group: 'array',   desc: '[not implemented: no effect] Bottom-row dedicated pass searching lower 4 nodes at steep downward pitch' },
   { name: 'candidateLock',       bit: null,                                  default: false, item: 'P18',  group: 'array',   desc: '[engine only: no page consumer or candidate list yet] PeerScanner candidate partial-read lock with multi-read verification' },
@@ -291,6 +294,29 @@ export function setFlag(name, value, persist = true) {
 
 export function toWorkerMask() {
   return flagsToWorkerMask(activeFlags);
+}
+
+/**
+ * Enable named flags in-memory only when they were not set by the URL or
+ * localStorage. Never writes storage, so a page-local default (e.g.
+ * requirePrefixStrict on array.html) cannot leak to index.html.
+ *
+ * @param {string[]} names
+ * @param {{ search?: string, stored?: Record<string, boolean> | null }} [opts]
+ */
+export function applyTransientDefaults(names, opts = {}) {
+  const search = opts.search != null
+    ? opts.search
+    : (typeof location !== 'undefined' ? location.search : '');
+  const stored = opts.stored !== undefined ? opts.stored : readStoredBrowserFlags();
+  const list = Array.isArray(names) ? names : [];
+  for (let i = 0; i < list.length; i++) {
+    const name = list[i];
+    if (!FLAG_MAP.has(name)) continue;
+    if (flagOverrideSource(name, { search, stored }) === 'default') {
+      setFlag(name, true, false);
+    }
+  }
 }
 
 function describeOne(def, search, stored) {

@@ -15,6 +15,8 @@ import {
   isOn,
   toWorkerMask,
   describe,
+  applyTransientDefaults,
+  refreshFlags,
 } from '../src/flags.js';
 import * as flagBits from '../src/worker/flagbits.js';
 import {
@@ -39,9 +41,12 @@ function test(name, fn) {
 
 console.log('Running GR1 feature-flag unit tests...');
 
-const DEFAULT_ON = new Set(['decodeAnchor', 'overlayAlign']);
+const DEFAULT_ON = new Set(['decodeAnchor', 'overlayAlign', 'barBloom', 'predictRoi', 'latticePredict']);
+const DEFAULT_WORKER_MASK = (
+  WORKER_FLAG_BITS.decodeAnchor | WORKER_FLAG_BITS.barBloom | WORKER_FLAG_BITS.predictRoi
+);
 
-test('Declared flags default off except overlayAlign and decodeAnchor; default worker mask is decodeAnchor only', () => {
+test('Declared flags default off except overlayAlign, decodeAnchor, barBloom, predictRoi and latticePredict', () => {
   assert.ok(FLAG_DEFS.length >= 38, `expected >= 38 flags, got ${FLAG_DEFS.length}`);
   const resolved = resolveFlags({});
   for (const def of FLAG_DEFS) {
@@ -51,9 +56,13 @@ test('Declared flags default off except overlayAlign and decodeAnchor; default w
   }
   assert.equal(isOn('decodeAnchor'), true);
   assert.equal(isOn('overlayAlign'), true);
+  assert.equal(isOn('barBloom'), true);
+  assert.equal(isOn('predictRoi'), true);
+  assert.equal(isOn('latticePredict'), true);
+  assert.equal(isOn('requirePrefixStrict'), false);
   assert.equal(isOn('vertFallback'), false);
-  assert.equal(flagsToWorkerMask(resolved), WORKER_FLAG_BITS.decodeAnchor);
-  assert.equal(toWorkerMask(), WORKER_FLAG_BITS.decodeAnchor);
+  assert.equal(flagsToWorkerMask(resolved), DEFAULT_WORKER_MASK);
+  assert.equal(toWorkerMask(), DEFAULT_WORKER_MASK);
 });
 
 test('?flags=none forces default-on flags off; an explicit list is additive; -name disables one', () => {
@@ -68,13 +77,21 @@ test('?flags=none forces default-on flags off; an explicit list is additive; -na
   assert.equal(listed.cribMatch, true);
   assert.equal(listed.overlayAlign, true, 'default-on overlayAlign stays on under an explicit list');
   assert.equal(listed.decodeAnchor, true, 'default-on decodeAnchor stays on under an explicit list');
+  assert.equal(listed.barBloom, true, 'default-on barBloom stays on under an explicit list');
+  assert.equal(listed.predictRoi, true);
+  assert.equal(listed.latticePredict, true);
   assert.equal(listed.vertFallback, false);
-  assert.equal(flagsToWorkerMask(listed), WORKER_FLAG_BITS.decodeAnchor | WORKER_FLAG_BITS.cribMatch);
+  assert.equal(listed.requirePrefixStrict, false);
+  assert.equal(flagsToWorkerMask(listed), DEFAULT_WORKER_MASK | WORKER_FLAG_BITS.cribMatch);
 
   const minus = resolveFlags({ search: '?flags=-decodeAnchor,-overlayAlign', stored: null });
   assert.equal(minus.decodeAnchor, false);
   assert.equal(minus.overlayAlign, false);
-  assert.equal(flagsToWorkerMask(minus), 0);
+  assert.equal(minus.barBloom, true, 'unmentioned default-on flags stay on');
+  assert.equal(flagsToWorkerMask(minus), WORKER_FLAG_BITS.barBloom | WORKER_FLAG_BITS.predictRoi);
+
+  const minusAll = resolveFlags({ search: '?flags=-decodeAnchor,-overlayAlign,-barBloom,-predictRoi,-latticePredict', stored: null });
+  assert.equal(flagsToWorkerMask(minusAll), 0);
 });
 
 test('URL ?flags= overrides localStorage and maps worker flags to exact bitmask', () => {
@@ -89,7 +106,7 @@ test('URL ?flags= overrides localStorage and maps worker flags to exact bitmask'
   assert.equal(resolved.verticalMode, true);
   assert.equal(resolved.cribMatch, false);
 
-  const expectedMask = WORKER_FLAG_BITS.vertFallback | WORKER_FLAG_BITS.verticalMode | WORKER_FLAG_BITS.decodeAnchor;
+  const expectedMask = WORKER_FLAG_BITS.vertFallback | WORKER_FLAG_BITS.verticalMode | DEFAULT_WORKER_MASK;
   assert.equal(flagsToWorkerMask(resolved), expectedMask);
 });
 
@@ -117,6 +134,24 @@ test('?flags=none overrides stored flags, ?flags=all excludes exclusive requireP
   const tape = resolveFlags({ search: '?tape=1' });
   assert.equal(tape.tapeRecord, true);
   assert.equal(tape.vertFallback, false);
+});
+
+test('applyTransientDefaults turns requirePrefixStrict on only when URL/storage left it at default', () => {
+  assert.equal(resolveFlags({}).requirePrefixStrict, false, 'global default stays off');
+
+  applyTransientDefaults(['requirePrefixStrict'], { search: '', stored: null });
+  assert.equal(isOn('requirePrefixStrict'), true);
+  refreshFlags();
+  assert.equal(isOn('requirePrefixStrict'), false, 'in-memory page default is not persisted');
+
+  applyTransientDefaults(['requirePrefixStrict'], { search: '?flags=-requirePrefixStrict', stored: null });
+  assert.equal(isOn('requirePrefixStrict'), false);
+  applyTransientDefaults(['requirePrefixStrict'], { search: '?flags=none', stored: null });
+  assert.equal(isOn('requirePrefixStrict'), false);
+
+  applyTransientDefaults(['requirePrefixStrict'], { search: '', stored: { requirePrefixStrict: false } });
+  assert.equal(isOn('requirePrefixStrict'), false, 'stored off wins over the page default');
+  refreshFlags();
 });
 
 test('H1 ?flags=all decodes 14/14 positive harness fixtures with 0 false positives', () => {

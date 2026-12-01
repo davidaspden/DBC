@@ -1,7 +1,7 @@
 import { startCamera, stopCamera, setTorch, listVideoDevices, getExposureInfo, setExposure, pickBackCameras, resPresetSize, cycleResPreset, formatGrantedRes, DEFAULT_RES_PRESET } from '../camera.js?v=9';
-import { isOn, setFlag, describe, toWorkerMask, WORKER_FLAG_BITS, resetToDefaults } from '../flags.js?v=8';
+import { isOn, setFlag, describe, toWorkerMask, WORKER_FLAG_BITS, resetToDefaults, applyTransientDefaults } from '../flags.js?v=11';
 import { describeSimFlags, setSimFlag } from '../sim/simflags.js?v=8';
-import { mountDebugPanel } from '../ui/debug-panel.js?v=8';
+import { mountDebugPanel } from '../ui/debug-panel.js?v=11';
 import { mountTapeHelp } from '../ui/tape-help.js';
 import { createOrientationTracker, extractPanTiltRollDeg } from './orient.js?v=6';
 import { createPanArrayMapper } from './pan-mapper.js?v=6';
@@ -231,7 +231,14 @@ if (flagGravityZero && typeof screen !== 'undefined' && screen.orientation) {
   });
 }
 
+// requirePrefixStrict stays off globally (index.html / harness must still read non-tsX
+// payloads). On this FC tote page only, turn it on in-memory when the URL and
+// localStorage have not set it, so pallet-sticker FPs are gated without leaking to
+// the main scanner. ?flags=-requirePrefixStrict and ?flags=none still win.
+applyTransientDefaults(['requirePrefixStrict']);
+
 const worker = new Worker(new URL('../worker/scanner.worker.js', import.meta.url), { type: 'module' });
+
 
 // Runtime state
 const app = {
@@ -1869,6 +1876,7 @@ if (debugPanelRoot) {
       }
     },
     onReset() {
+      applyTransientDefaults(['requirePrefixStrict']);
       for (const f of describe()) applyArrayFlagLive(f.name, f.enabled);
       showToast('Flags reset to defaults. Reload if a reload-marked flag changed.');
     },

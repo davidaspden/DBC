@@ -15,7 +15,11 @@ import {
   FLAG_CRIB_MATCH,
   FLAG_REQUIRE_PREFIX_STRICT,
   FLAG_DECODE_ANCHOR,
+  FLAG_BAR_BLOOM,
+  FLAG_PREDICT_ROI,
 } from '../src/worker/flagbits.js';
+
+const DEFAULT_WORKER_MASK = FLAG_DECODE_ANCHOR | FLAG_BAR_BLOOM | FLAG_PREDICT_ROI;
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const html = readFileSync(join(ROOT, 'sim.html'), 'utf8').replace(/\r\n/g, '\n');
@@ -84,14 +88,14 @@ test('HUD shows the active flag list and mask', () => {
   assert.match(script, /refreshFlagsHud\(\)/);
 });
 
-test('default (no ?flags=) includes decodeAnchor; ?flags=none forces mask 0', () => {
-  assert.equal(flagsToWorkerMask(resolveFlags({ search: '' })), FLAG_DECODE_ANCHOR);
+test('default (no ?flags=) includes decodeAnchor, barBloom and predictRoi; ?flags=none forces mask 0', () => {
+  assert.equal(flagsToWorkerMask(resolveFlags({ search: '' })), DEFAULT_WORKER_MASK);
   assert.equal(flagsToWorkerMask(resolveFlags({ search: '?flags=none' })), 0);
 });
 
-test('?flags=vertFallback,cribMatch is additive and keeps default-on decodeAnchor', () => {
+test('?flags=vertFallback,cribMatch is additive and keeps default-on decodeAnchor, barBloom and predictRoi', () => {
   const mask = flagsToWorkerMask(resolveFlags({ search: '?flags=vertFallback,cribMatch' }));
-  assert.equal(mask, FLAG_VERT_FALLBACK | FLAG_CRIB_MATCH | FLAG_DECODE_ANCHOR);
+  assert.equal(mask, FLAG_VERT_FALLBACK | FLAG_CRIB_MATCH | DEFAULT_WORKER_MASK);
 });
 
 test('?flags=all excludes requirePrefixStrict (H1), allStrict includes it', () => {
