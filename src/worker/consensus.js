@@ -35,6 +35,7 @@ import {
   FLAG_MODULE_EST,
   FLAG_BLUR_EDGES,
   FLAG_MATCH_FILTER,
+  FLAG_BAR_BLOOM,
 } from './flagbits.js';
 import {
   MAX_SCANLINES,
@@ -630,6 +631,18 @@ function hasTsXPrefixBytes(bytes, offset, len) {
 /**
  * Runs Stages 2–5 with zero heap allocations and zero float-boxing.
  */
+
+/**
+ * R1 (`barBloom`): Retry mid-crossing at 5/8 then 11/16 when the default 50% mid
+ * missed a shallow 1-module bar. Reuses `scanState` run buffers (zero alloc).
+ * @returns {number} Run count written into `scanState` (0 if the scanline is too short).
+ */
+function extractBarBloomRuns(lumaBank, lumaOffset, len, scanState, pass) {
+  const midNum = pass === 0 ? 5 : 11;
+  const midDen = pass === 0 ? 8 : 16;
+  return extractRunsLocalMidCrossing(lumaBank, lumaOffset, len, scanState, 20, midNum, midDen);
+}
+
 export function runScanlineConsensus(luma, width, height, hasRoi, scanState, cState, result) {
   cState.slotCount = 0;
   cState.softCount = 0;
@@ -719,6 +732,18 @@ export function runScanlineConsensus(luma, width, height, hasRoi, scanState, cSt
         if (useMatchFilter) c128.mfRunOriginQ8 = scanState.runOriginQ8;
         const status2 = decodeCode128FromRuns(scanState.runWidthsQ8, scanState.runIsBar, runCount2, c128);
         if (status2 > status) status = status2;
+      }
+    }
+
+    // R1 (`barBloom`): raised mid-level retry when 50% mid-crossing (and deriv) missed.
+    if ((flags & FLAG_BAR_BLOOM) !== 0 && status < 2) {
+      for (let pass = 0; pass < 2 && status < 2; pass++) {
+        const rcBloom = extractBarBloomRuns(lumaBank, lumaOffset, len, scanState, pass);
+        if (rcBloom >= 25) {
+          if (useMatchFilter) c128.mfRunOriginQ8 = scanState.runOriginQ8;
+          const statusB = decodeCode128FromRuns(scanState.runWidthsQ8, scanState.runIsBar, rcBloom, c128);
+          if (statusB > status) status = statusB;
+        }
       }
     }
 
@@ -996,8 +1021,25 @@ export function runScanlineConsensusMulti(luma, width, height, hasRoi, scanState
       }
     }
 
+    // R1 (`barBloom`): raised mid-level retry when 50% mid-crossing (and deriv) missed.
+    let hitsBloom = 0;
+    if ((flags & FLAG_BAR_BLOOM) !== 0 && hits1 === 0 && hits2 === 0) {
+      for (let pass = 0; pass < 2 && hitsBloom === 0; pass++) {
+        const rcBloom = extractBarBloomRuns(lumaBank, lumaOffset, len, scanState, pass);
+        if (rcBloom >= 25) {
+          if (useMatchFilter) c128.mfRunOriginQ8 = scanState.runOriginQ8;
+          hitsBloom = decodeAllCode128FromRuns(scanState.runWidthsQ8, scanState.runIsBar, rcBloom, c128);
+          captureMultiPartial(cState, hitsBloom);
+          for (let h = 0; h < hitsBloom; h++) {
+            if (useStrictPrefix && !hasTsXPrefixBytes(c128.hitPayloads, Math.imul(h, MAX_CODE128_PAYLOAD), c128.hitPayloadLens[h])) continue;
+            recordMultiLineHit(cState, scanState, i, h);
+          }
+        }
+      }
+    }
+
     // BL2 (`blurEdges`): Fallback-only LoG + proximity fusion when primary + secondary miss
-    if (useBlurEdges && hits1 === 0 && hits2 === 0) {
+    if (useBlurEdges && hits1 === 0 && hits2 === 0 && hitsBloom === 0) {
       scanState.blurFallbackTriggered = (scanState.blurFallbackTriggered + 1) | 0;
       let rcBlur = extractRunsBlurResilient(lumaBank, lumaOffset, len, scanState, 1, 0);
       let hits3 = 0;

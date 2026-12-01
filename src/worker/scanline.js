@@ -927,12 +927,14 @@ export function extractRunsFromScanline(lumaBuf, offset, len, state, relThreshQ8
  *
  * @returns {number} Number of bar/space runs extracted (`state.runCount`)
  */
-export function extractRunsLocalMidCrossing(lumaBuf, offset, len, state, minContrast = 24) {
+export function extractRunsLocalMidCrossing(lumaBuf, offset, len, state, minContrast = 24, midNum = 1, midDen = 2) {
   const n = len | 0;
   if (n < 16) {
     state.runCount = 0;
     return 0;
   }
+  const midN = (midNum | 0) > 0 ? (midNum | 0) : 1;
+  const midD = (midDen | 0) > 0 ? (midDen | 0) : 2;
 
   const localMax = state.deriv;    // reuse pre-allocated Int16Array
   const localMin = state.absDeriv; // reuse pre-allocated Int16Array
@@ -975,10 +977,14 @@ export function extractRunsLocalMidCrossing(lumaBuf, offset, len, state, minCont
     if (bLo < localMin[i]) localMin[i] = bLo;
   }
 
-  // Pass 3: Sub-pixel Q8 linear zero-crossing of diff[i] = 2*s[i] - (localMax[i] + localMin[i])
+  // Pass 3: Sub-pixel Q8 linear zero-crossing of
+  //   diff[i] = midD * (s[i] - lo) - midN * (hi - lo)
+  // Default midN/midD = 1/2 is algebraically identical to 2*s - (hi+lo).
+  // R1 (`barBloom`) retries use 5/8 and 11/16 so a shallow 1-module bar that
+  // never reaches the 50% mid (print gain / blur) still crosses.
   state.runOriginQ8 = 0; // mid-crossing runs tile the scanline from sample 0
   const minC = minContrast | 0;
-  let prevDiff = ((lumaBuf[base] << 1) - (localMax[0] + localMin[0])) | 0;
+  let prevDiff = (((lumaBuf[base] - localMin[0]) * midD) - (midN * (localMax[0] - localMin[0]))) | 0;
   let curBar = prevDiff < 0 ? 1 : 0;
   let lastEdgeQ8 = 0;
   let rc = 0;
@@ -986,7 +992,7 @@ export function extractRunsLocalMidCrossing(lumaBuf, offset, len, state, minCont
   for (let i = 1; i < n; i++) {
     const hi = localMax[i];
     const lo = localMin[i];
-    const diff = ((lumaBuf[(base + i) | 0] << 1) - (hi + lo)) | 0;
+    const diff = (((lumaBuf[(base + i) | 0] - lo) * midD) - (midN * (hi - lo))) | 0;
 
     if (((hi - lo) | 0) >= minC) {
       const nextBar = diff < 0 ? 1 : 0;

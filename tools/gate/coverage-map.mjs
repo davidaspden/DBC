@@ -468,6 +468,13 @@ export const PRODUCT_FLAG_COVERAGE = Object.freeze({
     planned: 'P16',
     reason: 'Exercised by SimGate W-all worker flag set; dedicated P16 tilt-scale bottom-row test added in Wave 4.',
   },
+  barBloom: {
+    registry: 'product',
+    scenarios: [],
+    tests: [{ file: 'tests/bar-bloom.test.js' }, { file: 'tests/flags.test.js' }],
+    planned: 'R1',
+    reason: 'Shallow 1-module bar mid-level retry for real FC print-gain / blur; dedicated R1 unit test plus flags registry coverage.',
+  },
   flowSeed: {
     registry: 'product',
     scenarios: [],
