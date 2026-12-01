@@ -187,6 +187,91 @@
     }
     #btn-fullbleed-exit { display: none; }
 
+    /* Compact 4x4 wall-grid + FOV HUD over the live camera (and desktop sim drag view).
+       Bottom-right so it stays off the centre aim zone and the top status banner. */
+    .array-pip {
+      position: absolute;
+      right: 8px;
+      bottom: 8px;
+      z-index: 5;
+      width: 148px;
+      padding: 5px 6px 6px;
+      border-radius: 10px;
+      background: rgba(9, 13, 20, 0.86);
+      border: 1px solid rgba(226, 232, 240, 0.32);
+      box-shadow: 0 6px 18px rgba(0, 0, 0, 0.5);
+      backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
+      color: #f8fafc;
+      pointer-events: auto;
+      user-select: none;
+      touch-action: manipulation;
+    }
+    .array-pip-head {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-height: 22px;
+    }
+    #pip-count {
+      font-size: 12px;
+      font-weight: 800;
+      color: #7dd3fc;
+      letter-spacing: 0.02em;
+    }
+    #pip-count.good { color: #4ade80; }
+    #pip-count.warn { color: #fbbf24; }
+    #pip-res {
+      margin-left: auto;
+      font-size: 9px;
+      font-weight: 700;
+      color: #cbd5e1;
+      white-space: nowrap;
+    }
+    #btn-pip-toggle {
+      flex: 0 0 auto;
+      width: 28px;
+      min-width: 28px;
+      min-height: 28px;
+      height: 28px;
+      padding: 0;
+      border-radius: 6px;
+      font-size: 13px;
+      font-weight: 800;
+      line-height: 1;
+      background: rgba(30, 41, 59, 0.95);
+    }
+    #pip-canvas {
+      display: block;
+      width: 100%;
+      height: auto;
+      aspect-ratio: 14 / 13;
+      margin-top: 4px;
+      border-radius: 6px;
+      background: #020617;
+      pointer-events: none;
+    }
+    #pip-aim {
+      margin-top: 3px;
+      font-size: 9px;
+      font-weight: 700;
+      color: #e2e8f0;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .array-pip.collapsed {
+      width: auto;
+      max-width: 70%;
+    }
+    .array-pip.collapsed #pip-canvas,
+    .array-pip.collapsed #pip-aim { display: none; }
+    /* Full-bleed already puts #array-canvas in a corner PiP — hide this compact HUD then. */
+    body.full-bleed .array-pip { display: none; }
+    @media (max-width: 400px) {
+      .array-pip { width: 136px; right: 6px; bottom: 6px; }
+    }
+
     /* Telemetry Strip */
     .metrics {
       display: grid;
@@ -403,6 +488,15 @@
           <span id="hud-fps" class="mono">0 fps</span>
         </div>
       </div>
+      <aside id="array-pip" class="array-pip" aria-label="Wall grid overlay">
+        <div class="array-pip-head">
+          <span id="pip-count" class="mono">0/16</span>
+          <span id="pip-res" class="mono">1080p</span>
+          <button id="btn-pip-toggle" type="button" aria-expanded="true" title="Collapse wall grid">▾</button>
+        </div>
+        <canvas id="pip-canvas" width="148" height="137" aria-hidden="true"></canvas>
+        <div id="pip-aim" class="mono">Aim: --</div>
+      </aside>
     </section>
 
     <section class="metrics mono" aria-label="Array Scan Telemetry">
@@ -554,6 +648,6 @@
     </section>
   </main>
 
-  <script type="module" src="./src/array/app.js?v=9"></script>
+  <script type="module" src="./src/array/app.js?v=10"></script>
 </body>
 </html>

@@ -44,6 +44,13 @@ const statusDot = document.getElementById('status-dot');
 const statusText = document.getElementById('status-text');
 const hudFps = document.getElementById('hud-fps');
 const hudStream = document.getElementById('hud-stream');
+const arrayPip = document.getElementById('array-pip');
+const pipCanvas = document.getElementById('pip-canvas');
+const pipCtx = pipCanvas ? pipCanvas.getContext('2d') : null;
+const pipCount = document.getElementById('pip-count');
+const pipRes = document.getElementById('pip-res');
+const pipAim = document.getElementById('pip-aim');
+const btnPipToggle = document.getElementById('btn-pip-toggle');
 
 const mCells = document.getElementById('m-cells');
 const mAngles = document.getElementById('m-angles');
@@ -304,14 +311,14 @@ function showToast(msg) {
 }
 
 function updateStreamHud(width, height) {
-  if (!hudStream) return;
-  const w = (width | 0) || (app.frameW | 0);
-  const h = (height | 0) || (app.frameH | 0);
-  if (w > 0 && h > 0) {
-    hudStream.textContent = formatGrantedRes(w, h, app.targetRes);
-  } else {
-    hudStream.textContent = app.targetRes || DEFAULT_RES_PRESET;
-  }
+  const w = width | 0;
+  const h = height | 0;
+  const hasSize = w > 0 && h > 0;
+  // Before the camera starts, show only the requested preset — do not echo the
+  // unused default frameW/frameH (1280x720) as if it were the live stream.
+  const preset = app.targetRes || DEFAULT_RES_PRESET;
+  if (hudStream) hudStream.textContent = hasSize ? formatGrantedRes(w, h) : preset;
+  if (pipRes) pipRes.textContent = hasSize ? formatGrantedRes(w, h) : preset;
 }
 
 function ensureBuffers(w, h) {
@@ -388,6 +395,11 @@ function updateSummaryUi() {
   mCells.textContent = `${s.readCount} / ${s.total}`;
   mCells.className = `metric-val ${s.complete ? 'good' : (s.conflictCount > 0 || s.missingCount > 0 ? 'warn' : 'accent')}`;
   btnCopyCsv.disabled = s.readCount === 0 && s.conflictCount === 0;
+  if (pipCount) {
+    pipCount.textContent = `${s.readCount}/${s.total}`;
+    pipCount.classList.toggle('good', s.complete);
+    pipCount.classList.toggle('warn', !s.complete && (s.conflictCount > 0 || s.missingCount > 0));
+  }
 
   const unp = m.getUnplaced();
   if (unp.length > 0) {
@@ -786,37 +798,26 @@ function drawCameraHud(footprint, status) {
 }
 
 // Draw interactive Array Wall canvas with live projected camera FOV quad & aim reticle
-function drawArrayCanvas(footprint) {
-  let cw;
-  let ch;
-  if (flagOverlayAlign) {
-    const sz = syncOverlayCanvasSize(arrayCanvas, arrayCanvas);
-    if (!sz.ok) return;
-    arrayCtx.setTransform(sz.dpr, 0, 0, sz.dpr, 0, 0);
-    cw = sz.cssW;
-    ch = sz.cssH;
-    arrayCtx.clearRect(0, 0, cw, ch);
-  } else {
-    arrayCtx.setTransform(1, 0, 0, 1, 0, 0);
-    cw = arrayCanvas.width;
-    ch = arrayCanvas.height;
-    arrayCtx.clearRect(0, 0, cw, ch);
-  }
-
+// Draw the 4x4 wall (cell state, optional labels, live FOV quad & aim reticle)
+// onto either the full array canvas or the compact camera-corner HUD.
+function drawWallGrid(ctx, cw, ch, footprint, compact) {
   const cols = mapper.cfg.cols;
   const rows = mapper.cfg.rows;
   const wallW = cols * mapper.cfg.pitchXIn;
   const wallH = rows * mapper.cfg.pitchYIn;
-  const pad = Math.min(26, Math.round(Math.min(cw, ch) * 0.06));
+  const pad = compact
+    ? Math.max(3, Math.round(Math.min(cw, ch) * 0.04))
+    : Math.min(26, Math.round(Math.min(cw, ch) * 0.06));
   const scale = Math.min((cw - pad * 2) / wallW, (ch - pad * 2) / wallH);
   const originX = cw * 0.5;
   const originY = ch * 0.5;
+  const inset = compact ? 1 : 3;
+  const idFont = compact
+    ? '800 8px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'
+    : '800 13px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
 
   const toX = (wx) => originX + wx * scale;
   const toY = (wy) => originY - wy * scale;
-
-  // Save coordinate transform for tap-to-anchor hit testing
-  arrayCanvas._geom = { scale, originX, originY, cssCoords: flagOverlayAlign };
 
   const cells = slideModeActive ? slideMapper.getCells() : mapper.getCells();
   const slideCenterX = (cols - 1) * 0.5 * mapper.cfg.pitchXIn;
@@ -843,82 +844,168 @@ function drawArrayCanvas(footprint) {
       stroke = '#f59e0b';
     }
 
-    arrayCtx.fillStyle = fill;
-    arrayCtx.fillRect(x0 + 3, y0 + 3, tw - 6, th - 6);
-    arrayCtx.strokeStyle = isAimed ? '#38bdf8' : stroke;
-    arrayCtx.lineWidth = isAimed ? 3 : 1.5;
-    arrayCtx.strokeRect(x0 + 3, y0 + 3, tw - 6, th - 6);
+    ctx.fillStyle = fill;
+    ctx.fillRect(x0 + inset, y0 + inset, tw - inset * 2, th - inset * 2);
+    ctx.strokeStyle = isAimed ? '#38bdf8' : stroke;
+    ctx.lineWidth = isAimed ? (compact ? 2 : 3) : (compact ? 1 : 1.5);
+    ctx.strokeRect(x0 + inset, y0 + inset, tw - inset * 2, th - inset * 2);
 
-    // Centered vertical barcode icon (proportional to 2x6 in)
-    const bw = Math.max(8, (2 / 14) * tw);
-    const bh = Math.max(20, (6 / 16) * th);
-    const bx = x0 + (tw - bw) * 0.5;
-    const by = y0 + (th - bh) * 0.5;
-    arrayCtx.fillStyle = c.state === 'READ' ? 'rgba(134, 239, 172, 0.45)' : 'rgba(226, 232, 240, 0.16)';
-    arrayCtx.fillRect(bx, by, bw, bh);
+    if (!compact) {
+      // Centered vertical barcode icon (proportional to 2x6 in)
+      const bw = Math.max(8, (2 / 14) * tw);
+      const bh = Math.max(20, (6 / 16) * th);
+      const bx = x0 + (tw - bw) * 0.5;
+      const by = y0 + (th - bh) * 0.5;
+      ctx.fillStyle = c.state === 'READ' ? 'rgba(134, 239, 172, 0.45)' : 'rgba(226, 232, 240, 0.16)';
+      ctx.fillRect(bx, by, bw, bh);
+    }
 
-    // Cell label (top-left)
-    arrayCtx.font = '800 13px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
-    arrayCtx.fillStyle = isAimed ? '#7dd3fc' : '#cbd5e1';
-    arrayCtx.textAlign = 'left';
-    arrayCtx.fillText(c.id, x0 + 9, y0 + 20);
+    ctx.fillStyle = isAimed ? '#7dd3fc' : '#cbd5e1';
+    if (compact) {
+      ctx.font = '800 8px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText(String(c.row + 1) + String(c.col + 1), x0 + tw * 0.5, y0 + Math.min(10, th * 0.42));
+      ctx.textAlign = 'left';
+    } else {
+      ctx.font = idFont;
+      ctx.textAlign = 'left';
+      ctx.fillText(c.id, x0 + 9, y0 + 20);
+    }
 
-    // Start-corner indicator pill on active top-left or top-right zero corner
     const isStartCell =
       (app.startCorner === 'top-left' && c.row === 0 && c.col === 0) ||
       (app.startCorner === 'top-right' && c.row === 0 && c.col === cols - 1);
     if (isStartCell) {
-      arrayCtx.font = '800 9px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
-      arrayCtx.fillStyle = '#38bdf8';
-      arrayCtx.textAlign = 'right';
-      arrayCtx.fillText('ZERO', x0 + tw - 8, y0 + 18);
-      arrayCtx.textAlign = 'left';
+      if (compact) {
+        ctx.fillStyle = '#38bdf8';
+        ctx.fillRect(x0 + tw - 7, y0 + 2, 5, 5);
+      } else {
+        ctx.font = '800 9px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+        ctx.fillStyle = '#38bdf8';
+        ctx.textAlign = 'right';
+        ctx.fillText('ZERO', x0 + tw - 8, y0 + 18);
+        ctx.textAlign = 'left';
+      }
     }
 
-    // Payload / status (bottom)
-    arrayCtx.textAlign = 'center';
-    if (c.payload) {
-      const shortP = c.payload.length > 13 ? '…' + c.payload.slice(-12) : c.payload;
-      arrayCtx.font = '700 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
-      arrayCtx.fillStyle = c.state === 'CONFLICT' ? '#fde68a' : '#86efac';
-      arrayCtx.fillText(shortP, x0 + tw * 0.5, y0 + th - 11);
-    } else {
-      arrayCtx.font = '600 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
-      arrayCtx.fillStyle = '#475569';
-      arrayCtx.fillText('empty', x0 + tw * 0.5, y0 + th - 11);
+    if (!compact) {
+      ctx.textAlign = 'center';
+      if (c.payload) {
+        const shortP = c.payload.length > 13 ? '…' + c.payload.slice(-12) : c.payload;
+        ctx.font = '700 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+        ctx.fillStyle = c.state === 'CONFLICT' ? '#fde68a' : '#86efac';
+        ctx.fillText(shortP, x0 + tw * 0.5, y0 + th - 11);
+      } else {
+        ctx.font = '600 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+        ctx.fillStyle = '#475569';
+        ctx.fillText('empty', x0 + tw * 0.5, y0 + th - 11);
+      }
     }
   }
-  arrayCtx.textAlign = 'left';
+  ctx.textAlign = 'left';
 
-  // Draw live projected camera FOV polygon on the wall!
-  if (footprint.ok && footprint.corners.every((p) => p.ok)) {
-    arrayCtx.beginPath();
-    footprint.corners.forEach((p, idx) => {
-      const px = toX(p.wx);
-      const py = toY(p.wy);
-      if (idx === 0) arrayCtx.moveTo(px, py);
-      else arrayCtx.lineTo(px, py);
-    });
-    arrayCtx.closePath();
-    arrayCtx.fillStyle = 'rgba(56, 189, 248, 0.12)';
-    arrayCtx.fill();
-    arrayCtx.strokeStyle = 'rgba(56, 189, 248, 0.85)';
-    arrayCtx.lineWidth = 2;
-    arrayCtx.stroke();
+  if (footprint.ok && footprint.corners && footprint.corners.length >= 4) {
+    let cornersOk = 1;
+    for (let i = 0; i < 4; i++) {
+      if (!footprint.corners[i] || !footprint.corners[i].ok) { cornersOk = 0; break; }
+    }
+    if (cornersOk) {
+      ctx.beginPath();
+      for (let i = 0; i < 4; i++) {
+        const px = toX(footprint.corners[i].wx);
+        const py = toY(footprint.corners[i].wy);
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.closePath();
+      ctx.fillStyle = 'rgba(56, 189, 248, 0.16)';
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.9)';
+      ctx.lineWidth = compact ? 1.5 : 2;
+      ctx.stroke();
+    }
   }
 
-  // Draw live optical center aim crosshair
   if (footprint.ok) {
     const ax = toX(footprint.center.wx);
     const ay = toY(footprint.center.wy);
-    arrayCtx.strokeStyle = '#38bdf8';
-    arrayCtx.lineWidth = 2.5;
-    arrayCtx.beginPath();
-    arrayCtx.arc(ax, ay, 8, 0, Math.PI * 2);
-    arrayCtx.moveTo(ax - 15, ay); arrayCtx.lineTo(ax + 15, ay);
-    arrayCtx.moveTo(ax, ay - 15); arrayCtx.lineTo(ax, ay + 15);
-    arrayCtx.stroke();
+    const arm = compact ? 7 : 15;
+    const rad = compact ? 4 : 8;
+    ctx.strokeStyle = '#38bdf8';
+    ctx.lineWidth = compact ? 1.5 : 2.5;
+    ctx.beginPath();
+    ctx.arc(ax, ay, rad, 0, Math.PI * 2);
+    ctx.moveTo(ax - arm, ay); ctx.lineTo(ax + arm, ay);
+    ctx.moveTo(ax, ay - arm); ctx.lineTo(ax, ay + arm);
+    ctx.stroke();
   }
+
+  return { scale, originX, originY };
+}
+
+function drawArrayCanvas(footprint) {
+  let cw;
+  let ch;
+  if (flagOverlayAlign) {
+    const sz = syncOverlayCanvasSize(arrayCanvas, arrayCanvas);
+    if (!sz.ok) return;
+    arrayCtx.setTransform(sz.dpr, 0, 0, sz.dpr, 0, 0);
+    cw = sz.cssW;
+    ch = sz.cssH;
+    arrayCtx.clearRect(0, 0, cw, ch);
+  } else {
+    arrayCtx.setTransform(1, 0, 0, 1, 0, 0);
+    cw = arrayCanvas.width;
+    ch = arrayCanvas.height;
+    arrayCtx.clearRect(0, 0, cw, ch);
+  }
+
+  const geom = drawWallGrid(arrayCtx, cw, ch, footprint, false);
+  // Save coordinate transform for tap-to-anchor hit testing
+  arrayCanvas._geom = { scale: geom.scale, originX: geom.originX, originY: geom.originY, cssCoords: flagOverlayAlign };
+}
+
+function syncPipCanvasSize() {
+  if (!pipCanvas || !pipCtx) return null;
+  const cssW = pipCanvas.clientWidth || 136;
+  const cssH = pipCanvas.clientHeight || Math.round(cssW * 13 / 14);
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const bw = Math.max(1, Math.round(cssW * dpr));
+  const bh = Math.max(1, Math.round(cssH * dpr));
+  if (pipCanvas.width !== bw || pipCanvas.height !== bh) {
+    pipCanvas.width = bw;
+    pipCanvas.height = bh;
+  }
+  pipCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return { cssW, cssH };
+}
+
+function drawPipHud(footprint) {
+  if (!arrayPip || arrayPip.hidden) return;
+  if (pipAim) {
+    if (slideModeActive) {
+      pipAim.textContent = 'Slide';
+    } else if (footprint.targetCell) {
+      pipAim.textContent = 'Aim: ' + footprint.targetCell.id;
+    } else if (footprint.ok) {
+      pipAim.textContent = 'Aim: off-grid';
+    } else {
+      pipAim.textContent = 'Aim: --';
+    }
+  }
+  if (arrayPip.classList.contains('collapsed') || !pipCtx) return;
+  const sz = syncPipCanvasSize();
+  if (!sz) return;
+  pipCtx.clearRect(0, 0, sz.cssW, sz.cssH);
+  drawWallGrid(pipCtx, sz.cssW, sz.cssH, footprint, true);
+}
+
+function setPipCollapsed(collapsed) {
+  if (!arrayPip || !btnPipToggle) return;
+  arrayPip.classList.toggle('collapsed', collapsed);
+  btnPipToggle.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+  btnPipToggle.textContent = collapsed ? '\u25b8' : '\u25be';
+  btnPipToggle.title = collapsed ? 'Expand wall grid' : 'Collapse wall grid';
 }
 
 // Luma extraction & worker dispatch
@@ -1131,6 +1218,7 @@ function uiLoop() {
 
   const footprint = mapper.getCameraFootprint(qRel, app.frameW, app.frameH);
   drawArrayCanvas(footprint);
+  drawPipHud(footprint);
   drawCameraHud(footprint, st);
 
   mAngles.textContent = `${anglesTmp.panDeg.toFixed(0)}° / ${anglesTmp.tiltDeg.toFixed(0)}°`;
@@ -1792,6 +1880,7 @@ let dragging = false;
 let dragX = 0;
 let dragY = 0;
 camStage.addEventListener('pointerdown', (e) => {
+  if (arrayPip && arrayPip.contains(e.target)) return;
   if (orient.getStatus().active) return;
   dragging = true;
   dragX = e.clientX;
@@ -1820,6 +1909,7 @@ function redrawOverlaysNow() {
   const st = orient.getStatus();
   const fp = mapper.getCameraFootprint(qRel, app.frameW, app.frameH);
   drawArrayCanvas(fp);
+  drawPipHud(fp);
   drawCameraHud(fp, st);
 }
 if (flagOverlayAlign) {
@@ -1841,4 +1931,12 @@ if (btnRes) {
   btnRes.classList.toggle('active', app.targetRes !== '720p');
 }
 updateStreamHud(0, 0);
+if (btnPipToggle && arrayPip) {
+  btnPipToggle.addEventListener('click', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setPipCollapsed(!arrayPip.classList.contains('collapsed'));
+  });
+  arrayPip.addEventListener('pointerdown', (e) => { e.stopPropagation(); });
+}
 requestAnimationFrame(uiLoop);
