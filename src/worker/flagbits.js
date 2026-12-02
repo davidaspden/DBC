@@ -33,6 +33,7 @@ export const FLAG_EARLY_REJECT = 1 << 23;          // P8  - early false-candidat
 export const FLAG_ROI_RANK = 1 << 24;              // P9  - contrast*sharpness RoI ranking + budget
 export const FLAG_TILT_SCALE = 1 << 25;            // P16 - cos(pitch) tilt scaling for bottom row
 export const FLAG_BAR_BLOOM = 1 << 26;              // R1  - shallow 1-mod bar mid-level retry (print gain / blur)
+export const FLAG_SHEAR_FAILOVER = 1 << 27;         // R2  - sheared-label failover: rescan along the cluster PCA major axis
 
 export const WORKER_FLAG_BITS = Object.freeze({
   vertFallback:        FLAG_VERT_FALLBACK,
@@ -62,4 +63,5 @@ export const WORKER_FLAG_BITS = Object.freeze({
   roiRank:             FLAG_ROI_RANK,
   tiltScale:           FLAG_TILT_SCALE,
   barBloom:            FLAG_BAR_BLOOM,
+  shearFailover:       FLAG_SHEAR_FAILOVER,
 });

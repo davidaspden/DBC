@@ -475,6 +475,13 @@ export const PRODUCT_FLAG_COVERAGE = Object.freeze({
     planned: 'R1',
     reason: 'Shallow 1-module bar mid-level retry for real FC print-gain / blur; dedicated R1 unit test plus flags registry coverage.',
   },
+  shearFailover: {
+    registry: 'product',
+    scenarios: [],
+    tests: [{ file: 'tests/shear-failover.test.js' }, { file: 'tests/flags.test.js' }],
+    planned: 'R2',
+    reason: 'Sheared-label PCA major-axis failover (fires only after a bar-normal miss, gated by shear band / elongation / coherence / per-frame cap); dedicated R2 unit test plus flags registry coverage.',
+  },
   flowSeed: {
     registry: 'product',
     scenarios: [],

@@ -29,6 +29,7 @@ import {
   FLAG_ROI_MULTISCALE,
   FLAG_EARLY_REJECT,
   FLAG_ROI_RANK,
+  FLAG_SHEAR_FAILOVER,
 } from './flagbits.js';
 
 export const MAX_ROI_CLUSTERS = 24;
@@ -111,6 +112,11 @@ function createRoiSubState(width, height, dsShift, cropX0, cropY0, minClusterBlo
     clusterMajorLen: new Float32Array(MAX_ROI_CLUSTERS),
     clusterMinorLen: new Float32Array(MAX_ROI_CLUSTERS),
     clusterThetaDeg: new Float32Array(MAX_ROI_CLUSTERS),
+    // R2 (`shearFailover`): spatial (block-centre) PCA major axis of each cluster + extents along/across it
+    clusterPcaDeg: new Float32Array(MAX_ROI_CLUSTERS),
+    clusterPcaMajor: new Float32Array(MAX_ROI_CLUSTERS),
+    clusterPcaMinor: new Float32Array(MAX_ROI_CLUSTERS),
+    clusterPcaElong: new Float32Array(MAX_ROI_CLUSTERS),
     clusterConfidence: new Float32Array(MAX_ROI_CLUSTERS),
     clusterEnergy: new Float32Array(MAX_ROI_CLUSTERS),
     small2x: null,
@@ -394,6 +400,10 @@ export function selectRoiCluster(roiState, clusterIdx, result) {
   result.roiMinorLen = roiState.clusterMinorLen[clusterIdx];
   result.thetaDeg = roiState.clusterThetaDeg[clusterIdx];
   result.roiConfidence = roiState.clusterConfidence[clusterIdx];
+  result.roiPcaDeg = roiState.clusterPcaDeg[clusterIdx];
+  result.roiPcaMajor = roiState.clusterPcaMajor[clusterIdx];
+  result.roiPcaMinor = roiState.clusterPcaMinor[clusterIdx];
+  result.roiPcaElong = roiState.clusterPcaElong[clusterIdx];
 }
 
 // P8 (`earlyReject`): pre-decode cluster filter constants
@@ -681,6 +691,7 @@ function extractTopClusters(state, result) {
   const blockPx = BLOCK_SIZE << state.dsShift; // 64 px for 8x, 32 px for 4x, 16 px for 2x
   const padPx = state.dsShift >= 2 ? 24 : 16;
   const multiscaleOn = (state.flags & FLAG_ROI_MULTISCALE) !== 0;
+  const shearOn = (state.flags & FLAG_SHEAR_FAILOVER) !== 0;
 
   const blockJxx = state.blockJxx;
   const blockJyy = state.blockJyy;
@@ -705,6 +716,10 @@ function extractTopClusters(state, result) {
   const clusterMajorLen = state.clusterMajorLen;
   const clusterMinorLen = state.clusterMinorLen;
   const clusterThetaDeg = state.clusterThetaDeg;
+  const clusterPcaDeg = state.clusterPcaDeg;
+  const clusterPcaMajor = state.clusterPcaMajor;
+  const clusterPcaMinor = state.clusterPcaMinor;
+  const clusterPcaElong = state.clusterPcaElong;
   const clusterConfidence = state.clusterConfidence;
   const clusterEnergy = state.clusterEnergy;
 
@@ -741,6 +756,11 @@ function extractTopClusters(state, result) {
     let sumCx = 0;
     let sumCy = 0;
     let weightSum = 0;
+    let pSx = 0;
+    let pSy = 0;
+    let pSxx = 0;
+    let pSyy = 0;
+    let pSxy = 0;
 
     while (qHead < qTail) {
       const idx = queue[qHead++];
@@ -765,6 +785,7 @@ function extractTopClusters(state, result) {
       syy += blockJyy[idx] * angW;
       sxy += blockJxy[idx] * angW;
 
+      if (shearOn) { pSx += bx; pSy += by; pSxx += bx * bx; pSyy += by * by; pSxy += bx * by; }
       sumCx += (bx + 0.5) * sc;
       sumCy += (by + 0.5) * sc;
       weightSum += sc;
@@ -831,6 +852,10 @@ function extractTopClusters(state, result) {
       clusterMajorLen[insertPos] = clusterMajorLen[prev];
       clusterMinorLen[insertPos] = clusterMinorLen[prev];
       clusterThetaDeg[insertPos] = clusterThetaDeg[prev];
+      clusterPcaDeg[insertPos] = clusterPcaDeg[prev];
+      clusterPcaMajor[insertPos] = clusterPcaMajor[prev];
+      clusterPcaMinor[insertPos] = clusterPcaMinor[prev];
+      clusterPcaElong[insertPos] = clusterPcaElong[prev];
       clusterConfidence[insertPos] = clusterConfidence[prev];
       if (multiscaleOn) clusterEnergy[insertPos] = clusterEnergy[prev];
       insertPos = prev;
@@ -871,6 +896,45 @@ function extractTopClusters(state, result) {
       if (u > maxU) maxU = u;
       if (v < minV) minV = v;
       if (v > maxV) maxV = v;
+    }
+
+    // R2 (`shearFailover`): 2x2 spatial covariance of the cluster's block centres -> PCA major axis,
+    // elongation sqrt(l1/l2) and extents along/across it. O(cells) per cluster; skipped when the flag is off.
+    if (shearOn) {
+      const nC = cellCount;
+      const mx = pSx / nC;
+      const my = pSy / nC;
+      const cxx = pSxx / nC - mx * mx + 1 / 12;
+      const cyy = pSyy / nC - my * my + 1 / 12;
+      const cxy = pSxy / nC - mx * my;
+      let pd = 0.5 * Math.atan2(2.0 * cxy, cxx - cyy) * RAD_TO_DEG;
+      if (pd < 0) pd += 180.0;
+      if (pd >= 180.0) pd -= 180.0;
+      const tr = cxx + cyy;
+      const disc = Math.sqrt((cxx - cyy) * (cxx - cyy) + 4.0 * cxy * cxy);
+      const l1 = 0.5 * (tr + disc);
+      const l2 = 0.5 * (tr - disc);
+      const prad = pd * DEG_TO_RAD;
+      const pc = Math.cos(prad);
+      const ps = Math.sin(prad);
+      let pMinU = 1e9, pMaxU = -1e9, pMinV = 1e9, pMaxV = -1e9;
+      for (let i = 0; i < cellCount; i++) {
+        const cIdx = curCells[i];
+        const by = (cIdx / gridW) | 0;
+        const bx = (cIdx - Math.imul(by, gridW)) | 0;
+        const px = (bx + 0.5) * blockPx - cx;
+        const py = (by + 0.5) * blockPx - cy;
+        const u = px * pc + py * ps;
+        const v = -px * ps + py * pc;
+        if (u < pMinU) pMinU = u;
+        if (u > pMaxU) pMaxU = u;
+        if (v < pMinV) pMinV = v;
+        if (v > pMaxV) pMaxV = v;
+      }
+      clusterPcaDeg[insertPos] = pd;
+      clusterPcaMajor[insertPos] = (pMaxU - pMinU) + blockPx + padPx * 2;
+      clusterPcaMinor[insertPos] = (pMaxV - pMinV) + blockPx;
+      clusterPcaElong[insertPos] = l2 > 1e-6 ? Math.sqrt(l1 / l2) : 99;
     }
 
     clusterRankScore[insertPos] = rankScore;
@@ -936,6 +1000,10 @@ function mergeClusters(dstState, srcState) {
   const dMaj = dstState.clusterMajorLen;
   const dMin = dstState.clusterMinorLen;
   const dTheta = dstState.clusterThetaDeg;
+  const dPd = dstState.clusterPcaDeg;
+  const dPM = dstState.clusterPcaMajor;
+  const dPm = dstState.clusterPcaMinor;
+  const dPe = dstState.clusterPcaElong;
   const dConf = dstState.clusterConfidence;
   const dEnergy = dstState.clusterEnergy;
 
@@ -985,6 +1053,10 @@ function mergeClusters(dstState, srcState) {
       dMaj[insertPos] = dMaj[prev];
       dMin[insertPos] = dMin[prev];
       dTheta[insertPos] = dTheta[prev];
+      dPd[insertPos] = dPd[prev];
+      dPM[insertPos] = dPM[prev];
+      dPm[insertPos] = dPm[prev];
+      dPe[insertPos] = dPe[prev];
       dConf[insertPos] = dConf[prev];
       dEnergy[insertPos] = dEnergy[prev];
       insertPos = prev;
@@ -1000,6 +1072,10 @@ function mergeClusters(dstState, srcState) {
     dMaj[insertPos] = srcState.clusterMajorLen[s];
     dMin[insertPos] = srcState.clusterMinorLen[s];
     dTheta[insertPos] = sTheta;
+    dPd[insertPos] = srcState.clusterPcaDeg[s];
+    dPM[insertPos] = srcState.clusterPcaMajor[s];
+    dPm[insertPos] = srcState.clusterPcaMinor[s];
+    dPe[insertPos] = srcState.clusterPcaElong[s];
     dConf[insertPos] = sConf;
     dEnergy[insertPos] = srcState.clusterEnergy[s];
 
@@ -1055,6 +1131,10 @@ export function estimateRoi(luma, width, height, state, result) {
             state.clusterMajorLen[i] = sub.clusterMajorLen[i];
             state.clusterMinorLen[i] = sub.clusterMinorLen[i];
             state.clusterThetaDeg[i] = sub.clusterThetaDeg[i];
+            state.clusterPcaDeg[i] = sub.clusterPcaDeg[i];
+            state.clusterPcaMajor[i] = sub.clusterPcaMajor[i];
+            state.clusterPcaMinor[i] = sub.clusterPcaMinor[i];
+            state.clusterPcaElong[i] = sub.clusterPcaElong[i];
             state.clusterConfidence[i] = sub.clusterConfidence[i];
           }
           state.activeShift = 1;

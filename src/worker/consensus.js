@@ -932,7 +932,8 @@ export function runScanlineConsensusMulti(luma, width, height, hasRoi, scanState
   cState.lastLineIdx = 0;
 
   const flags = scanState.flags | 0;
-  const numLines = (flags & FLAG_EXTRA_LINES) !== 0 ? 13 : 11;
+  // R2 (`shearFailover`) passes set `scanState.shearLines` (> 0) to cast fewer parallel lines.
+  const numLines = (scanState.shearLines | 0) > 0 ? (scanState.shearLines | 0) : ((flags & FLAG_EXTRA_LINES) !== 0 ? 13 : 11);
   const useIllum = (flags & FLAG_ILLUM_NORM) !== 0;
   const useDeblur = (flags & FLAG_DEBLUR_1D) !== 0 && scanState.blurPx >= 1.5 && scanState.blurPx <= 8.0;
   const useSubpixFirst = (flags & FLAG_SUBPIX_EDGES) !== 0;

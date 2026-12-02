@@ -199,6 +199,12 @@ export function createScanlineState() {
     tiltPitchRad: 0,
     tiltCosQ8: 256,
     tiltPerspSlopeQ8: 0,
+    // R2 (`shearFailover`): failover pass state. `shearAvg` = 1 averages 3 taps along the bar tangent
+    // (shearTanXQ16/YQ16, unit vector, Q16) + [-1,6,-1]/4 sharpen; `shearLines` > 0 overrides the scanline count.
+    shearAvg: 0,
+    shearTanXQ16: 0,
+    shearTanYQ16: 0,
+    shearLines: 0,
     activeStepScaleQ8: 256,
 
     // Generated scanline descriptors in 16.16 fixed-point integers (zero float boxing!)
@@ -316,7 +322,7 @@ export function buildScanlinePlan(width, height, result, hasRoi, state, numLines
   let count = 0;
 
   if (hasRoi === 1) {
-    const n = numLines > MAX_SCANLINES ? MAX_SCANLINES : (numLines < 7 ? 7 : numLines);
+    const n = numLines > MAX_SCANLINES ? MAX_SCANLINES : (numLines < 3 ? 3 : (numLines < 7 && (state.shearLines | 0) === 0 ? 7 : numLines));
     const rad = result.thetaDeg * DEG_TO_RAD;
     const ux = Math.cos(rad);
     const uy = Math.sin(rad);
@@ -592,6 +598,50 @@ export function sampleScanlineLuma(luma, width, state, lineIdx) {
   let fy = state.lineStartYQ16[lineIdx] | 0;
   const stepX = state.lineStepXQ16[lineIdx] | 0;
   const stepY = state.lineStepYQ16[lineIdx] | 0;
+
+  if ((state.shearAvg | 0) !== 0 && len >= 3) {
+    // R2 (`shearFailover`): 3-tap average ALONG THE BAR TANGENT (parallel to the bars, so no cross-bar smear even
+    // though the scan direction is the sticker's PCA axis), then [-1, 6, -1] / 4 sharpen. Zero allocations.
+    const h = (luma.length / w) | 0;
+    const maxX = (w - 2) | 0;
+    const maxY = (h - 2) | 0;
+    const tapX = state.shearTanXQ16 | 0;
+    const tapY = state.shearTanYQ16 | 0;
+    const scratch = state.scratchLuma;
+    for (let i = 0; i < len; i++) {
+      let sum3 = 0;
+      for (let t = -1; t <= 1; t++) {
+        let sx = (fx + Math.imul(tapX, t)) | 0;
+        let sy = (fy + Math.imul(tapY, t)) | 0;
+        let ix = sx >> 16;
+        let iy = sy >> 16;
+        if (ix < 0) { ix = 0; sx = 0; } else if (ix > maxX) { ix = maxX; sx = maxX << 16; }
+        if (iy < 0) { iy = 0; sy = 0; } else if (iy > maxY) { iy = maxY; sy = maxY << 16; }
+        const wx = (sx >> 8) & 255;
+        const wy = (sy >> 8) & 255;
+        const iwx = (256 - wx) | 0;
+        const iwy = (256 - wy) | 0;
+        const row0 = (Math.imul(iy, w) + ix) | 0;
+        const row1 = (row0 + w) | 0;
+        const top = (Math.imul(luma[row0], iwx) + Math.imul(luma[row0 + 1], wx)) | 0;
+        const bot = (Math.imul(luma[row1], iwx) + Math.imul(luma[row1 + 1], wx)) | 0;
+        sum3 = (sum3 + ((Math.imul(top, iwy) + Math.imul(bot, wy) + 32768) >> 16)) | 0;
+      }
+      scratch[i] = ((sum3 + 1) / 3) | 0;
+      fx = (fx + stepX) | 0;
+      fy = (fy + stepY) | 0;
+    }
+    dst[dstBase] = scratch[0];
+    const lastP = (len - 1) | 0;
+    for (let i = 1; i < lastP; i++) {
+      let v = ((Math.imul(scratch[i], 6) - scratch[i - 1] - scratch[i + 1] + 2) >> 2) | 0;
+      if (v < 0) v = 0;
+      else if (v > 255) v = 255;
+      dst[(dstBase + i) | 0] = v;
+    }
+    dst[(dstBase + lastP) | 0] = scratch[lastP];
+    return len;
+  }
 
   if ((state.flags & FLAG_SCAN_SMOOTH) !== 0 && len >= 3) {
     // W8 (flagged `scanSmooth`): 3-tap box average perpendicular to scan direction (along bars)

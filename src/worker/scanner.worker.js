@@ -32,6 +32,7 @@ import {
   FLAG_EARLY_REJECT,
   FLAG_ROI_RANK,
   FLAG_TILT_SCALE,
+  FLAG_SHEAR_FAILOVER,
 } from './flagbits.js';
 import {
   createScanlineState,
@@ -76,6 +77,15 @@ export function createPipelineState(width = 1280, height = 720) {
     cropDeltaX: 0,
     cropDeltaY: 0,
     earlyRejectedClusters: 0,
+    // R2 (`shearFailover`): gating for the sheared-label PCA failover (see `shearFailoverScan`)
+    shearMinDiffDeg: 6,    // |thetaBar - thetaPca| band: below = bar-normal already ~along the sticker axis
+    shearMaxDiffDeg: 45,   // above = merged/stacked blob artifacts, not a single sheared label
+    shearMinElong: 1.5,    // sqrt(l1/l2) of the block-centre covariance
+    shearMinConf: 0.85,    // structure-tensor coherence
+    shearMaxTries: 4,      // failover attempts per frame (clusters arrive best-rank first)
+    shearLines: 7,         // parallel scanlines per failover attempt (5 loses r2c1 at 4K on oblique-2; 3 loses all)
+    shearTried: 0,
+    shearHits: 0,
     // P9 (`roiRank`): decode at most this many ranked clusters per frame (deterministic; no clock reads)
     rankMaxClusters: 8,
     rankBudgetStopped: 0,
@@ -137,6 +147,11 @@ export function createPipelineResult() {
     roiMinorLen: 0,
     roiConfidence: 0,
     thetaDeg: 0,
+    // R2 (`shearFailover`): spatial PCA axis of the selected cluster (0 unless the flag is on)
+    roiPcaDeg: 0,
+    roiPcaMajor: 0,
+    roiPcaMinor: 0,
+    roiPcaElong: 0,
     consensusCount: 0,
     symbologyId: SYMBOLOGY_NONE,
     payloadLen: 0,
@@ -791,6 +806,59 @@ function populatePrimaryResultFromDet0(state, result) {
 }
 
 /**
+ * R2 (`shearFailover`): quick failover for sheared labels. Called ONLY for a cluster whose normal bar-normal scan
+ * decoded nothing. Viewed obliquely, the sticker's long axis (spatial PCA) and the bar-normal (structure tensor)
+ * diverge, so the bar-normal scanline exits the sticker before the stop pattern. Re-scans once along the PCA axis
+ * with `state.shearLines` lines, averaging 3 taps along the bar tangent (+ sharpen) so bars are not smeared.
+ *
+ * Gates (all cheap scalar compares): shear band `shearMinDiffDeg..shearMaxDiffDeg`, elongation, coherence, and a
+ * per-frame attempt cap. Restores `result` / scanline state on a miss. Zero allocations.
+ *
+ * @returns {number} consensus hits (0 = nothing found or not eligible)
+ */
+function shearFailoverScan(luma, width, height, state, result) {
+  if ((state.shearTried | 0) >= (state.shearMaxTries | 0)) return 0;
+  if (result.roiConfidence < state.shearMinConf || result.roiPcaElong < state.shearMinElong) return 0;
+  const thetaBar = result.thetaDeg;
+  const thetaPca = result.roiPcaDeg;
+  let d = thetaBar - thetaPca;
+  if (d < 0) d = -d;
+  if (d >= 180) d -= 180;
+  if (d > 90) d = 180 - d;
+  if (d < state.shearMinDiffDeg || d > state.shearMaxDiffDeg) return 0;
+
+  const sMajor = result.roiMajorLen;
+  const sMinor = result.roiMinorLen;
+  const sc = state.scanline;
+  const rad = thetaBar * Math.PI / 180;
+  sc.shearTanXQ16 = Math.round(-Math.sin(rad) * 65536) | 0;
+  sc.shearTanYQ16 = Math.round(Math.cos(rad) * 65536) | 0;
+  sc.shearAvg = 1;
+  sc.shearLines = state.shearLines | 0;
+  result.thetaDeg = thetaPca;
+  result.roiMajorLen = result.roiPcaMajor;
+  result.roiMinorLen = result.roiPcaMinor;
+  result.detected = 0;
+  result.payloadLen = 0;
+  result.symbolCount = 0;
+  result.consensusCount = 0;
+  state.shearTried = (state.shearTried + 1) | 0;
+
+  const hits = runScanlineConsensusMulti(luma, width, height, 1, sc, state.consensus, result);
+
+  sc.shearAvg = 0;
+  sc.shearLines = 0;
+  if (hits > 0) {
+    state.shearHits = (state.shearHits + 1) | 0;
+    return hits;
+  }
+  result.thetaDeg = thetaBar;
+  result.roiMajorLen = sMajor;
+  result.roiMinorLen = sMinor;
+  return 0;
+}
+
+/**
  * Executes Stages 1–5 in Multi-Barcode Sweep Mode: decodes ALL visible Code 128 clusters
  * AND ALL stacked/adjacent Code 128 barcodes crossed along merged columns (up to 24 per frame).
  * Zero heap allocations per frame.
@@ -812,6 +880,8 @@ export function processFrameMulti(luma, width, height, state, result, measureSta
   state.roi.earlyRejectedClusters = 0;
   state.rankBudgetStopped = 0;
   state.clustersDecoded = 0;
+  state.shearTried = 0;
+  state.shearHits = 0;
   // P18 (`candidateLock`): best partial read of this frame across all clusters
   if (state.consensus.capturePartials === true) resetConsensusPartials(state.consensus);
   state.predictedDecodedMask[0] = 0;
@@ -911,6 +981,7 @@ export function processFrameMulti(luma, width, height, state, result, measureSta
   if (hasRoi === 1) {
     const kCount = state.roi.clusterCount | 0;
     const earlyRejectOn = (activeFlags & FLAG_EARLY_REJECT) !== 0;
+    const shearOn = (activeFlags & FLAG_SHEAR_FAILOVER) !== 0;
     const lockedSkipOn = (activeFlags & FLAG_SKIP_LOCKED) !== 0 && (state.lockedRectCount | 0) > 0;
     if (roiRankOn) {
       rankRoiClusters(state.roi);
@@ -947,7 +1018,7 @@ export function processFrameMulti(luma, width, height, state, result, measureSta
       result.symbolCount = 0;
       result.consensusCount = 0;
 
-      const hits = runScanlineConsensusMulti(
+      let hits = runScanlineConsensusMulti(
         luma,
         width,
         height,
@@ -956,6 +1027,9 @@ export function processFrameMulti(luma, width, height, state, result, measureSta
         state.consensus,
         result
       );
+      if (hits === 0 && shearOn) {
+        hits = shearFailoverScan(luma, width, height, state, result);
+      }
       if (hits > 0) {
         collectMultiConsensusSlots(state, result, width, height);
       }
