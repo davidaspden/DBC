@@ -524,6 +524,13 @@ export const PRODUCT_FLAG_COVERAGE = Object.freeze({
     planned: 'P14',
     reason: 'Homography lattice prediction of unread array cells; tested via lattice-predict suite.',
   },
+  planeRefine: {
+    registry: 'product',
+    scenarios: [],
+    tests: [{ file: 'tests/plane-refine.test.js' }, { file: 'tests/flags.test.js' }],
+    planned: 'P19',
+    reason: 'Corner-first progressive plane fit for array predicted RoIs (main-thread, no worker bit); tested via plane-refine suite.',
+  },
   overlayPredict: {
     registry: 'product',
     scenarios: [],

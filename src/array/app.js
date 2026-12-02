@@ -1,6 +1,6 @@
 import { startCamera, stopCamera, setTorch, listVideoDevices, getExposureInfo, setExposure, pickBackCameras, resPresetSize, cycleResPreset, formatGrantedRes, DEFAULT_RES_PRESET } from '../camera.js?v=9';
-import { isOn, setFlag, describe, toWorkerMask, WORKER_FLAG_BITS, resetToDefaults, applyTransientDefaults } from '../flags.js?v=12';
-import { mountDebugPanel } from '../ui/debug-panel.js?v=12';
+import { isOn, setFlag, describe, toWorkerMask, WORKER_FLAG_BITS, resetToDefaults, applyTransientDefaults } from '../flags.js?v=13';
+import { mountDebugPanel } from '../ui/debug-panel.js?v=13';
 import { buildDebugPipelineSlot, bindDebugPipeline, renderDebugPipeline } from '../ui/debug-pipeline.js?v=12';
 import { mountTapeHelp } from '../ui/tape-help.js';
 import { createOrientationTracker, extractPanTiltRollDeg } from './orient.js?v=6';
@@ -19,7 +19,7 @@ import { buildPlainTapeSidecar, downloadPlainTapeSidecar } from '../tape/sidecar
 import {
   createWorkerHints, projectCells, fillPredictedRois, fillLockedRects,
   createLockCarry, lockCarryMatches, resetLockCarry, recordLockObservation, fillCarriedRois,
-} from './worker-hints.js';
+} from './worker-hints.js?v=14';
 import * as motionPredict from '../motion/predict.js';
 
 const YUV_Y_FIRST_FORMATS = new Set(['I420', 'I420A', 'NV12', 'I422', 'I444']);
@@ -590,7 +590,7 @@ worker.onmessage = (ev) => {
     // P14 (`latticePredict`): remember where this cell really was vs the gyro projection
     if (res.placed && res.cell.state === 'READ' && isOn('latticePredict')) {
       projectCells(workerHints, mapper, qFrame, app.frameW, app.frameH);
-      recordLockObservation(workerHints, getLockCarry(), res.cell.index, d.roiCenterX, d.roiCenterY, tFrameMs);
+      recordLockObservation(workerHints, getLockCarry(), res.cell.index, d.roiCenterX, d.roiCenterY, tFrameMs, d.x0, d.y0, d.x1, d.y1);
     }
     // A7 (`axisRemapAuto`): collect recent confident rays to auto-recover axis sign flips if mis-zeroed
     if (flagAxisRemapAuto && res.proj && res.proj.ok) {
@@ -1161,6 +1161,7 @@ async function extractAndSendFrame(tFrameMs) {
       projectCells(workerHints, mapper, qHint, w, h);
       mapper.getCellStateSnapshot(cellStateSnap);
       if (wantPred) {
+        if (wantLattice) getLockCarry().planeRefine = isOn('planeRefine'); // P19
         predictedRoiCount = wantLattice
           ? fillCarriedRois(workerHints, getLockCarry(), mapper, cellStateSnap, tFrameMs, w, h)
           : fillPredictedRois(workerHints, mapper, cellStateSnap, w, h);
@@ -1540,7 +1541,9 @@ btnRes.addEventListener('click', async () => {
   updateStreamHud(app.running ? app.frameW : 0, app.running ? app.frameH : 0);
   if (app.running) {
     const dev = app.devices[app.deviceIndex];
-    await openCameraStream(dev ? dev.deviceId : null).catch(() => {});
+    const ok = await openCameraStream(dev ? dev.deviceId : null).then(() => true, () => false);
+    // keep the left banner in step with the new stream size (btnSwitchCam does the same)
+    if (ok && app.running) setBanner(`Active: ${dev?.label || 'rear lens'} (${app.frameW}×${app.frameH})`, 'active');
   }
 });
 

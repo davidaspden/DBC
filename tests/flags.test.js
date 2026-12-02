@@ -41,12 +41,12 @@ function test(name, fn) {
 
 console.log('Running GR1 feature-flag unit tests...');
 
-const DEFAULT_ON = new Set(['decodeAnchor', 'overlayAlign', 'barBloom', 'shearFailover', 'predictRoi', 'latticePredict']);
+const DEFAULT_ON = new Set(['decodeAnchor', 'overlayAlign', 'barBloom', 'shearFailover', 'predictRoi', 'latticePredict', 'planeRefine']);
 const DEFAULT_WORKER_MASK = (
   WORKER_FLAG_BITS.decodeAnchor | WORKER_FLAG_BITS.barBloom | WORKER_FLAG_BITS.shearFailover | WORKER_FLAG_BITS.predictRoi
 );
 
-test('Declared flags default off except overlayAlign, decodeAnchor, barBloom, shearFailover, predictRoi and latticePredict', () => {
+test('Declared flags default off except overlayAlign, decodeAnchor, barBloom, shearFailover, predictRoi, latticePredict and planeRefine', () => {
   assert.ok(FLAG_DEFS.length >= 38, `expected >= 38 flags, got ${FLAG_DEFS.length}`);
   const resolved = resolveFlags({});
   for (const def of FLAG_DEFS) {
@@ -59,6 +59,7 @@ test('Declared flags default off except overlayAlign, decodeAnchor, barBloom, sh
   assert.equal(isOn('barBloom'), true);
   assert.equal(isOn('predictRoi'), true);
   assert.equal(isOn('latticePredict'), true);
+  assert.equal(isOn('planeRefine'), true);
   assert.equal(isOn('requirePrefixStrict'), false);
   assert.equal(isOn('vertFallback'), false);
   assert.equal(flagsToWorkerMask(resolved), DEFAULT_WORKER_MASK);
@@ -80,6 +81,7 @@ test('?flags=none forces default-on flags off; an explicit list is additive; -na
   assert.equal(listed.barBloom, true, 'default-on barBloom stays on under an explicit list');
   assert.equal(listed.predictRoi, true);
   assert.equal(listed.latticePredict, true);
+  assert.equal(listed.planeRefine, true);
   assert.equal(listed.vertFallback, false);
   assert.equal(listed.requirePrefixStrict, false);
   assert.equal(flagsToWorkerMask(listed), DEFAULT_WORKER_MASK | WORKER_FLAG_BITS.cribMatch);
@@ -90,7 +92,7 @@ test('?flags=none forces default-on flags off; an explicit list is additive; -na
   assert.equal(minus.barBloom, true, 'unmentioned default-on flags stay on');
   assert.equal(flagsToWorkerMask(minus), WORKER_FLAG_BITS.barBloom | WORKER_FLAG_BITS.shearFailover | WORKER_FLAG_BITS.predictRoi);
 
-  const minusAll = resolveFlags({ search: '?flags=-decodeAnchor,-overlayAlign,-barBloom,-shearFailover,-predictRoi,-latticePredict', stored: null });
+  const minusAll = resolveFlags({ search: '?flags=-decodeAnchor,-overlayAlign,-barBloom,-shearFailover,-predictRoi,-latticePredict,-planeRefine', stored: null });
   assert.equal(flagsToWorkerMask(minusAll), 0);
 });
 
