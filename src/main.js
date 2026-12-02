@@ -31,7 +31,7 @@ import {
   DEFAULT_RES_PRESET,
 } from './camera.js';
 import { ROI_CONFIDENCE_THRESHOLD } from './worker/roi.js';
-import { isOn, setFlag, describe, toWorkerMask, resetToDefaults } from './flags.js?v=11';
+import { isOn, setFlag, describe, toWorkerMask, resetToDefaults } from './flags.js?v=12';
 import { describeSimFlags, setSimFlag } from './sim/simflags.js';
 import { mountDebugPanel } from './ui/debug-panel.js?v=12';
 import { bindDebugPipeline, ensureDebugPipelineStyles, renderDebugPipeline } from './ui/debug-pipeline.js?v=12';

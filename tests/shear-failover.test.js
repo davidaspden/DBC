@@ -4,7 +4,7 @@
  *   node tests/shear-failover.test.js
  */
 import assert from 'node:assert/strict';
-import { FLAG_DEFS, WORKER_FLAG_BITS } from '../src/flags.js';
+import { FLAG_DEFS, WORKER_FLAG_BITS, flagsToWorkerMask, resolveFlags } from '../src/flags.js';
 import {
   FLAG_SHEAR_FAILOVER,
   FLAG_DECODE_ANCHOR,
@@ -79,6 +79,10 @@ test('flag registry: bit 27, item R2, unique worker bit, defined in WORKER_FLAG_
   assert.ok(def, 'shearFailover registered in FLAG_DEFS');
   assert.equal(def.item, 'R2');
   assert.equal(def.group, 'decode');
+  assert.equal(def.default, true, 'default on: gated, fires only after a bar-normal miss');
+  assert.equal(flagsToWorkerMask(resolveFlags({ search: '', stored: null })) & FLAG_SHEAR_FAILOVER, FLAG_SHEAR_FAILOVER);
+  assert.equal(flagsToWorkerMask(resolveFlags({ search: '?flags=-shearFailover', stored: null })) & FLAG_SHEAR_FAILOVER, 0);
+  assert.equal(flagsToWorkerMask(resolveFlags({ search: '?flags=none', stored: null })) & FLAG_SHEAR_FAILOVER, 0);
   assert.equal(FLAG_SHEAR_FAILOVER, 1 << 27);
   assert.equal(WORKER_FLAG_BITS.shearFailover, FLAG_SHEAR_FAILOVER);
   const bits = Object.values(WORKER_FLAG_BITS);

@@ -3,7 +3,7 @@
  *
  * Resolution priority: defaults < localStorage['dbc.flags'] < URL ?flags=...
  * Defaults are all false except `overlayAlign`, `decodeAnchor`, `barBloom`,
- * `predictRoi` and `latticePredict` (on). `requirePrefixStrict` stays off
+ * `shearFailover`, `predictRoi` and `latticePredict` (on). `requirePrefixStrict` stays off
  * globally (it would reject non-tsX payloads on the main scanner and in the
  * harness); array.html turns it on in-memory as a page-local default.
  * An explicit `?flags=foo,bar` list is additive:
@@ -117,7 +117,7 @@ export const FLAG_DEFS = Object.freeze([
   { name: 'roiRank',             bit: WORKER_FLAG_BITS.roiRank,              default: false, item: 'P9',   group: 'perf',    desc: 'Rank RoI clusters by contrast x sharpness; decode at most 8 per frame' },
   { name: 'tiltScale',           bit: WORKER_FLAG_BITS.tiltScale,            default: false, item: 'P16',  group: 'decode',  desc: 'Scale expected module width & scanline step by cos(pitch) for bottom row' },
   { name: 'barBloom',            bit: WORKER_FLAG_BITS.barBloom,             default: true,  item: 'R1',   group: 'decode',  desc: 'Retry mid-crossing at 5/8 and 11/16 when the 50% mid misses shallow 1-module bars (thermal print gain / blur)' },
-  { name: 'shearFailover',      bit: WORKER_FLAG_BITS.shearFailover,       default: false, item: 'R2',   group: 'decode',  desc: 'Failover for obliquely viewed (sheared) labels: when the bar-normal scan misses, rescan once along the cluster PCA major axis with bar-tangent averaging (shear band 6-45 deg, max 4 tries/frame)' },
+  { name: 'shearFailover',      bit: WORKER_FLAG_BITS.shearFailover,       default: true,  item: 'R2',   group: 'decode',  desc: 'Failover for obliquely viewed (sheared) labels: when the bar-normal scan misses, rescan once along the cluster PCA major axis with bar-tangent averaging (shear band 6-45 deg, max 4 tries/frame)' },
   { name: 'flowSeed',            bit: null,                                  default: false, item: 'P3',   group: 'motion',  desc: 'Gyro/velocity flow seed and tilt-vs-translation split' },
   { name: 'sweepCapture',        bit: null,                                  default: false, item: 'P6',   group: 'camera',  reload: true,  desc: '30 fps short-shutter sweep capture profile with EV & auto-torch hints' },
   { name: 'fastPoll',            bit: null,                                  default: false, item: 'P7',   group: 'perf',    reload: true,  desc: 'Worker warmup, queued capture & flow-only dispatch on blur skips' },
