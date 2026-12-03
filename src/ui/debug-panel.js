@@ -20,7 +20,7 @@ import {
   setFlag,
   toWorkerMask,
   resetToDefaults,
-} from '../flags.js?v=13';
+} from '../flags.js?v=15';
 
 export const WALL_NORTH_STAR_SEC = 1;
 export const WALL_MILESTONE_SEC = 4;

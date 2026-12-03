@@ -146,6 +146,7 @@ export function createOrientationTracker(opts = {}) {
   const qRxNeg90 = new Float64Array([-Math.SQRT1_2, 0, 0, Math.SQRT1_2]); // Rx(-90 deg): world(+Z up) -> wall(+Y up, -Z fwd)
   const qScreenCorr = new Float64Array([0, 0, 0, 1]);
   const qYawZero = new Float64Array([0, 0, 0, 1]);
+  const qPre = new Float64Array([0, 0, 0, 1]); // `preRotate` accumulator (gravity-zero mode only; legacy mode folds it into qZeroInv)
   const vecTmp = new Float64Array(3);
 
   let screenAngleDeg = (typeof screen !== 'undefined' && screen.orientation && typeof screen.orientation.angle === 'number')
@@ -263,6 +264,10 @@ export function createOrientationTracker(opts = {}) {
       quatMultiply(qYawZero, qTmp, qTmp2);
       quatMultiply(qRxNeg90, qTmp2, qRel);
       quatNormalize(qRel, qRel);
+      if (qPre[3] < 1) { // `preRotate` correction active
+        quatMultiply(qPre, qRel, qTmp);
+        quatNormalize(qTmp, qRel);
+      }
     } else {
       quatMultiply(qZeroInv, qCur, qRel);
     }
@@ -307,6 +312,33 @@ export function createOrientationTracker(opts = {}) {
   function zeroNow() {
     quatConjugate(qCur, qZeroInv);
     quatIdentity(qRel);
+    quatIdentity(qPre);
+  }
+
+  /**
+   * Re-anchors the reference frame by left-multiplying every relative orientation (`qRel = qCorr * qRel`,
+   * including the whole history ring) so a standoff `D` change can move the Zero aim anchor atomically with `D`.
+   * Subsequent samples keep the correction (`qZeroInv = qCorr * qZeroInv`, or `qPre` in gravity-zero mode) until the
+   * next Zero. Zero allocations; the ring pass is O(RING_SIZE) and only runs when `D` is committed.
+   */
+  function preRotate(qCorr) {
+    if (!qCorr) return;
+    for (let i = 0; i < ringCount; i++) {
+      const o = ((ringHead - 1 - i) & RING_MASK) * STRIDE;
+      qTmp[0] = ring[o + 1]; qTmp[1] = ring[o + 2]; qTmp[2] = ring[o + 3]; qTmp[3] = ring[o + 4];
+      quatMultiply(qCorr, qTmp, qTmp2);
+      quatNormalize(qTmp2, qTmp2);
+      ring[o + 1] = qTmp2[0]; ring[o + 2] = qTmp2[1]; ring[o + 3] = qTmp2[2]; ring[o + 4] = qTmp2[3];
+    }
+    if (gravityZeroMode) {
+      quatMultiply(qCorr, qPre, qTmp);
+      quatNormalize(qTmp, qPre);
+    } else {
+      quatMultiply(qCorr, qZeroInv, qTmp);
+      quatNormalize(qTmp, qZeroInv);
+    }
+    quatMultiply(qCorr, qRel, qTmp);
+    quatNormalize(qTmp, qRel);
   }
 
   /**
@@ -323,6 +355,7 @@ export function createOrientationTracker(opts = {}) {
     quatMultiply(targetQuat, qTmp, qZeroInv);
     quatNormalize(qZeroInv, qZeroInv);
     quatMultiply(qZeroInv, qCur, qRel);
+    quatIdentity(qPre);
     const now = performance.now();
     pushRing(now, qRel, wPanDps, wPitchDps);
   }
@@ -361,6 +394,7 @@ export function createOrientationTracker(opts = {}) {
     qYawZero[1] = 0;
     qYawZero[2] = Math.sin(half);
     qYawZero[3] = Math.cos(half);
+    quatIdentity(qPre);
     computeRelFromCur();
     const now = performance.now();
     pushRing(now, qRel, wPanDps, wPitchDps);
@@ -406,6 +440,7 @@ export function createOrientationTracker(opts = {}) {
   function setManualPanTilt(panRightDeg, tiltUpDeg, rollDeg = 0) {
     quatFromPanTiltRollDeg(panRightDeg, tiltUpDeg, rollDeg, qCur);
     quatIdentity(qZeroInv);
+    quatIdentity(qPre);
     quatRelCopyFromCur();
     const now = performance.now();
     pushRing(now, qRel, 0, 0);
@@ -429,6 +464,7 @@ export function createOrientationTracker(opts = {}) {
     ringHead = 0;
     quatIdentity(qCur);
     quatIdentity(qZeroInv);
+    quatIdentity(qPre);
     quatIdentity(qRel);
 
     // Handle iOS Safari DeviceMotion permission first inside user gesture
@@ -775,6 +811,7 @@ export function createOrientationTracker(opts = {}) {
     stop,
     zeroNow,
     zeroToQuaternion,
+    preRotate,
     zeroYawOnly,
     setScreenAngle,
     setDeviceQuaternion,

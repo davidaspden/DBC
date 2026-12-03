@@ -3,7 +3,8 @@
  *
  * Resolution priority: defaults < localStorage['dbc.flags'] < URL ?flags=...
  * Defaults are all false except `overlayAlign`, `decodeAnchor`, `barBloom`,
- * `shearFailover`, `predictRoi`, `latticePredict` and `planeRefine` (on). `requirePrefixStrict` stays off
+ * `shearFailover`, `predictRoi`, `latticePredict`, `planeRefine`, `fcLabelDefaults` and
+ * `autoDistanceFromLabel` (on). `requirePrefixStrict` stays off
  * globally (it would reject non-tsX payloads on the main scanner and in the
  * harness); array.html turns it on in-memory as a page-local default.
  * An explicit `?flags=foo,bar` list is additive:
@@ -87,7 +88,8 @@ export const FLAG_DEFS = Object.freeze([
   { name: 'pauseCtl',            bit: null,                                  default: false, item: 'U4',   group: 'motion',  reload: true,  desc: 'Hold-to-pause & face-down gravity pause' },
 
   // Stream A — Array Logic
-  { name: 'fcLabelDefaults',     bit: null,                                  default: false, item: 'A1',   group: 'array',   reload: true,  desc: 'FC 2x3.5 in label, optics PPM check & tote orientation config' },
+  { name: 'fcLabelDefaults',     bit: null,                                  default: true,  item: 'A1',   group: 'array',   reload: true,  desc: 'FC profile on array.html: 3.5 in label, 11-char tsX, 16W x 14H pitch, 36 in start standoff (off = legacy 6 in label, 14W x 16H, 30 in)' },
+  { name: 'autoDistanceFromLabel', bit: null,                                default: true,  item: 'A11',  group: 'array',   reload: true,  desc: 'Auto standoff D from the decoded label span (3.5 in x 156/176, ray-angle corrected, median-smoothed, [14, 96] in); re-anchors Zero atomically with D' },
   { name: 'conflictHysteresis',  bit: null,                                  default: false, item: 'A2',   group: 'array',   desc: 'Voting hysteresis & decay before flagging CONFLICT' },
   { name: 'dupCheck',            bit: null,                                  default: false, item: 'A3',   group: 'array',   desc: 'Cross-cell duplicate payload detection' },
   { name: 'nudgeDamp',           bit: null,                                  default: false, item: 'A4',   group: 'array',   desc: 'Damped stance-nudge gain with rate cap' },

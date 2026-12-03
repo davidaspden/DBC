@@ -296,6 +296,13 @@ export const PRODUCT_FLAG_COVERAGE = Object.freeze({
     planned: 'R7/S03-S12',
     reason: 'Array FC 2x3.5 in profile & optics config; verified in array.test.js (R7 array-loop adds the in-the-loop check).',
   },
+  autoDistanceFromLabel: {
+    registry: 'product',
+    scenarios: [],
+    tests: [{ file: 'tests/auto-distance.test.js' }, { file: 'tests/flags.test.js' }],
+    planned: 'A11',
+    reason: 'Auto standoff D from the decoded label span with atomic Zero re-anchor (main-thread, no worker bit); tested via auto-distance suite.',
+  },
   conflictHysteresis: {
     registry: 'product',
     scenarios: [],

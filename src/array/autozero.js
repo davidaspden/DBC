@@ -25,6 +25,12 @@ export function createAutoZeroStateMachine(opts = {}) {
     requiredAgreements: opts.requiredAgreements || 2,
     expectedScanDeg: opts.expectedScanDeg ?? 90,
     labelLenIn: opts.labelLenIn || 3.5,
+    // `lenPx` is a decoded start->stop span (156 of 176 modules): pass 156/176 so D is not 12% low. Default 1 = legacy.
+    codeSpanFrac: opts.codeSpanFrac || 1,
+    minD: opts.minD || 6,
+    maxD: opts.maxD || 45,
+    // trustSpan: the span estimate is physical (auto-D quality), so do not veto it against the stale start-D guess
+    trustSpan: Boolean(opts.trustSpan),
   };
 
   let armed = false;
@@ -82,10 +88,10 @@ export function createAutoZeroStateMachine(opts = {}) {
 
     let estD = currentDistanceIn;
     if (lenPx > 30 && focalLengthPx > 0) {
-      const rawD = (focalLengthPx * cfg.labelLenIn) / lenPx;
-      const clampedD = Math.max(6, Math.min(45, rawD));
+      const rawD = (focalLengthPx * cfg.labelLenIn * cfg.codeSpanFrac) / lenPx;
+      const clampedD = Math.max(cfg.minD, Math.min(cfg.maxD, rawD));
       // Check plausibility within +/-35% of current distance estimate (if nominal is plausible)
-      if (currentDistanceIn >= 6 && currentDistanceIn <= 45) {
+      if (!cfg.trustSpan && currentDistanceIn >= 6 && currentDistanceIn <= 45) {
         if (Math.abs(clampedD - currentDistanceIn) / currentDistanceIn > 0.45) {
           return { triggered: false, reason: 'size-mismatch', rawD: Math.round(rawD * 10) / 10 };
         }

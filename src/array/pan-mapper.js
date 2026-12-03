@@ -11,7 +11,7 @@
  *  - Wall lies on Z = 0; camera stands at (Px, Py, D) looking along -Z when qRel = identity.
  */
 
-import { quatRotateVec, quatFromPanTiltRollDeg, quatConjugate } from './orient.js?v=6';
+import { quatRotateVec, quatFromPanTiltRollDeg, quatConjugate, quatMultiply, quatNormalize } from './orient.js?v=15';
 import { FC_PROFILE, computeCode128Modules, resolveTotePitch } from './config.js';
 import { evaluateOptics, estimateModules } from './optics.js';
 import { AXIS_REMAPS, applyAxisRemap } from './setup.js';
@@ -25,6 +25,12 @@ import {
 const DEG_TO_RAD = Math.PI / 180;
 const RAD_TO_DEG = 180 / Math.PI;
 const MIN_WZ_IN = 0.25; // Reject oblique rays > ~75 deg off wall normal
+/** A decodeAnchor start->stop span covers 156 of the 176 modules (code + quiet zones) of a printed label. */
+export const CODE_SPAN_FRAC = 156 / 176;
+const AUTO_D_WIN = 9;      // median window (recent per-read `D` samples)
+const AUTO_D_MIN_WZ = 0.45; // ignore reads > ~63 deg off the wall normal for the span estimate
+const OBS_BUF = 64;        // distinct payloads kept for replay when `D` is committed
+const OBS_STRIDE = 9;      // cx, cy, qx, qy, qz, qw, frameW, frameH, tFrameMs
 
 export function createPanArrayMapper(opts = {}) {
   const useFc = Boolean(opts.fcLabelDefaults);
@@ -49,6 +55,13 @@ export function createPanArrayMapper(opts = {}) {
     snapTolFracY: opts.snapTolFracY || 0.48,
     camSensorOffsetMs: opts.camSensorOffsetMs ?? 50,
     autoDistanceFromLabel: Boolean(opts.autoDistanceFromLabel),
+    // auto-D (`autoDistanceFromLabel`): bounds, commit hysteresis and call-back (atomic D + Zero re-anchor)
+    autoDMinIn: opts.autoDMinIn || 14,
+    autoDMaxIn: opts.autoDMaxIn || 96,
+    autoDMinSamples: opts.autoDMinSamples || 3,
+    autoDCommitFrac: opts.autoDCommitFrac || 0.04,
+    autoDCommitGapMs: opts.autoDCommitGapMs ?? 250,
+    onStandoffCommit: typeof opts.onStandoffCommit === 'function' ? opts.onStandoffCommit : null,
     invertPan: Boolean(opts.invertPan),
     invertTilt: Boolean(opts.invertTilt),
     // Wave 2 Stream A feature flags (all default OFF -> legacy behavior byte-identical)
@@ -85,6 +98,35 @@ export function createPanArrayMapper(opts = {}) {
 
   // A8 (`panKalman`): pre-allocated 3-state residual Kalman filter
   const kalman = createPanKalmanFilter({ camSensorOffsetMs: cfg.camSensorOffsetMs });
+
+  // auto-D state (all typed arrays pre-allocated; nothing allocates per observation)
+  const autoD = {
+    win: new Float64Array(AUTO_D_WIN),
+    sorted: new Float64Array(AUTO_D_WIN),
+    n: 0,
+    head: 0,
+    samples: 0,
+    rejected: 0,
+    est: 0,         // current median estimate (in), 0 = none yet
+    lastCommitMs: -1e12,
+    commits: 0,
+    hold: false,    // manual standoff (slider) holds auto-D until the next reset
+    frozen: false,  // replay buffer filled up: D no longer changes mid-scan
+  };
+  // Zero anchor (what the last Zero meant): 0 none, 1 aim (centre stance), 2 in-front stance
+  const anchor = { kind: 0, row: null, col: null, pitchDeg: 0, px: 0, py: 0 };
+  // distinct-payload observation replay buffer (last read per payload)
+  const obsBuf = new Float64Array(OBS_BUF * OBS_STRIDE);
+  const obsPay = new Array(OBS_BUF).fill('');
+  const obsMeta = new Array(OBS_BUF).fill(null); // { lenPx, prefixOk, consensus, lenIsCodeSpan } (reused objects)
+  let obsN = 0;
+  const qCorr = new Float64Array([0, 0, 0, 1]);
+  const qAimOld = new Float64Array(4);
+  const qConjTmp = new Float64Array(4);
+  const qObs = new Float64Array(4); // corrected copy of the current observation's qRel
+  const qRepTmp = new Float64Array(4);
+  const qRepTmp2 = new Float64Array(4);
+  const segScratch = new Float64Array(3);
 
   // Scratch vectors & reusable footprint buffers (A9 zero hot-loop allocations)
   const rayScratch = new Float64Array(3);
@@ -429,19 +471,24 @@ export function createPanArrayMapper(opts = {}) {
    * @param {number} frameH
    */
   function addObservation(obs, qRel, frameW, frameH) {
+    let q = qRel;
+    if (autoDActive()) {
+      if (autoDUpdate(obs, qRel, frameW, frameH)) {
+        // D was committed (and the Zero anchor re-anchored with it): this frame's quaternion is stale by `qCorr`
+        quatMultiply(qCorr, qRel, qObs);
+        quatNormalize(qObs, qObs);
+        q = qObs;
+      }
+    }
+    const res = placeObservation(obs, q, frameW, frameH);
+    if (autoDActive() && !autoD.frozen) storeObservation(obs, q, frameW, frameH);
+    return res;
+  }
+
+  function placeObservation(obs, qRel, frameW, frameH) {
     const proj = projectPixelToWall(qRel, obs.cx, obs.cy, frameW, frameH);
     if (!proj.ok) {
       return { placed: false, reason: 'oblique', proj };
-    }
-
-    // Optional gentle standoff update from physical label pixel length (opt-in only, so
-    // testing with non-6" labels or desk mockups never corrupts user standoff / 2-corner cal)
-    if (cfg.autoDistanceFromLabel && !stance.calibratedTwoCorner && obs.lenPx && obs.lenPx > 60) {
-      const fPx = getFocalLengthPx(frameW, frameH);
-      const dObs = (fPx * cfg.labelLenIn * proj.wzIn) / obs.lenPx;
-      if (dObs >= 10 && dObs <= 70) {
-        stance.d = stance.d * 0.85 + dObs * 0.15;
-      }
     }
 
     const col = Math.round(proj.colFloat);
@@ -542,7 +589,7 @@ export function createPanArrayMapper(opts = {}) {
       stance.driftSigmaIn = Math.round(computeDriftSigmaIn(stance.d, panRad, dtSec) * 100) / 100;
 
       // Angle-compensated standoff distance refinement from label height `lenPx`
-      if (obs.lenPx > 20) {
+      if (obs.lenPx > 20 && !cfg.autoDistanceFromLabel) { // auto-D owns `D` when enabled (it re-anchors Zero atomically)
         const dSol = solveDistanceFromLabel({
           fPx: getFocalLengthPx(frameW, frameH),
           labelLenIn: cfg.labelLenIn,
@@ -614,6 +661,195 @@ export function createPanArrayMapper(opts = {}) {
     return { placed: true, cell, proj, errIn };
   }
 
+
+  // ---------------------------------------------------------------------------------------------
+  // auto-D (`autoDistanceFromLabel`): perpendicular wall distance from the decoded label span
+  // ---------------------------------------------------------------------------------------------
+
+  function autoDActive() {
+    return cfg.autoDistanceFromLabel && !autoD.hold && !stance.calibratedTwoCorner && cfg.axisRemapId === 0;
+  }
+
+  /**
+   * Perpendicular wall distance `D` implied by one decoded label span `lenPx` seen through `qRel` at pixel `(px, py)`.
+   * A label of physical length `L` (vertical on the wall for ladder, horizontal for picket) sits at ray range
+   * `rho = D / wz` and camera depth `w = rho * invLen` (`invLen = 1 / |(u, v, 1)|`). Projecting the small segment
+   * through the pinhole gives `lenPx = f L g / w` with `g = |(sx - u sw, sy - v sw)|` the segment direction in camera
+   * axes (`sw` = its forward component). Hence `D = f L g wz / (lenPx invLen)`. This replaces the old
+   * `f L wz / lenPx`, which ignored `g / invLen` (off-axis foreshortening) and the 156/176 decoded-span ratio.
+   * Returns 0 when the geometry is unusable.
+   */
+  function estimateDFromSpan(qRel, px, py, frameW, frameH, lenPx, lenIsCodeSpan) {
+    const fPx = getFocalLengthPx(frameW, frameH);
+    const u = (px - frameW * 0.5) / fPx;
+    const v = -(py - frameH * 0.5) / fPx;
+    const invLen = 1 / Math.hypot(u, v, 1);
+    quatRotateVec(qRel, u * invLen, v * invLen, -invLen, rotScratch);
+    const wz = -rotScratch[2];
+    if (wz < AUTO_D_MIN_WZ) return 0;
+    // wall segment direction -> camera axes
+    quatConjugate(qRel, qConjTmp);
+    if (cfg.labelOrientation === 'picket') quatRotateVec(qConjTmp, 1, 0, 0, segScratch);
+    else quatRotateVec(qConjTmp, 0, 1, 0, segScratch);
+    const sw = -segScratch[2];
+    const gx = segScratch[0] - u * sw;
+    const gy = segScratch[1] - v * sw;
+    const g = Math.hypot(gx, gy);
+    if (!(g > 0.2)) return 0; // segment pointing along the viewing ray: no usable length
+    const L = cfg.labelLenIn * (lenIsCodeSpan ? CODE_SPAN_FRAC : 1);
+    return (fPx * L * g * wz) / (lenPx * invLen);
+  }
+
+  function medianOfWindow() {
+    const n = autoD.n;
+    for (let i = 0; i < n; i++) autoD.sorted[i] = autoD.win[i];
+    for (let i = 1; i < n; i++) {
+      const x = autoD.sorted[i];
+      let j = i - 1;
+      while (j >= 0 && autoD.sorted[j] > x) { autoD.sorted[j + 1] = autoD.sorted[j]; j--; }
+      autoD.sorted[j + 1] = x;
+    }
+    return (n & 1) ? autoD.sorted[n >> 1] : 0.5 * (autoD.sorted[(n >> 1) - 1] + autoD.sorted[n >> 1]);
+  }
+
+  /** Feeds one read into the auto-D window; commits `D` (atomically with the Zero anchor) when it moved > hysteresis. */
+  function autoDUpdate(obs, qRel, frameW, frameH) {
+    if (!(obs.lenPx > 60)) return false;
+    const d = estimateDFromSpan(qRel, obs.cx, obs.cy, frameW, frameH, obs.lenPx, obs.lenIsCodeSpan === true);
+    if (!(d >= cfg.autoDMinIn && d <= cfg.autoDMaxIn)) { autoD.rejected++; return false; }
+    if (autoD.n >= 5 && autoD.est > 0 && Math.abs(d - autoD.est) > 0.4 * autoD.est) { autoD.rejected++; return false; }
+    autoD.win[autoD.head] = d;
+    autoD.head = (autoD.head + 1) % AUTO_D_WIN;
+    if (autoD.n < AUTO_D_WIN) autoD.n++;
+    autoD.samples++;
+    if (autoD.n < cfg.autoDMinSamples) return false;
+    autoD.est = medianOfWindow();
+    if (autoD.frozen) return false;
+    const now = obs.tFrameMs || 0;
+    if (Math.abs(autoD.est - stance.d) / stance.d <= cfg.autoDCommitFrac) return false;
+    if (now - autoD.lastCommitMs < cfg.autoDCommitGapMs) return false;
+    autoD.lastCommitMs = now;
+    autoD.commits++;
+    commitStandoff(autoD.est, 'auto');
+    return true;
+  }
+
+  function storeObservation(obs, qRel, frameW, frameH) {
+    let slot = -1;
+    for (let i = 0; i < obsN; i++) if (obsPay[i] === obs.payload) { slot = i; break; }
+    if (slot < 0) {
+      if (obsN >= OBS_BUF) { autoD.frozen = true; return; } // too many reads to replay safely: D stays put
+      slot = obsN++;
+      obsPay[slot] = obs.payload;
+      obsMeta[slot] = { lenPx: 0, prefixOk: 0, consensus: 0, lenIsCodeSpan: false };
+    }
+    const o = slot * OBS_STRIDE;
+    obsBuf[o] = obs.cx; obsBuf[o + 1] = obs.cy;
+    obsBuf[o + 2] = qRel[0]; obsBuf[o + 3] = qRel[1]; obsBuf[o + 4] = qRel[2]; obsBuf[o + 5] = qRel[3];
+    obsBuf[o + 6] = frameW; obsBuf[o + 7] = frameH; obsBuf[o + 8] = obs.tFrameMs || 0;
+    const m = obsMeta[slot];
+    m.lenPx = obs.lenPx || 0; m.prefixOk = obs.prefixOk || 0; m.consensus = obs.consensus || 0; m.lenIsCodeSpan = obs.lenIsCodeSpan === true;
+  }
+
+  function clearObservations() {
+    obsN = 0;
+    autoD.frozen = false;
+  }
+
+  /**
+   * Declares what the last Zero meant so a later `D` change can move the anchor with it:
+   * `kind` 'aim' (aim ray at cell `(row, col)`, `null` = wall centre, centre stance), 'in-front' (stance in front of the
+   * cell, elevation `pitchDeg`) or 'none'. Clears the replay buffer (reads before a re-Zero are meaningless).
+   */
+  function setZeroAnchor(kind, row = null, col = null, pitchDeg = 0) {
+    anchor.kind = kind === 'aim' ? 1 : (kind === 'in-front' ? 2 : 0);
+    anchor.row = row;
+    anchor.col = col;
+    anchor.pitchDeg = pitchDeg;
+    anchor.px = stance.px;
+    anchor.py = stance.py;
+    clearObservations();
+  }
+
+  /**
+   * Atomically sets the standoff: `stance.d` and the Zero aim anchor change together (the returned/ reported `qCorr`
+   * = `aim(newD) * conj(aim(oldD))` must be left-multiplied onto every relative orientation, which `onStandoffCommit`
+   * consumers do via `orient.preRotate(qCorr)`). Reads stored since the Zero are re-placed under the new geometry, so
+   * nothing recorded under the stale `D` survives.
+   * @returns {Float64Array|null} the correction quaternion (shared scratch; copy if kept) or null when unchanged
+   */
+  function commitStandoff(newD, source = 'manual') {
+    const oldD = stance.d;
+    const nd = Math.max(4, newD);
+    if (!(Math.abs(nd - oldD) > 1e-9)) return null;
+    quatIdentity4(qCorr);
+    if (anchor.kind === 1) {
+      const a = getAimQuaternionForCell(anchor.row, anchor.col); // at oldD
+      for (let i = 0; i < 4; i++) qAimOld[i] = a.quat[i];
+      stance.d = nd;
+      const b = getAimQuaternionForCell(anchor.row, anchor.col); // at newD
+      quatConjugate(qAimOld, qConjTmp);
+      quatMultiply(b.quat, qConjTmp, qCorr);
+      quatNormalize(qCorr, qCorr);
+    } else {
+      stance.d = nd;
+    }
+    cfg.distanceIn = nd;
+    // stance offsets: re-derive from the anchor, then replay the stored reads
+    if (anchor.kind === 2) setInFrontStanceForCell(anchor.row, anchor.col, anchor.pitchDeg);
+    else { stance.px = anchor.px; stance.py = anchor.py; }
+    stance.yawTrimRad = 0;
+    stance.pitchTrimRad = 0;
+    stance.stanceWarning = false;
+    kalman.reset(0, 0, 0);
+    // replay
+    for (let i = 0; i < cells.length; i++) clearCell(i);
+    unplaced = [];
+    duplicateEvents = [];
+    payloadToCellIdx.clear();
+    const n = obsN;
+    for (let i = 0; i < n; i++) {
+      const o = i * OBS_STRIDE;
+      qRepTmp[0] = obsBuf[o + 2]; qRepTmp[1] = obsBuf[o + 3]; qRepTmp[2] = obsBuf[o + 4]; qRepTmp[3] = obsBuf[o + 5];
+      quatMultiply(qCorr, qRepTmp, qRepTmp2);
+      quatNormalize(qRepTmp2, qRepTmp2);
+      obsBuf[o + 2] = qRepTmp2[0]; obsBuf[o + 3] = qRepTmp2[1]; obsBuf[o + 4] = qRepTmp2[2]; obsBuf[o + 5] = qRepTmp2[3];
+      const m = obsMeta[i];
+      placeObservation(
+        { payload: obsPay[i], cx: obsBuf[o], cy: obsBuf[o + 1], lenPx: m.lenPx, prefixOk: m.prefixOk, consensus: m.consensus, tFrameMs: obsBuf[o + 8] },
+        qRepTmp2, obsBuf[o + 6], obsBuf[o + 7]
+      );
+    }
+    if (cfg.onStandoffCommit) cfg.onStandoffCommit({ oldD, newD: nd, source, qCorr, replayed: n });
+    return qCorr;
+  }
+
+  /** Manual standoff (slider): atomic D + anchor, and auto-D holds until the next `resetAll`. */
+  function setStandoff(newD, opts2 = null) {
+    const manual = !opts2 || opts2.manual !== false;
+    if (manual) autoD.hold = true;
+    return commitStandoff(newD, manual ? 'manual' : 'api');
+  }
+
+  function holdAutoD(hold) { autoD.hold = Boolean(hold); }
+
+  function getAutoDState() {
+    return {
+      enabled: cfg.autoDistanceFromLabel,
+      active: autoDActive(),
+      hold: autoD.hold,
+      frozen: autoD.frozen,
+      estIn: autoD.est,
+      dIn: stance.d,
+      samples: autoD.samples,
+      rejected: autoD.rejected,
+      commits: autoD.commits,
+      buffered: obsN,
+    };
+  }
+
+  function quatIdentity4(q) { q[0] = 0; q[1] = 0; q[2] = 0; q[3] = 1; }
+
   /**
    * A5 (`driftFromLabel`): Re-anchors camera stance `(px, py)` using the decoded barcode's
    * exact pixel coordinates `(obs.cx, obs.cy)` rather than frame center. Rejects large jumps
@@ -677,6 +913,11 @@ export function createPanArrayMapper(opts = {}) {
     kalman.reset(0, 0, 0);
     duplicateEvents = [];
     rebuildGrid();
+    clearObservations();
+    autoD.hold = false;
+    autoD.n = 0; autoD.head = 0; autoD.est = 0; autoD.samples = 0; autoD.rejected = 0;
+    autoD.lastCommitMs = -1e12;
+    anchor.px = 0; anchor.py = 0;
   }
 
   function updateConfig(patch) {
@@ -773,6 +1014,12 @@ export function createPanArrayMapper(opts = {}) {
     getCameraFootprint,
     getAimQuaternionForCell,
     getStartCornerAim,
+    setZeroAnchor,
+    commitStandoff,
+    setStandoff,
+    holdAutoD,
+    getAutoDState,
+    estimateDFromSpan,
     setInFrontStanceForCell,
     getOpticsReport,
     anchorAimToCell,

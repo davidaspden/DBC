@@ -56,7 +56,7 @@ test('every product flag has a known group and the four hurt flags are marked wa
     assert.equal(row.default, false);
   }
   const defaultsOn = all.filter((f) => f.default).map((f) => f.name).sort();
-  assert.deepEqual(defaultsOn, ['barBloom', 'decodeAnchor', 'latticePredict', 'overlayAlign', 'planeRefine', 'predictRoi', 'shearFailover']);
+  assert.deepEqual(defaultsOn, ['autoDistanceFromLabel', 'barBloom', 'decodeAnchor', 'fcLabelDefaults', 'latticePredict', 'overlayAlign', 'planeRefine', 'predictRoi', 'shearFailover']);
 });
 
 test('flag source badges: default, localStorage, URL (including none / minus / all)', () => {

@@ -1,11 +1,11 @@
 import { startCamera, stopCamera, setTorch, listVideoDevices, getExposureInfo, setExposure, pickBackCameras, resPresetSize, cycleResPreset, formatGrantedRes, DEFAULT_RES_PRESET } from '../camera.js?v=9';
-import { isOn, setFlag, describe, toWorkerMask, WORKER_FLAG_BITS, resetToDefaults, applyTransientDefaults } from '../flags.js?v=13';
-import { mountDebugPanel } from '../ui/debug-panel.js?v=13';
+import { isOn, setFlag, describe, toWorkerMask, WORKER_FLAG_BITS, resetToDefaults, applyTransientDefaults } from '../flags.js?v=15';
+import { mountDebugPanel } from '../ui/debug-panel.js?v=15';
 import { buildDebugPipelineSlot, bindDebugPipeline, renderDebugPipeline } from '../ui/debug-pipeline.js?v=12';
 import { mountTapeHelp } from '../ui/tape-help.js';
-import { createOrientationTracker, extractPanTiltRollDeg } from './orient.js?v=6';
-import { createPanArrayMapper } from './pan-mapper.js?v=6';
-import { createAutoZeroStateMachine } from './autozero.js?v=6';
+import { createOrientationTracker, extractPanTiltRollDeg } from './orient.js?v=15';
+import { createPanArrayMapper, CODE_SPAN_FRAC } from './pan-mapper.js?v=15';
+import { createAutoZeroStateMachine } from './autozero.js?v=15';
 import { createSlideWallMapper } from '../wallmap.js?v=6';
 import { assessBlurGate, sanitizeExposureSec } from './blur.js?v=7';
 import { computeViewTransform, mapRectToHud } from './viewmap.js?v=6';
@@ -19,7 +19,7 @@ import { buildPlainTapeSidecar, downloadPlainTapeSidecar } from '../tape/sidecar
 import {
   createWorkerHints, projectCells, fillPredictedRois, fillLockedRects,
   createLockCarry, lockCarryMatches, resetLockCarry, recordLockObservation, fillCarriedRois,
-} from './worker-hints.js?v=14';
+} from './worker-hints.js?v=15';
 import * as motionPredict from '../motion/predict.js';
 
 const YUV_Y_FIRST_FORMATS = new Set(['I420', 'I420A', 'NV12', 'I422', 'I444']);
@@ -148,14 +148,19 @@ const flagFullBleed = isOn('arrayFullBleed');
 const flagPredictCrop = isOn('predictCrop');
 const flagTapeRecord = isOn('tapeRecord');
 
+const flagAutoD = isOn('autoDistanceFromLabel');
+const FC_START_STANDOFF_IN = 36; // initial guess for a 4x4 FC wall stand-back (auto-D replaces it after ~3 reads)
+
 const orient = createOrientationTracker({ gravityZero: flagGravityZero });
 const mapper = createPanArrayMapper({
   cols: 4,
   rows: 4,
   toteOrientation: flagFcDefaults ? '16Wx14H' : '14Wx16H',
-  distanceIn: flagFcDefaults ? 12 : 30,
+  distanceIn: flagFcDefaults ? FC_START_STANDOFF_IN : 30,
   hfovDeg: 70.7,
   fcLabelDefaults: flagFcDefaults,
+  autoDistanceFromLabel: flagAutoD,
+  onStandoffCommit: onStandoffCommit,
   conflictHysteresis: isOn('conflictHysteresis'),
   dupCheck: isOn('dupCheck'),
   nudgeDamp: isOn('nudgeDamp'),
@@ -163,6 +168,17 @@ const mapper = createPanArrayMapper({
   panKalman: flagPanKalman,
   allocCleanup: flagAllocCleanup,
 });
+// auto-D / manual standoff change: the mapper has already moved D and the Zero anchor together and replayed the stored reads;
+// here the orientation tracker takes the matching anchor correction so every later qRel is consistent with the new D.
+let standoffEpoch = 0;
+function onStandoffCommit(info) {
+  standoffEpoch++;
+  orient.preRotate(info.qCorr);
+  if (lockCarry) resetLockCarry(lockCarry); // carried lock residuals were measured against the old D projection
+  const d = info.newD;
+  rngStandoff.value = String(Math.round(Math.max(Number(rngStandoff.min) || 14, Math.min(Number(rngStandoff.max) || 96, d))));
+  lblStandoff.textContent = `${d.toFixed(1)} in (${info.source === 'auto' ? 'auto' : 'manual'})`;
+}
 // A10 (`slideMap`): close-range 8-12 in slide mapper paired with W13 optical flow
 let slideModeActive = flagSlideMap;
 let slideMapper = createSlideWallMapper({
@@ -179,6 +195,10 @@ let lastSlideFrameMs = 0;
 const autoZero = createAutoZeroStateMachine({
   expectedScanDeg: mapper.cfg.labelOrientation === 'picket' ? 0 : 90,
   labelLenIn: mapper.cfg.labelLenIn,
+  codeSpanFrac: flagAutoD ? CODE_SPAN_FRAC : 1,
+  minD: flagAutoD ? mapper.cfg.autoDMinIn : 6,
+  maxD: flagAutoD ? mapper.cfg.autoDMaxIn : 45,
+  trustSpan: flagAutoD,
 });
 let zeroUndoSnap = null;
 let standMode = flagGravityZero ? 'in-front' : 'centre';
@@ -199,7 +219,7 @@ numPayloadChars.value = String(mapper.cfg.payloadChars);
 if (flagFcDefaults) {
   selLayout.value = '4x4-fc-16x14';
   rngStandoff.value = String(mapper.cfg.distanceIn);
-  lblStandoff.textContent = `${mapper.cfg.distanceIn} in (FC)`;
+  lblStandoff.textContent = flagAutoD ? `${mapper.cfg.distanceIn} in (start, auto)` : `${mapper.cfg.distanceIn} in (FC)`;
 }
 if (flagFastShutter || flagRowGuide) btnShutter.hidden = false;
 if (flagArrayDim) btnDim.hidden = false;
@@ -520,6 +540,7 @@ worker.onmessage = (ev) => {
     : (msg.detected === 1 && msg.payload ? [msg] : []);
 
   let gotNewCell = false;
+  let frameEpoch = standoffEpoch;
   for (const d of dets) {
     if (!d.payload) continue;
 
@@ -541,7 +562,10 @@ worker.onmessage = (ev) => {
       });
       if (az.triggered) {
         zeroUndoSnap = { px: mapper.stance.px, py: mapper.stance.py, d: mapper.stance.d, startCorner: app.startCorner };
-        mapper.stance.d = az.estimatedDistanceIn;
+        mapper.stance.d = az.estimatedDistanceIn; // D first, then Zero re-derives the aim anchor from it (atomic)
+        mapper.cfg.distanceIn = az.estimatedDistanceIn;
+        rngStandoff.value = String(Math.round(Math.max(Number(rngStandoff.min) || 14, Math.min(Number(rngStandoff.max) || 96, az.estimatedDistanceIn))));
+        lblStandoff.textContent = `${az.estimatedDistanceIn} in (auto zero)`;
         applyZeroAtCorner(app.startCorner);
         btnAutoZero.classList.remove('active');
         btnAutoZero.textContent = 'Auto Zero';
@@ -576,6 +600,7 @@ worker.onmessage = (ev) => {
         cx: d.roiCenterX,
         cy: d.roiCenterY,
         lenPx: d.roiMajorLen,
+        lenIsCodeSpan: true, // worker `roiMajorLen` of a decoded label is its start->stop span (156/176 of the printed label)
         consensus: d.consensusCount,
         prefixOk: d.prefixOk,
         tFrameMs,
@@ -584,6 +609,11 @@ worker.onmessage = (ev) => {
       app.frameW,
       app.frameH
     );
+    if (standoffEpoch !== frameEpoch) {
+      // auto-D just re-anchored Zero with a new D: this frame's later detections need the corrected quaternion
+      frameEpoch = standoffEpoch;
+      orient.getQuaternionAt(tFrameMs - mapper.cfg.camSensorOffsetMs, qFrame);
+    }
     if (res.placed && cellStateSnap[res.cell.index] === 0) {
       gotNewCell = true;
     }
@@ -1375,6 +1405,16 @@ function applyZeroAtCorner(corner) {
     app.manualTiltDeg = aim.tiltDeg;
     orient.setManualPanTilt(aim.panDeg, aim.tiltDeg, 0);
   }
+  {
+    // tell the mapper what this Zero meant so a later D change moves the anchor with D
+    const aRow = corner === 'center' ? null : 0;
+    const aCol = corner === 'top-left' ? 0 : (corner === 'top-right' ? mapper.cfg.cols - 1 : null);
+    if (orient.getStatus().active && flagGravityZero && standMode === 'in-front') {
+      mapper.setZeroAnchor('in-front', aRow, aCol, orient.getSetupInfo().pitchDeg);
+    } else {
+      mapper.setZeroAnchor('aim', aRow, aCol);
+    }
+  }
   if (slideModeActive) {
     const startCol = corner === 'top-right' ? mapper.cfg.cols - 1 : 0;
     slideMapper.anchorPoseToCell(0, startCol);
@@ -1780,9 +1820,9 @@ selLayout.addEventListener('change', () => {
 
 rngStandoff.addEventListener('input', () => {
   const d = Number(rngStandoff.value);
-  lblStandoff.textContent = `${d} in`;
+  lblStandoff.textContent = `${d} in (manual)`;
   mapper.stance.calibratedTwoCorner = false;
-  mapper.updateConfig({ distanceIn: d });
+  mapper.setStandoff(d); // atomic D + Zero re-anchor; manual D holds auto-D until Reset
 });
 
 selToteOrient.addEventListener('change', () => {
