@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="theme-color" content="#090d14">
+  <title>DBC — Motion Lab</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    :root {
+      --bg: #090d14; --surface: #0f172a; --surface-2: #162033; --border: rgba(148, 163, 184, 0.24);
+      --text: #f1f5f9; --muted: #94a3b8; --accent: #38bdf8; --primary: #0ea5e9;
+      --green: #22c55e; --amber: #f59e0b; --red: #ef4444;
+    }
+    html, body { margin: 0; padding: 0; min-height: 100%; background: var(--bg); color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; -webkit-font-smoothing: antialiased; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .page { max-width: 760px; margin: 0 auto; padding: max(14px, env(safe-area-inset-top)) 12px 28px; display: flex; flex-direction: column; gap: 12px; }
+    header { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+    h1 { margin: 0; font-size: 20px; font-weight: 800; }
+    .links a { color: var(--accent); text-decoration: none; font-size: 13px; font-weight: 600; padding: 6px 10px; margin-left: 6px;
+      border-radius: 8px; border: 1px solid rgba(56, 189, 248, 0.35); background: rgba(14, 165, 233, 0.1); }
+    .intro { margin: 0; font-size: 13px; line-height: 1.5; color: #cbd5e1; }
+    .card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 12px; display: flex; flex-direction: column; gap: 10px; }
+    .card h2 { margin: 0; font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--accent); display: flex; justify-content: space-between; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; }
+    button { flex: 1 1 auto; min-height: 44px; padding: 0 14px; border-radius: 10px; border: 1px solid rgba(148, 163, 184, 0.35);
+      background: #1e293b; color: var(--text); font: inherit; font-size: 14px; font-weight: 700; cursor: pointer; touch-action: manipulation; }
+    button.primary { background: var(--primary); border-color: var(--accent); color: #04121d; }
+    button.rec { background: var(--red); border-color: #fca5a5; color: #fff; }
+    button:disabled { opacity: 0.45; }
+    label.f { display: flex; flex-direction: column; gap: 3px; font-size: 11px; color: var(--muted); flex: 1 1 110px; }
+    label.f input, label.f select { min-height: 38px; padding: 0 8px; border-radius: 8px; border: 1px solid var(--border);
+      background: var(--surface-2); color: var(--text); font: inherit; font-size: 14px; }
+    label.chk { display: flex; align-items: center; gap: 6px; font-size: 13px; color: #cbd5e1; flex: 1 1 140px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(112px, 1fr)); gap: 8px; }
+    .m { background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px; padding: 8px 9px; display: flex; flex-direction: column; gap: 2px; }
+    .m .k { font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
+    .m .v { font-size: 17px; font-weight: 700; }
+    .m .s { font-size: 11px; color: var(--muted); }
+    #dir-big { font-size: 34px; line-height: 1; }
+    canvas { width: 100%; background: #070b12; border: 1px solid var(--border); border-radius: 10px; display: block; }
+    .status { font-size: 12px; color: var(--muted); min-height: 16px; }
+    .status.err { color: var(--red); }
+    .status.ok { color: var(--green); }
+    #events { max-height: 180px; overflow: auto; font-size: 11px; line-height: 1.45; color: #cbd5e1; white-space: pre; }
+    .legend { font-size: 11px; color: var(--muted); display: flex; gap: 10px; flex-wrap: wrap; }
+    .legend i { display: inline-block; width: 10px; height: 3px; margin-right: 4px; vertical-align: middle; }
+    details summary { cursor: pointer; font-size: 13px; color: var(--accent); }
+    details p { font-size: 12px; line-height: 1.5; color: #cbd5e1; margin: 6px 0; }
+  </style>
+</head>
+<body>
+  <div class="page">
+    <header>
+      <h1>Motion Lab</h1>
+      <span class="links"><a href="./index.html">Scanner</a><a href="./array.html">Array Scan</a><a href="./diag.html">Device check</a></span>
+    </header>
+    <p class="intro">Hold the phone still for a second, hit <b>Start</b>, do your sweep (or a 4&times;4 serpentine), then <b>Stop</b>.
+      The lab shows what the gyro + accelerometer can tell us inside one second: direction, reversals, row switches,
+      rough distances, approach, and a motion-blur vector. Nothing here touches the scanner.</p>
+
+    <section class="card">
+      <h2><span>Record</span><span id="state" class="mono">idle</span></h2>
+      <div class="row">
+        <button id="btn-start" class="primary" type="button">Start</button>
+        <button id="btn-stop" type="button" disabled>Stop</button>
+        <button id="btn-demo" type="button">Synthetic demo</button>
+      </div>
+      <div class="row">
+        <label class="f">Standoff D (in)<input id="in-d" type="number" value="36" min="10" max="150" step="1" inputmode="decimal"></label>
+        <label class="f">Exposure 1/x s<input id="in-exp" type="number" value="120" min="15" max="2000" step="1" inputmode="numeric"></label>
+        <label class="f">Frame<select id="in-res">
+          <option value="2160x3840" selected>4K portrait 2160&times;3840</option>
+          <option value="1080x1920">1080p portrait 1080&times;1920</option>
+          <option value="3840x2160">4K landscape 3840&times;2160</option>
+          <option value="1920x1080">1080p landscape 1920&times;1080</option>
+        </select></label>
+        <label class="f">Tote pitch H (in)<input id="in-ph" type="number" value="14" min="4" max="40" step="0.5" inputmode="decimal"></label>
+      </div>
+      <div class="row">
+        <label class="chk"><input id="chk-fuse" type="checkbox" checked> Fuse accel into direction/rows</label>
+        <label class="chk"><input id="chk-invpan" type="checkbox"> Invert pan</label>
+        <label class="chk"><input id="chk-invtilt" type="checkbox"> Invert tilt</label>
+      </div>
+      <div id="status" class="status mono">Ready. Needs HTTPS and a real device; desktop Chrome has no motion sensors (try Synthetic demo).</div>
+    </section>
+
+    <section class="card">
+      <h2><span>Live</span><span id="rate" class="mono">0 Hz</span></h2>
+      <div class="grid">
+        <div class="m"><span class="k">Direction</span><span class="v" id="dir-big">&middot;</span><span class="s" id="dir-conf">conf 0.00</span></div>
+        <div class="m"><span class="k">Reversals</span><span class="v" id="v-rev">0</span><span class="s" id="v-strokes">0 strokes</span></div>
+        <div class="m"><span class="k">Row switches</span><span class="v" id="v-rows">0</span><span class="s" id="v-rowsmoved">net 0</span></div>
+        <div class="m"><span class="k">Pan / tilt rate</span><span class="v mono" id="v-rates">0 / 0</span><span class="s">deg/s</span></div>
+        <div class="m"><span class="k">Roll rate</span><span class="v mono" id="v-roll">0</span><span class="s" id="v-still">still</span></div>
+        <div class="m"><span class="k">Gyro&times;D aim</span><span class="v mono" id="v-xy">0, 0</span><span class="s" id="v-sigma">&plusmn;0 in</span></div>
+        <div class="m"><span class="k">Accel aim (fused)</span><span class="v mono" id="v-fuse">0, 0</span><span class="s">in (x, y&darr;)</span></div>
+        <div class="m"><span class="k">&Delta;D / approach</span><span class="v mono" id="v-dd">0</span><span class="s" id="v-app">steady</span></div>
+        <div class="m"><span class="k">Blur</span><span class="v mono" id="v-blur">0 px</span><span class="s" id="v-blurm">0.0 modules</span></div>
+        <div class="m"><span class="k">Sensors</span><span class="v mono" id="v-src">-</span><span class="s" id="v-lin">linear: -</span></div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2><span>Results</span><span id="summary" class="mono"></span></h2>
+      <div class="legend"><span><i style="background:#38bdf8"></i>pan</span><span><i style="background:#f59e0b"></i>tilt</span><span><i style="background:#64748b"></i>OS orient &beta;/&gamma; (rel)</span></div>
+      <canvas id="cv-angle" height="170"></canvas>
+      <div class="legend"><span><i style="background:#38bdf8"></i>lin x</span><span><i style="background:#22c55e"></i>lin y</span><span><i style="background:#f59e0b"></i>lin z (fwd/back)</span></div>
+      <canvas id="cv-acc" height="150"></canvas>
+      <div class="legend"><span><i style="background:#94a3b8"></i>gyro&times;D</span><span><i style="background:#f472b6"></i>accel</span><span>coloured = fused path per stroke &middot; &#9679; reversal &middot; &#9670; row</span></div>
+      <canvas id="cv-path" height="300"></canvas>
+      <div class="legend"><span><i style="background:#ef4444"></i>blur px / exposure</span><span><i style="background:#22c55e"></i>1 module</span><span><i style="background:#38bdf8"></i>&Delta;D in (&plusmn;&sigma;)</span></div>
+      <canvas id="cv-blur" height="170"></canvas>
+      <div class="row">
+        <button id="btn-export" type="button" disabled>Export JSON</button>
+        <button id="btn-import" type="button">Import JSON</button>
+        <input id="file-import" type="file" accept=".json,application/json" hidden>
+      </div>
+      <div id="events" class="mono">No recording yet.</div>
+    </section>
+
+    <details class="card">
+      <summary>How to read this</summary>
+      <p><b>Axes</b>: portrait phone, back camera at the wall. Pan + = camera aimed right, tilt + = camera aimed up. Row switches count tote-pitch moves; reversals are horizontal direction flips within 0.7 s.</p>
+      <p><b>Gyro&times;D</b> is where the aim point moved on the wall for a pure rotation. <b>Fused</b> adds the camera's own sideways travel from the accelerometer (double integrated, zero-velocity reset when you pause), so it also catches side-steps.</p>
+      <p><b>&Delta;D</b> is forward/back travel along the camera axis since the last still moment (a cross-check for auto-D when you step in). It drifts quickly: trust it for steps of a hand's length, not centimetres.</p>
+      <p><b>Blur</b> is how many pixels the scene smears during one exposure at the current angular rate. Smear along the bars is harmless; across them is what kills a decode.</p>
+      <p>Send a recording back with <b>Export JSON</b> (it includes every raw sample and your settings).</p>
+    </details>
+  </div>
+  <script type="module" src="./src/motion/lab.js?v=1"></script>
+</body>
+</html>

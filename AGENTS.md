@@ -94,6 +94,7 @@ See `docs/DBC-zero-alloc-buffer-strategies.md` for the concrete buffer additions
 ├── sim.html                    # WebGL 4×4 tote wall camera motion simulator (14×16 in totes, 2×6 in Code 128)
 ├── array.html                  # Live Tilt & Pan Array Scanner page (loads `src/array/app.js`, H8)
 ├── ar.html                     # Live AR Dotted-Wall mode page (behind `arWall`, M7a/M7b/M10)
+├── motion.html                 # Standalone gyro/accelerometer Motion Lab (src/motion/sweep.js; docs/motion-lab.md; not wired into the scanner)
 ├── docs/                       # Gate, floor-capture kit, AR, sim & zero-alloc documentation
 │   ├── gate.md                 # `verify.mjs --gate` usage, threshold rules & flag promotion criteria
 │   ├── floor-capture-kit.md    # Galaxy A53 5G floor capture checklist (G8)
