@@ -430,4 +430,28 @@ await test('ar.html exposes M7b live controls and separate AR vs Worker telemetr
   }
 });
 
+await test('computeGyroRotDelta applies cyclic rotationRate mapping; x/y/z is unmapped', () => {
+  const a = new Float64Array(9);
+  const b = new Float64Array(9);
+  const w3c = computeGyroRotDelta({ alpha: 0, beta: 10, gamma: -5 }, 1 / 30, a);
+  const cyclic = computeGyroRotDelta({ alpha: 10, beta: -5, gamma: 0 }, 1 / 30, b, 'cyclic');
+  assert.equal(w3c, a);
+  assert.equal(cyclic, b);
+  for (let i = 0; i < 9; i++) assert.ok(Math.abs(a[i] - b[i]) < 1e-12, `m[${i}]`);
+  const c = new Float64Array(9);
+  const d = new Float64Array(9);
+  computeGyroRotDelta({ alpha: 10, beta: -5, gamma: 0 }, 1 / 30, c); // default W3C
+  computeGyroRotDelta({ alpha: 10, beta: -5, gamma: 0 }, 1 / 30, d, 'cyclic');
+  let same = true;
+  for (let i = 0; i < 9; i++) if (Math.abs(c[i] - d[i]) > 1e-9) same = false;
+  assert.equal(same, false);
+  // device-frame x/y/z (rad/s) is not remapped
+  const e = new Float64Array(9);
+  const f = new Float64Array(9);
+  computeGyroRotDelta({ x: 0.1, y: 0.2, z: 0.3 }, 1 / 30, e, 'w3c');
+  computeGyroRotDelta({ x: 0.1, y: 0.2, z: 0.3 }, 1 / 30, f, 'cyclic');
+  for (let i = 0; i < 9; i++) assert.ok(Math.abs(e[i] - f[i]) < 1e-12);
+});
+
 console.log(`All ${passed} M7a/M7b AR capture & live pipeline tests passed.`);
+

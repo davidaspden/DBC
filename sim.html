@@ -603,7 +603,7 @@
     import { createWebGLWallRenderer } from './src/sim/webgl-wall.js';
     import { describe as describeFlags, toWorkerMask, setFlag } from './src/flags.js';
     import { describeSimFlags, setSimFlag, isSimOn } from './src/sim/simflags.js';
-    import { readTapeSensors, registerTapePath } from './src/sim/tape-pose.js';
+    import { readTapeSensors, registerTapePath } from './src/sim/tape-pose.js?v=1';
     import { enableMeasuredMotion, disableMeasuredMotion, getActiveMotionGenerator, legacyJitterModel, validateMotionModel } from './src/sim/measured-motion.js';
     import { mountLabsPanel } from './src/sim/labs-panel.js';
     import { createCameraProfileHook } from './src/sim/camera-profile-hook.js';

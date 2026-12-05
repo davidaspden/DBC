@@ -16,6 +16,7 @@ import { createTapeRecorder } from '../tape/record.js';
 import { serializeArLayout } from './layout.js';
 import { TRACK_STATE_NAMES } from './tracker.js';
 import { isSimOn } from '../sim/simflags.js';
+import { stampGyroMapMeta } from '../util/rotation-rate-map.js';
 
 export const DEFAULT_AR_MAX_FRAMES = 2400; // ~80 s at 30 fps
 export const AR_TAPE_MAX_BYTES_CEILING = 400 * 1024 * 1024; // 400 MiB ceiling (M8 budget)
@@ -344,9 +345,11 @@ export function createArTapeRecorder(opts = {}) {
   let lastFrameMs = 0;
   let lastCamera = null;
   let anyComposited = defaultComposited;
+  const rotMapSamples = [];
 
   function start(nowMs = Date.now()) {
     frameExtras.length = 0;
+    rotMapSamples.length = 0;
     startTimeMs = nowMs;
     lastFrameMs = nowMs;
     lastCamera = null;
@@ -417,6 +420,14 @@ export function createArTapeRecorder(opts = {}) {
     });
 
     if (accepted) {
+      if (sensorSample && sensorSample.rotRate) {
+        rotMapSamples.push({
+          t: tFrameMs,
+          acc: sensorSample.accel || null,
+          lin: sensorSample.lin || sensorSample.acceleration || null,
+          rotRate: sensorSample.rotRate,
+        });
+      }
       lastCamera = camMeta;
       lastFrameMs = Date.now();
       if (frameComposited) {
@@ -447,6 +458,7 @@ export function createArTapeRecorder(opts = {}) {
 
   function exportBytes() {
     headerMeta.composited = Boolean(defaultComposited || anyComposited);
+    stampGyroMapMeta(headerMeta, rotMapSamples, { rotPacked: 'raw' });
     const baseBytes = inner.exportBytes();
     return augmentDbctV1Frames(baseBytes, frameExtras);
   }

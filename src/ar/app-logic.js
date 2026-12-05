@@ -22,6 +22,7 @@ import {
 } from './tracker.js';
 import { createPhotometryEstimator } from './photometry.js';
 import { createCompositor } from './compose.js';
+import { mapRotationRate, parseGyroMapId, GYRO_MAP_W3C } from '../util/rotation-rate-map.js';
 
 export const AR_DISABLED_MESSAGE = 'AR wall mode is disabled';
 
@@ -397,17 +398,21 @@ export function computeTruthCellFromPose(layout, pose, out = null) {
  * Converts a gyro rotation rate sample (`{ x, y, z }` in rad/s OR DeviceMotion
  * `{ alpha, beta, gamma }` in deg/s) and frame `dtSec` into a 3x3 rotation delta
  * matrix using `rotDeltaFromGyro`. Writes into `out9` with zero allocations.
+ * Optional `mapId` remaps DeviceMotion alpha/beta/gamma (W3C default; `cyclic` for A53).
+ * `{ x, y, z }` in rad/s is already device-frame and is not remapped.
  */
-export function computeGyroRotDelta(rotRate, dtSec, out9) {
+export function computeGyroRotDelta(rotRate, dtSec, out9, mapId) {
   if (!rotRate || !(dtSec > 0 && dtSec < 0.25) || !out9) return null;
   if (Number.isFinite(rotRate.x) && Number.isFinite(rotRate.y) && Number.isFinite(rotRate.z)) {
     return rotDeltaFromGyro(rotRate.x, rotRate.y, rotRate.z, dtSec, out9);
   }
   if (Number.isFinite(rotRate.alpha) && Number.isFinite(rotRate.beta) && Number.isFinite(rotRate.gamma)) {
+    const id = parseGyroMapId(mapId != null ? mapId : rotRate.gyroMap) ?? GYRO_MAP_W3C;
+    const [wxDps, wyDps, wzDps] = mapRotationRate(rotRate.alpha, rotRate.beta, rotRate.gamma, id);
     // DeviceMotionEvent.rotationRate is in deg/s; convert to rad/s in camera frame
-    const wx = rotRate.beta * DEG_TO_RAD;
-    const wy = -rotRate.gamma * DEG_TO_RAD;
-    const wz = -rotRate.alpha * DEG_TO_RAD;
+    const wx = wxDps * DEG_TO_RAD;
+    const wy = -wyDps * DEG_TO_RAD;
+    const wz = -wzDps * DEG_TO_RAD;
     return rotDeltaFromGyro(wx, wy, wz, dtSec, out9);
   }
   return null;
@@ -528,6 +533,7 @@ export function createLiveArPipeline(cfg) {
    *   composeEnabled?: boolean,
    *   gyroPriorEnabled?: boolean,
    *   rotRate?: object | null,
+   *   gyroMap?: number | string,
    *   dtSec?: number,
    *   rotDelta?: Float64Array | null,
    *   frameSeed?: number,
@@ -538,7 +544,7 @@ export function createLiveArPipeline(cfg) {
     const composeEnabled = Boolean(opts && opts.composeEnabled);
     let rotDelta = (opts && opts.rotDelta) || null;
     if (!rotDelta && opts && opts.gyroPriorEnabled && opts.rotRate) {
-      rotDelta = computeGyroRotDelta(opts.rotRate, opts.dtSec || 0, rotDeltaScratch);
+      rotDelta = computeGyroRotDelta(opts.rotRate, opts.dtSec || 0, rotDeltaScratch, opts.gyroMap);
     }
 
     // 1. Track on RAW camera luma frame first (M4)

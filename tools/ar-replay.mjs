@@ -23,12 +23,13 @@ import { getDeviceFactorA53 } from './gate/device-factor.mjs';
 import { createArLayout, deserializeArLayout } from '../src/ar/layout.js';
 import {
   createWallTracker,
-  rotDeltaFromGyro,
   TRACK_LOCKED,
   TRACK_COASTING,
 } from '../src/ar/tracker.js';
 import { createPhotometryEstimator } from '../src/ar/photometry.js';
 import { createCompositor } from '../src/ar/compose.js';
+import { computeGyroRotDelta } from '../src/ar/app-logic.js';
+import { resolveTapeGyroMap } from '../src/util/rotation-rate-map.js';
 import {
   createArScorer,
   stripVolatileArMetrics,
@@ -197,6 +198,11 @@ export function replayArTape(parsedTape, opts = {}) {
   const rotDeltaScratch = new Float64Array(9);
 
   let lastValidPh = { ...FALLBACK_PHOTOMETRY };
+  const gyroMap = resolveTapeGyroMap({
+    header: parsedTape.header || {},
+    samples: frames.map((f) => ({ tMs: f.meta && f.meta.tFrameMs, sensor: f.meta && f.meta.sensorSample })),
+  });
+  const gyroMapId = opts.gyroMap != null ? opts.gyroMap : gyroMap.mapId;
   let prevTMs = null;
 
   for (let i = 0; i < frames.length; i++) {
@@ -210,9 +216,7 @@ export function replayArTape(parsedTape, opts = {}) {
     if (opts.useGyroPrior && prevTMs !== null && fr.meta.sensorSample) {
       const dtSec = (tMs - prevTMs) / 1000;
       const rr = fr.meta.sensorSample.rotRate || fr.meta.sensorSample.gyro || null;
-      if (dtSec > 0 && dtSec < 0.25 && rr && Number.isFinite(rr.x) && Number.isFinite(rr.y) && Number.isFinite(rr.z)) {
-        rotDelta = rotDeltaFromGyro(rr.x, rr.y, rr.z, dtSec, rotDeltaScratch);
-      }
+      if (rr) rotDelta = computeGyroRotDelta(rr, dtSec, rotDeltaScratch, gyroMapId);
     }
     prevTMs = tMs;
 

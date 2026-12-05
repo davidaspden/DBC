@@ -21,6 +21,7 @@ import {
 } from '../src/worker/scanner.worker.js';
 import { resolveFlags, flagsToWorkerMask } from '../src/flags.js';
 import { FLAG_FLOW_ON } from '../src/worker/flagbits.js';
+import { rotRateToArrayRates, resolveTapeGyroMap } from '../src/util/rotation-rate-map.js';
 
 /**
  * Parses a `.dbct` v1 Uint8Array into `{ header, frames }`.
@@ -55,17 +56,18 @@ export function parseTapeBytes(bytes) {
   return { header, frames };
 }
 
-function extractGyroRate(s) {
+function extractGyroRate(s, mapId) {
   if (!s || typeof s !== 'object') return null;
+  const mapped = s.rotRate ? rotRateToArrayRates(s.rotRate, mapId) : null;
   const wPan = Number.isFinite(s.wPanDps)
     ? s.wPanDps
-    : (s.rotRate && Number.isFinite(s.rotRate.gamma) ? s.rotRate.gamma : null);
+    : (mapped && Number.isFinite(mapped.wPanDps) ? mapped.wPanDps : null);
   const wPitch = Number.isFinite(s.wPitchDps)
     ? s.wPitchDps
-    : (s.rotRate && Number.isFinite(s.rotRate.beta) ? s.rotRate.beta : null);
+    : (mapped && Number.isFinite(mapped.wPitchDps) ? mapped.wPitchDps : null);
   const wRoll = Number.isFinite(s.wRollDps)
     ? s.wRollDps
-    : (s.rotRate && Number.isFinite(s.rotRate.alpha) ? s.rotRate.alpha : null);
+    : (mapped && Number.isFinite(mapped.wRollDps) ? mapped.wRollDps : null);
   if (wPan === null && wPitch === null && wRoll === null) return null;
   return { wPanDps: wPan, wPitchDps: wPitch, wRollDps: wRoll };
 }
@@ -83,6 +85,11 @@ export function replayTape(parsed, workerFlagsMask = 0, opts = {}) {
   const payloadFrameCounts = {};
   const perFrameRows = perFrame ? [] : null;
   const t0Ms = parsed.frames.length ? Number(parsed.frames[0].meta.tFrameMs) || 0 : 0;
+  const gyroMap = resolveTapeGyroMap({
+    header: parsed.header,
+    samples: parsed.frames.map((f) => ({ tMs: f.meta.tFrameMs, sensor: f.meta.sensorSample })),
+  });
+  const gyroMapId = gyroMap.mapId;
   let state = null;
   const result = createPipelineResult();
   const times = [];
@@ -126,7 +133,7 @@ export function replayTape(parsed, workerFlagsMask = 0, opts = {}) {
         tFrameMs: frame.meta.tFrameMs,
         reads: dets.length,
         payloads: [...gotSet],
-        gyro: extractGyroRate(frame.meta.sensorSample),
+        gyro: extractGyroRate(frame.meta.sensorSample, gyroMapId),
       };
       if (flowEnabled) {
         row.flowDx = state.flow.dxFullPx;

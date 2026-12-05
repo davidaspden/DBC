@@ -26,6 +26,7 @@
  */
 
 import { quatFromPanTiltRollDeg, quatRotateVec } from '../array/orient.js';
+import { resolveTapeGyroMap, rotRateToArrayRates } from '../util/rotation-rate-map.js';
 import { registerExtraPath, unregisterExtraPath } from './paths.js';
 import { isSimOn } from './simflags.js';
 
@@ -133,6 +134,7 @@ export function buildOrientationTrack(tape, opts = {}) {
     }
   }
   const first = n ? tape.samples[0].sensor : null;
+  let gyroMap = null;
   if (source === 'simPose') {
     for (let i = 0; i < n; i++) {
       const sp = tape.samples[i].sensor && tape.samples[i].sensor.simPose;
@@ -160,13 +162,18 @@ export function buildOrientationTrack(tape, opts = {}) {
       roll[0] = tmp.rollDeg;
     }
     const rollSign = opts.rollSign || 0;
+    gyroMap = resolveTapeGyroMap(tape, opts.gyroMap);
+    const mapId = gyroMap.mapId;
     const rates = (s) => {
       if (!s) return [0, 0, 0];
-      const wp = Number.isFinite(s.wPanDps) ? s.wPanDps : 0;
-      const wt = Number.isFinite(s.wPitchDps) ? s.wPitchDps : 0;
+      const mapped = s.rotRate ? rotRateToArrayRates(s.rotRate, mapId) : null;
+      const wp = Number.isFinite(s.wPanDps) ? s.wPanDps : (mapped && Number.isFinite(mapped.wPanDps) ? mapped.wPanDps : 0);
+      const wt = Number.isFinite(s.wPitchDps) ? s.wPitchDps : (mapped && Number.isFinite(mapped.wPitchDps) ? mapped.wPitchDps : 0);
       let wr = 0;
       if (Number.isFinite(s.wRollDps)) wr = s.wRollDps;
-      else if (rollSign !== 0 && s.rotRate && Number.isFinite(s.rotRate.alpha)) wr = rollSign * s.rotRate.alpha;
+      else if (mapped && Number.isFinite(mapped.wRollDps) && (rollSign !== 0 || opts.useRotRateRoll)) {
+        wr = (rollSign || 1) * mapped.wRollDps;
+      }
       return [wp, wt, wr];
     };
     for (let i = 1; i < n; i++) {
@@ -178,7 +185,7 @@ export function buildOrientationTrack(tape, opts = {}) {
       roll[i] = roll[i - 1] + 0.5 * (a[2] + b[2]) * dt;
     }
   }
-  return { t, pan, tilt, roll, sim, n };
+  return { t, pan, tilt, roll, sim, n, gyroMap };
 }
 
 /**
@@ -330,3 +337,5 @@ export function quatForPose(panDeg, tiltDeg, rollDeg) {
 }
 
 export { G as GRAVITY_MS2 };
+
+export { resolveTapeGyroMap };

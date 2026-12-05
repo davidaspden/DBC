@@ -14,11 +14,14 @@ import {
   registerTapePath,
   unregisterTapePath,
   listRegisteredTapePaths,
+  resolveTapeGyroMap,
 } from '../src/sim/tape-pose.js';
 import { computePresetLoopDurationSec, createScenarioFromPreset } from '../tools/gate/scenarios.mjs';
 import { exportScenarioTape } from '../tools/sim-to-tape.mjs';
 import { runScenarioSeed } from '../tools/gate/score.mjs';
 import { setSimFlag, isSimOn } from '../src/sim/simflags.js';
+import { GYRO_MAP_W3C, GYRO_MAP_CYCLIC } from '../src/util/rotation-rate-map.js';
+import { makeRateSamples } from './helpers/rate-samples.js';
 
 let passed = 0;
 async function test(name, fn) {
@@ -61,6 +64,37 @@ async function makeMotionTape({ frames = 301, gyroBiasDps = 0, compress = false,
   }
   rec.stop();
   return rec.exportBytes();
+}
+
+
+async function makeRotRateTape(samples, headerMeta = {}) {
+  const rec = createTapeRecorder({ maxFrames: samples.length + 2, compress: false, meta: { fps: 60, ...headerMeta } });
+  rec.start();
+  const luma = new Uint8Array(16);
+  for (let i = 0; i < samples.length; i++) {
+    const s = samples[i];
+    await rec.pushFrame({
+      frameId: i,
+      tFrameMs: s.tMs,
+      width: 4,
+      height: 4,
+      luma,
+      sensorSample: {
+        rotRate: { ...s.rotRate },
+        accel: { ...s.acc },
+      },
+    });
+  }
+  rec.stop();
+  return rec.exportBytes();
+}
+
+function maxRateError(track, samples, field, truthKey) {
+  let worst = 0;
+  for (let i = 0; i < samples.length; i++) {
+    worst = Math.max(worst, Math.abs(track[field][i] - samples[i].truth[truthKey]));
+  }
+  return worst;
 }
 
 function maxQuatErrorDeg(tape, opts) {
@@ -224,6 +258,75 @@ await test('T1 sim -> tape -> sim: a sim-exported tape drives the same camera pa
   assert.equal(viaTape.framesRendered, direct.framesRendered);
   assert.equal(viaTape.falsePositives, direct.falsePositives);
   assert.ok(Math.abs(viaTape.decodedCount - direct.decodedCount) <= 1, `decoded ${viaTape.decodedCount} vs ${direct.decodedCount}`);
+});
+
+
+await test('T1 old untagged W3C rotRate tape auto-detects W3C and integrates pan/tilt', async () => {
+  const samples = makeRateSamples({ pack: 'w3c' });
+  const tape = readTapeSensors(await makeRotRateTape(samples));
+  assert.equal(tape.header.meta.gyroMap, undefined);
+  const resolved = resolveTapeGyroMap(tape);
+  assert.equal(resolved.mapId, GYRO_MAP_W3C);
+  assert.equal(resolved.source, 'auto');
+  const integ = buildOrientationTrack(tape, { source: 'integrated', useRotRateRoll: true });
+  assert.equal(integ.gyroMap.mapId, GYRO_MAP_W3C);
+  assert.ok(maxRateError(integ, samples, 'pan', 'pan') < 1, `pan ${maxRateError(integ, samples, 'pan', 'pan')}`);
+  assert.ok(maxRateError(integ, samples, 'tilt', 'tilt') < 1, `tilt ${maxRateError(integ, samples, 'tilt', 'tilt')}`);
+});
+
+await test('T1 old untagged cyclic A53 tape auto-detects and integrates; W3C fallback is wrong', async () => {
+  const samples = makeRateSamples({ pack: 'cyclic' });
+  const tape = readTapeSensors(await makeRotRateTape(samples));
+  const resolved = resolveTapeGyroMap(tape);
+  assert.equal(resolved.mapId, GYRO_MAP_CYCLIC);
+  const integ = buildOrientationTrack(tape, { source: 'integrated', useRotRateRoll: true });
+  assert.equal(integ.gyroMap.mapId, GYRO_MAP_CYCLIC);
+  assert.ok(maxRateError(integ, samples, 'pan', 'pan') < 1, `pan ${maxRateError(integ, samples, 'pan', 'pan')}`);
+  assert.ok(maxRateError(integ, samples, 'tilt', 'tilt') < 1, `tilt ${maxRateError(integ, samples, 'tilt', 'tilt')}`);
+  const wrong = buildOrientationTrack(tape, { source: 'integrated', useRotRateRoll: true, gyroMap: 'w3c' });
+  assert.ok(maxRateError(wrong, samples, 'pan', 'pan') > 5, 'forcing W3C on a cyclic tape should miss the pan axis');
+});
+
+await test('T1 tagged cyclic metadata is honoured even when the tape is too short to auto-detect', async () => {
+  const samples = makeRateSamples({ pack: 'cyclic', durationSec: 0.4 });
+  const tape = readTapeSensors(await makeRotRateTape(samples, { gyroMap: 'cyclic', gyroMapSource: 'auto', rotPacked: 'raw' }));
+  assert.equal(tape.header.meta.gyroMap, 'cyclic');
+  const resolved = resolveTapeGyroMap(tape);
+  assert.equal(resolved.mapId, GYRO_MAP_CYCLIC);
+  assert.equal(resolved.source, 'auto');
+  const integ = buildOrientationTrack(tape, { source: 'integrated' });
+  assert.equal(integ.gyroMap.mapId, GYRO_MAP_CYCLIC);
+  assert.ok(maxRateError(integ, samples, 'pan', 'pan') < 1, `pan ${maxRateError(integ, samples, 'pan', 'pan')}`);
+  assert.ok(maxRateError(integ, samples, 'tilt', 'tilt') < 1, `tilt ${maxRateError(integ, samples, 'tilt', 'tilt')}`);
+});
+
+await test('T1 derived wPanDps/wPitchDps/wRollDps win over a mismatched rotRate packing', async () => {
+  const rec = createTapeRecorder({ maxFrames: 8, compress: false, meta: { gyroMap: 'cyclic' } });
+  rec.start();
+  const luma = new Uint8Array(16);
+  for (let i = 0; i < 5; i++) {
+    await rec.pushFrame({
+      frameId: i,
+      tFrameMs: i * 100,
+      width: 4,
+      height: 4,
+      luma,
+      sensorSample: {
+        wPanDps: 10,
+        wPitchDps: 0,
+        wRollDps: 0,
+        rotRate: { alpha: 99, beta: 99, gamma: 99 },
+        accel: { x: 0, y: 9.81, z: 0 },
+      },
+    });
+  }
+  rec.stop();
+  const tape = readTapeSensors(rec.exportBytes());
+  const integ = buildOrientationTrack(tape, { source: 'integrated' });
+  const dt = 0.1;
+  const expectPan = 10 * dt * 4;
+  assert.ok(Math.abs(integ.pan[4] - expectPan) < 1e-9, `pan ${integ.pan[4]}`);
+  assert.equal(integ.tilt[4], 0);
 });
 
 console.log(`\nAll ${passed} T1 tape-pose tests passed.`);

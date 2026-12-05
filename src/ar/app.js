@@ -29,6 +29,7 @@ import {
   setExposure,
 } from '../camera.js';
 import { formatExposureLabel } from '../capture/exposure.js';
+import { GYRO_MAP_W3C, GYRO_MAP_AUTO, resolveGyroMap } from '../util/rotation-rate-map.js';
 import { createOrientationTracker, extractPanTiltRollDeg } from '../array/orient.js';
 import {
   readRealFrameSize,
@@ -295,6 +296,8 @@ export function bootArPage() {
     captureBusy: false,
     lastAccel: null,
     lastRotRate: null,
+    gyroMapId: GYRO_MAP_W3C,
+    rotMapSamples: [],
     dmListener: null,
     rafUiId: 0,
   };
@@ -631,6 +634,16 @@ export function bootArPage() {
           gamma: ev.rotationRate.gamma,
         };
       }
+      // Keep raw alpha/beta/gamma as reported. Detect the axis map for the live gyro prior.
+      if (state.lastRotRate && state.lastAccel) {
+        const buf = state.rotMapSamples;
+        buf.push({ t: ev.timeStamp, acc: state.lastAccel, rotRate: state.lastRotRate });
+        if (buf.length > 256) buf.shift();
+        if (buf.length >= 90 && buf.length % 30 === 0) {
+          const resolved = resolveGyroMap(buf, GYRO_MAP_AUTO);
+          state.gyroMapId = resolved.mapId;
+        }
+      }
     };
     window.addEventListener('devicemotion', state.dmListener, { passive: true });
   }
@@ -864,6 +877,7 @@ export function bootArPage() {
         composeEnabled: state.composeOn,
         gyroPriorEnabled: state.gyroPriorOn,
         rotRate: state.lastRotRate,
+        gyroMap: state.gyroMapId,
         dtSec,
       });
       state.lastArStep = stepRes;
@@ -1081,6 +1095,8 @@ export function bootArPage() {
     setStatus('Starting camera, sensors & scanner worker…');
     try {
       const sensRes = await orient.start();
+      state.rotMapSamples.length = 0;
+      state.gyroMapId = GYRO_MAP_W3C;
       startRawMotionListener();
       if (typeof screen !== 'undefined' && screen.orientation) {
         orient.setScreenAngle(screen.orientation.angle || 0);

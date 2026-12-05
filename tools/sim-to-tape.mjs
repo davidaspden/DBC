@@ -227,6 +227,9 @@ export async function exportScenarioTape(scenario, seed, opts = {}) {
     frameCount,
     phaseOffsetSec,
     expectedPayloads: [...expectedList],
+    gyroMap: 'w3c',
+    gyroMapSource: 'synth',
+    rotPacked: 'raw',
   };
   const rec = createTapeRecorder({
     maxFrames: frameCount,
