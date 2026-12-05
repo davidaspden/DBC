@@ -4,7 +4,7 @@ import { mountDebugPanel } from '../ui/debug-panel.js?v=15';
 import { buildDebugPipelineSlot, bindDebugPipeline, renderDebugPipeline } from '../ui/debug-pipeline.js?v=12';
 import { mountTapeHelp } from '../ui/tape-help.js';
 import { createOrientationTracker, extractPanTiltRollDeg } from './orient.js?v=16';
-import { createPanArrayMapper, CODE_SPAN_FRAC } from './pan-mapper.js?v=15';
+import { createPanArrayMapper, CODE_SPAN_FRAC } from './pan-mapper.js?v=16';
 import { createAutoZeroStateMachine } from './autozero.js?v=15';
 import { createSlideWallMapper } from '../wallmap.js?v=6';
 import { assessBlurGate, sanitizeExposureSec } from './blur.js?v=7';
@@ -19,7 +19,7 @@ import { buildPlainTapeSidecar, downloadPlainTapeSidecar } from '../tape/sidecar
 import {
   createWorkerHints, projectCells, fillPredictedRois, fillLockedRects,
   createLockCarry, lockCarryMatches, resetLockCarry, recordLockObservation, fillCarriedRois,
-} from './worker-hints.js?v=15';
+} from './worker-hints.js?v=16';
 import * as motionPredict from '../motion/predict.js';
 
 const YUV_Y_FIRST_FORMATS = new Set(['I420', 'I420A', 'NV12', 'I422', 'I444']);
