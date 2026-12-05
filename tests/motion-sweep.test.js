@@ -9,6 +9,8 @@ import {
   createSweepTracker, createMotionRecorder, recorderPush, recorderSpan, recordingToJSON, recordingFromJSON,
   analyseRecording, blurForWindow, blurAcrossBars, focalPx, pxPerModuleAt, feedTracker,
   DIR_LEFT, DIR_RIGHT, DIR_UP, DIR_DOWN, EV_REVERSAL, EV_ROW_SWITCH,
+  wallTan, WALL_TAN_CAP_DEG, mapRotationRate, packedToDevice, detectGyroMapping, resolveGyroMap,
+  GYRO_MAP_W3C, GYRO_MAP_CYCLIC, GYRO_MAP_AUTO,
 } from '../src/motion/sweep.js';
 import { generateSweep, scoreSweep } from '../src/motion/sweep-synth.js';
 import { mulberry32 } from '../src/sim/prng.js';
@@ -255,6 +257,102 @@ test('events ring exposes tEmit and never exceeds capacity', () => {
 test('prng is deterministic', () => {
   assert.equal(mulberry32(7)(), mulberry32(7)());
   void feedTracker;
+});
+
+test('wallTan matches tan inside the cap and stays finite at ±90', () => {
+  assert.equal(wallTan(0), 0);
+  assert.ok(Math.abs(wallTan(30) - Math.tan(30 * Math.PI / 180)) < 1e-12);
+  assert.ok(Math.abs(wallTan(-45) - Math.tan(-45 * Math.PI / 180)) < 1e-12);
+  assert.ok(Math.abs(wallTan(80) - Math.tan(WALL_TAN_CAP_DEG * Math.PI / 180)) < 1e-12);
+  assert.equal(wallTan(89), wallTan(80));
+  assert.equal(wallTan(-120), wallTan(-80));
+  assert.ok(Number.isFinite(wallTan(90)) && Number.isFinite(wallTan(-90)));
+});
+
+test('a 89 deg tilt does not blow up yGyroIn or spawn a row-switch storm', () => {
+  const tk = createSweepTracker({ standoffIn: 36 });
+  const dt = 1000 / 60;
+  let t = 0;
+  for (let i = 0; i < 60; i++) { t += dt; tk.push(t, 0, 9.81, 0, 0, 0, 0, 0, 0, 0); }
+  // tilt down at 90 dps for 1 s -> 90 deg
+  for (let i = 0; i < 60; i++) { t += dt; tk.push(t, 0, 9.81, 0, 0, 0, 0, -90, 0, 0); }
+  const o = tk.out;
+  const capIn = 36 * Math.tan(WALL_TAN_CAP_DEG * Math.PI / 180);
+  assert.ok(Number.isFinite(o.yGyroIn) && Math.abs(o.yGyroIn) < capIn + 1, `yGyroIn ${o.yGyroIn}`);
+  assert.ok(o.rowSwitches < 20, `rowSwitches ${o.rowSwitches}`);
+  assert.ok(Math.abs(o.tiltDeg) > 80, `tiltDeg ${o.tiltDeg}`);
+});
+
+test('stationary recording sets biasReady after the still-cal window', () => {
+  const sim = generateSweep({ noSweep: true, leadInS: 2.0, tailS: 0, seed: 5 });
+  const an = analyseRecording(sim.rec, { standoffIn: 36 }, { fPx: F4K });
+  assert.equal(an.final.biasReady, 1);
+  assert.ok(an.final.stillAccumMs >= 300);
+});
+
+function packCyclicAsA53(rec) {
+  // Simulate an unfixed page on an A53: sensors report alpha=wx, beta=wy, gamma=wz,
+  // and the page stored W3C packing [beta, gamma, alpha] = [wy, wz, wx].
+  const [a, b] = recorderSpan(rec);
+  for (let i = a; i < b; i++) {
+    const j = (i % rec.cap) * 3;
+    const wx = rec.rot[j], wy = rec.rot[j + 1], wz = rec.rot[j + 2];
+    rec.rot[j] = wy; rec.rot[j + 1] = wz; rec.rot[j + 2] = wx;
+  }
+}
+
+test('mapRotationRate and packedToDevice agree for W3C and cyclic', () => {
+  // raw alpha, beta, gamma
+  const [wx, wy, wz] = mapRotationRate(3, 1, 2, GYRO_MAP_W3C); // W3C: wx=beta=1, wy=gamma=2, wz=alpha=3
+  assert.deepEqual([wx, wy, wz], [1, 2, 3]);
+  assert.deepEqual(mapRotationRate(3, 1, 2, GYRO_MAP_CYCLIC), [3, 1, 2]);
+  // packed (beta, gamma, alpha) = (1, 2, 3)
+  assert.deepEqual(packedToDevice(1, 2, 3, GYRO_MAP_W3C), [1, 2, 3]);
+  assert.deepEqual(packedToDevice(1, 2, 3, GYRO_MAP_CYCLIC), [3, 1, 2]);
+});
+
+test('detectGyroMapping keeps W3C on a correctly packed synthetic sweep', () => {
+  const sim = generateSweep({ durationS: 2, rotFrac: 0.85, seed: 3 });
+  const det = detectGyroMapping(sim.rec);
+  assert.equal(det.mapId, GYRO_MAP_W3C, `map ${det.winnerName} mean=${det.scores[0] && det.scores[0].mean}`);
+  assert.equal(det.confident, 1, `not confident: travel=${det.gTravel} margin=${det.margin} hold=${det.holdMean}`);
+  const resolved = resolveGyroMap(sim.rec, GYRO_MAP_AUTO);
+  assert.equal(resolved.mapId, GYRO_MAP_W3C);
+  assert.equal(resolved.source, 'auto');
+});
+
+test('detectGyroMapping picks cyclic on an A53-packed copy, and analysis then matches the original', () => {
+  const sim = generateSweep({ durationS: 2, rotFrac: 0.85, seed: 3 });
+  const orig = analyseRecording(sim.rec, { standoffIn: 36 }, { fPx: F4K });
+  const json = recordingToJSON(sim.rec);
+  const packed = recordingFromJSON(json);
+  packCyclicAsA53(packed);
+  const det = detectGyroMapping(packed);
+  assert.equal(det.mapId, GYRO_MAP_CYCLIC, `map ${det.winnerName} scores=${JSON.stringify(det.scores.map((s) => [s.name, +s.mean.toFixed(2)]))}`);
+  assert.equal(det.confident, 1, `not confident: travel=${det.gTravel} margin=${det.margin} hold=${det.holdMean} winner=${det.winnerName}`);
+  const wrong = analyseRecording(packed, { standoffIn: 36 }, { fPx: F4K, gyroMap: GYRO_MAP_W3C });
+  const right = analyseRecording(packed, { standoffIn: 36 }, { fPx: F4K, gyroMap: 'auto' });
+  assert.equal(right.gyroMap.mapId, GYRO_MAP_CYCLIC);
+  assert.ok(Math.abs(right.final.panDeg - orig.final.panDeg) < 0.5, `pan ${right.final.panDeg} vs ${orig.final.panDeg}`);
+  assert.ok(Math.abs(right.final.tiltDeg - orig.final.tiltDeg) < 0.5, `tilt ${right.final.tiltDeg} vs ${orig.final.tiltDeg}`);
+  // the W3C reading of an A53-packed log should be noticeably worse
+  assert.ok(Math.abs(wrong.final.panDeg - orig.final.panDeg) > 5 || Math.abs(wrong.final.tiltDeg - orig.final.tiltDeg) > 5, 'W3C should mis-read the shuffled log');
+});
+
+test('a still-only recording is not confident, so auto stays on W3C', () => {
+  const sim = generateSweep({ noSweep: true, leadInS: 2.0, tailS: 0, seed: 5 });
+  const det = detectGyroMapping(sim.rec);
+  assert.equal(det.confident, 0);
+  const resolved = resolveGyroMap(sim.rec, 'auto');
+  assert.equal(resolved.mapId, GYRO_MAP_W3C);
+  assert.equal(resolved.source, 'default-w3c');
+});
+
+test('manual gyroMap override is honoured even when auto would disagree', () => {
+  const sim = generateSweep({ durationS: 1.5, seed: 3 });
+  const forced = resolveGyroMap(sim.rec, 'cyclic');
+  assert.equal(forced.mapId, GYRO_MAP_CYCLIC);
+  assert.equal(forced.source, 'manual');
 });
 
 console.log(`\nMotion-lab summary (means over ${SEEDS} seeds):`);

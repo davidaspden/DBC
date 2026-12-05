@@ -6,6 +6,8 @@
 import {
   createSweepTracker, createMotionRecorder, recorderReset, recorderPush, recorderPushOrient, recorderSpan,
   recordingToJSON, recordingFromJSON, analyseRecording, focalPx, pxPerModuleAt, DIR_LABELS, EV_NAMES,
+  mapRotationRate, feedTracker, detectGyroMapping,
+  GYRO_MAP_W3C, GYRO_MAP_CYCLIC, GYRO_MAP_AUTO, GYRO_MAP_NAMES,
 } from './sweep.js';
 import { generateSweep } from './sweep-synth.js';
 
@@ -23,6 +25,7 @@ export function buildSettings(ui) {
   const [w, h] = parseRes(ui.res);
   const fPx = focalPx(w, h, 70.7);
   const expDen = ui.expDen > 0 ? ui.expDen : 120;
+  const gyroMapSel = ui.gyroMap == null ? 'auto' : String(ui.gyroMap);
   return {
     cfg: {
       standoffIn: ui.dIn > 0 ? ui.dIn : 36, pitchHIn: ui.pitchH > 0 ? ui.pitchH : 14,
@@ -30,6 +33,7 @@ export function buildSettings(ui) {
       fPx, exposureMs: 1000 / expDen,
     },
     frameW: w, frameH: h, fPx, exposureMs: 1000 / expDen, expDen,
+    gyroMap: gyroMapSel, // 'auto' | 'w3c' | 'cyclic'
   };
 }
 
@@ -152,19 +156,45 @@ function init() {
   const readUi = () => buildSettings({
     dIn: parseFloat($('in-d').value), expDen: parseFloat($('in-exp').value), res: $('in-res').value,
     pitchH: parseFloat($('in-ph').value), fuse: $('chk-fuse').checked, invPan: $('chk-invpan').checked, invTilt: $('chk-invtilt').checked,
+    gyroMap: $('sel-gyromap').value,
   });
+  let liveMapId = GYRO_MAP_W3C, mapLocked = false, lastMapNote = '', biasAnnounced = false;
+
+  function requestedMap() {
+    const v = (settings && settings.gyroMap) || $('sel-gyromap').value || 'auto';
+    if (v === 'w3c') return GYRO_MAP_W3C;
+    if (v === 'cyclic') return GYRO_MAP_CYCLIC;
+    return GYRO_MAP_AUTO;
+  }
 
   function onMotion(ev) {
     const t = ev.timeStamp > 0 ? ev.timeStamp : performance.now();
     const rr = ev.rotationRate, ag = ev.accelerationIncludingGravity, la = ev.acceleration;
-    const rx = rr && rr.beta != null ? rr.beta : 0, ry = rr && rr.gamma != null ? rr.gamma : 0, rz = rr && rr.alpha != null ? rr.alpha : 0;
-    if (rr && (rr.beta != null || rr.gamma != null)) sawRot = true;
+    const alpha = rr && rr.alpha != null ? rr.alpha : 0, beta = rr && rr.beta != null ? rr.beta : 0, gamma = rr && rr.gamma != null ? rr.gamma : 0;
+    if (rr && (rr.beta != null || rr.gamma != null || rr.alpha != null)) sawRot = true;
     const ax = ag && ag.x != null ? ag.x : NaN, ay = ag && ag.y != null ? ag.y : NaN, az = ag && ag.z != null ? ag.z : NaN;
     const lx = la && la.x != null ? la.x : NaN, ly = la && la.y != null ? la.y : NaN, lz = la && la.z != null ? la.z : NaN;
     if (lx === lx) sawLinear = true;
     if (!t0Set) { recT0 = t; t0Set = true; }
-    recorderPush(rec, t, ax, ay, az, lx, ly, lz, rx, ry, rz, ev.interval || 0);
-    tracker.push(t, ax, ay, az, lx, ly, lz, rx, ry, rz);
+    // Store packed as W3C (beta, gamma, alpha) so auto-detect and older logs share one convention.
+    recorderPush(rec, t, ax, ay, az, lx, ly, lz, beta, gamma, alpha, ev.interval || 0);
+    const w = mapRotationRate(alpha, beta, gamma, liveMapId);
+    tracker.push(t, ax, ay, az, lx, ly, lz, w[0], w[1], w[2]);
+    if (!mapLocked && rec.count >= 90 && rec.count % 30 === 0) maybeDetectLive();
+  }
+
+  function maybeDetectLive() {
+    if (requestedMap() !== GYRO_MAP_AUTO) return;
+    const det = detectGyroMapping(rec);
+    if (!det.confident) return;
+    mapLocked = true;
+    lastMapNote = `gyro ${det.name} (auto, margin ${det.margin.toFixed(1)}°)`;
+    if (det.mapId !== liveMapId) {
+      liveMapId = det.mapId;
+      tracker.reset();
+      const [a, b] = recorderSpan(rec);
+      for (let i = a; i < b; i++) feedTracker(tracker, rec, i, liveMapId);
+    }
   }
   function onOrient(ev) {
     const t = ev.timeStamp > 0 ? ev.timeStamp : performance.now();
@@ -186,11 +216,17 @@ function init() {
     settings = readUi();
     tracker = createSweepTracker(settings.cfg);
     recorderReset(rec); current = rec; sawLinear = sawOrient = sawRot = false; t0Set = false;
+    const req = requestedMap();
+    liveMapId = req === GYRO_MAP_AUTO ? GYRO_MAP_W3C : req;
+    mapLocked = req !== GYRO_MAP_AUTO;
+    lastMapNote = req === GYRO_MAP_AUTO ? 'gyro auto (W3C until decided)' : `gyro ${GYRO_MAP_NAMES[liveMapId]} (manual)`;
+    biasAnnounced = false;
     window.addEventListener('devicemotion', onMotion);
     window.addEventListener('deviceorientation', onOrient);
     recording = true; startPerf = performance.now();
     $('state').textContent = 'recording'; $('btn-start').disabled = true; $('btn-stop').disabled = false; $('btn-stop').className = 'rec';
-    status('Recording... hold still ~1 s first (gyro bias), then sweep.');
+    status('Hold still ~1 s so the gyro bias can be learned, then sweep.');
+    $('v-gyromap').textContent = lastMapNote;
     raf = requestAnimationFrame(paintLive);
     setTimeout(() => { if (recording && rec.count === 0) status('No motion events yet. Desktop browsers and non-HTTPS pages have no sensors.', 'err'); }, 1500);
   }
@@ -207,12 +243,17 @@ function init() {
   }
 
   function analyseAndShow(r, s, label) {
-    const an = analyseRecording(r, s.cfg, { fPx: s.fPx, exposureMs: s.exposureMs });
+    const req = (s && s.gyroMap) || 'auto';
+    const an = analyseRecording(r, s.cfg, { fPx: s.fPx, exposureMs: s.exposureMs, gyroMap: req });
     lastAnalysis = an; current = r;
     $('btn-export').disabled = false;
     const f = an.final;
-    $('summary').textContent = `${an.n} samples ${(an.traces.t[an.n - 1] || 0).toFixed(2)}s`;
-    status(`${label}: ${an.n} samples, ~${f.rateHz.toFixed(0)} Hz, linear accel ${sawLinear || hasLinear(r) ? 'from OS' : 'gravity-tracked fallback'}.`, 'ok');
+    const gm = an.gyroMap || {};
+    const mapLabel = gm.source === 'manual' ? `${gm.name} (manual)` : (gm.confident ? `${gm.name} (auto, margin ${(gm.detect && gm.detect.margin || 0).toFixed(1)}°)` : `${gm.name} (default — not enough motion to decide)`);
+    $('summary').textContent = `${an.n} samples ${(an.traces.t[an.n - 1] || 0).toFixed(2)}s  ·  gyro ${mapLabel}`;
+    $('v-gyromap').textContent = 'gyro ' + mapLabel;
+    lastMapNote = 'gyro ' + mapLabel;
+    status(`${label}: ${an.n} samples, ~${f.rateHz.toFixed(0)} Hz, linear accel ${sawLinear || hasLinear(r) ? 'from OS' : 'gravity-tracked fallback'}, ${mapLabel}.`, 'ok');
     drawAll(an, r, s);
     $('events').textContent = an.events.filter((e) => e.type !== 5 || true).map((e) => `${e.t.toFixed(3).padStart(7)}s  ${(EV_NAMES[e.type] || e.type).padEnd(9)} ${fmtEv(e)}`).join('\n') || 'no events';
   }
@@ -279,7 +320,20 @@ function init() {
     $('v-rev').textContent = o.reversals; $('v-strokes').textContent = o.strokes + ' strokes';
     $('v-rows').textContent = o.rowSwitches; $('v-rowsmoved').textContent = 'net ' + o.rowsMoved;
     $('v-rates').textContent = `${o.panRateDps.toFixed(0)} / ${o.tiltRateDps.toFixed(0)}`;
-    $('v-roll').textContent = o.rollRateDps.toFixed(0); $('v-still').textContent = o.still ? 'still' : 'moving';
+    $('v-roll').textContent = o.rollRateDps.toFixed(0);
+    if (!o.biasReady) {
+      const need = tracker.cfg.biasCalMs, got = o.stillAccumMs;
+      const pct = Math.max(0, Math.min(100, Math.round((got / need) * 100)));
+      $('v-still').textContent = o.still ? `hold still ${pct}%` : 'hold still…';
+      status(`Hold still… ${(got / 1000).toFixed(1)} / ${(need / 1000).toFixed(1)} s so the gyro bias can be learned.`);
+    } else {
+      if (!biasAnnounced) {
+        biasAnnounced = true;
+        status('Bias learned — sweep when ready.', 'ok');
+      }
+      $('v-still').textContent = o.still ? 'still, bias ok' : 'moving';
+    }
+    $('v-gyromap').textContent = lastMapNote;
     $('v-xy').textContent = `${o.xGyroIn.toFixed(0)}, ${o.yGyroIn.toFixed(0)}`; $('v-sigma').textContent = `\u00b1${o.sigmaGyroXIn.toFixed(0)} in`;
     $('v-fuse').textContent = `${o.xFuseIn.toFixed(0)}, ${o.yFuseIn.toFixed(0)}`;
     $('v-dd').textContent = `${o.dDIn.toFixed(0)} in`;
@@ -297,7 +351,15 @@ function init() {
 
   function doExport() {
     if (!current.count) return;
-    const meta = { ua: navigator.userAgent, settings: settings && settings.cfg, frame: settings && [settings.frameW, settings.frameH], exportedAt: new Date().toISOString(), sawLinear, sawOrient };
+    const gm = lastAnalysis && lastAnalysis.gyroMap;
+    const meta = {
+      ua: navigator.userAgent, settings: settings && settings.cfg, frame: settings && [settings.frameW, settings.frameH],
+      exportedAt: new Date().toISOString(), sawLinear, sawOrient,
+      gyroMap: (gm && gm.name) || GYRO_MAP_NAMES[liveMapId] || 'w3c',
+      gyroMapSource: (gm && gm.source) || (mapLocked ? 'auto' : 'default-w3c'),
+      rotPacked: 'w3c', // rot[] is always (beta, gamma, alpha), even when the cyclic map was used for analysis
+      gyroMapDetect: gm && gm.detect ? { confident: gm.detect.confident, margin: gm.detect.margin, gTravel: gm.detect.gTravel, holdMean: gm.detect.holdMean, winnerName: gm.detect.winnerName } : null,
+    };
     const blob = new Blob([JSON.stringify(recordingToJSON(current, meta))], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a'); a.href = url; a.download = exportFileName(); document.body.appendChild(a); a.click(); a.remove();
@@ -328,7 +390,7 @@ function init() {
   $('btn-import').addEventListener('click', () => $('file-import').click());
   $('file-import').addEventListener('change', (e) => { const f = e.target.files && e.target.files[0]; if (f) doImport(f); e.target.value = ''; });
   // re-run analysis with the new settings when inputs change after a recording
-  for (const id of ['in-d', 'in-exp', 'in-res', 'in-ph', 'chk-fuse', 'chk-invpan', 'chk-invtilt']) {
+  for (const id of ['in-d', 'in-exp', 'in-res', 'in-ph', 'chk-fuse', 'chk-invpan', 'chk-invtilt', 'sel-gyromap']) {
     $(id).addEventListener('change', () => { if (!recording && current.count) { settings = readUi(); analyseAndShow(current, settings, 're-analysed'); } });
   }
 }

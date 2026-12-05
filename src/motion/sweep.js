@@ -11,7 +11,10 @@
  *
  * Conventions (portrait phone, back camera facing the wall, Android Chrome devicemotion):
  *   device axes: x right, y up the screen, z out of the screen (camera looks along -z).
- *   rotationRate (deg/s): beta = about x (+ = tilt camera UP), gamma = about y (+ = pan LEFT), alpha = about z.
+ *   W3C rotationRate (deg/s): beta = about x (+ = tilt camera UP), gamma = about y (+ = pan LEFT), alpha = about z.
+ *   Some Android Chrome devices (Samsung A53 / Chrome 161) report a cyclic permutation: alpha→x, beta→y, gamma→z.
+ *   `detectGyroMapping` / `mapRotationRate` switch only when gravity consistency wins by a clear margin; default is W3C.
+ *   Wall-plane inches use `wallTan` (tan clamped at ±80°) so D·tan(θ) cannot blow up near ±90°.
  *   accelerationIncludingGravity reads +9.81 on y when the phone is upright and at rest.
  *   pan angle: + = camera aimed to the RIGHT; tilt angle: + = camera aimed UP.
  *   image axes for blur: x right, y DOWN, aligned to the upright portrait device (rotate for landscape streams).
@@ -85,6 +88,185 @@ export function pxPerModuleAt(distIn, fPx, labelIn = 3.5, modules = 176) {
   return (fPx * (labelIn / modules)) / distIn;
 }
 
+/** tan(deg) with the angle clamped so wall-plane inches stay finite near ±90°. */
+export const WALL_TAN_CAP_DEG = 80;
+export function wallTan(deg) {
+  const cap = WALL_TAN_CAP_DEG;
+  const a = deg > cap ? cap : (deg < -cap ? -cap : deg);
+  return Math.tan(a * D2R);
+}
+
+// ---- rotationRate axis mapping ------------------------------------------------
+// Recorders pack rotationRate as W3C (beta, gamma, alpha) in rot[i*3 + 0/1/2], including
+// older Motion Lab logs. `mapRotationRate` / `packedToDevice` turn that into device-frame (wx, wy, wz).
+export const GYRO_MAP_W3C = 0;     // wx=beta, wy=gamma, wz=alpha  (W3C DeviceMotion)
+export const GYRO_MAP_CYCLIC = 1;  // wx=alpha, wy=beta, wz=gamma  (A53 / Chrome 161 Android)
+export const GYRO_MAP_AUTO = -1;
+export const GYRO_MAP_NAMES = Object.freeze(['w3c', 'cyclic']);
+
+/** Raw rotationRate (alpha, beta, gamma) -> device-frame (wx, wy, wz). Unknown ids fall back to W3C. */
+export function mapRotationRate(alpha, beta, gamma, mapId) {
+  const A = alpha === alpha && alpha != null ? alpha : 0;
+  const B = beta === beta && beta != null ? beta : 0;
+  const G = gamma === gamma && gamma != null ? gamma : 0;
+  if (mapId === GYRO_MAP_CYCLIC) return [A, B, G];
+  return [B, G, A];
+}
+
+/** Packed recorder triple (beta, gamma, alpha) -> (wx, wy, wz) under `mapId`. */
+export function packedToDevice(r0, r1, r2, mapId) {
+  if (mapId === GYRO_MAP_CYCLIC) return [r2, r0, r1];
+  return [r0, r1, r2];
+}
+
+const GYRO_MAP_PERMS = Object.freeze([
+  { id: GYRO_MAP_W3C, name: 'w3c', idx: [0, 1, 2] },
+  { id: GYRO_MAP_CYCLIC, name: 'cyclic', idx: [2, 0, 1] },
+  { id: 2, name: 'p021', idx: [0, 2, 1] },
+  { id: 3, name: 'p102', idx: [1, 0, 2] },
+  { id: 4, name: 'p120', idx: [1, 2, 0] },
+  { id: 5, name: 'p210', idx: [2, 1, 0] },
+]);
+
+function gyroMapAngleScore(rec, idx, first, last) {
+  // Integrate ω under this packing permutation and compare predicted gravity to acc−lin (or acc).
+  let g0x = 0, g0y = 9.81, g0z = 0, got = 0;
+  const ix = idx[0], iy = idx[1], iz = idx[2];
+  for (let i = first; i < last; i++) {
+    const k = (i % rec.cap) * 3;
+    const lx = rec.lin[k], ly = rec.lin[k + 1], lz = rec.lin[k + 2];
+    const ax = rec.acc[k], ay = rec.acc[k + 1], az = rec.acc[k + 2];
+    if (lx === lx && ly === ly && lz === lz && ax === ax) {
+      g0x = ax - lx; g0y = ay - ly; g0z = az - lz; got = 1; break;
+    }
+    if (ax === ax && ay === ay && az === az) { g0x = ax; g0y = ay; g0z = az; got = 1; break; }
+  }
+  if (!got) return { mean: 180, p95: 180, max: 180, end: 180, gTravel: 0 };
+  let gx = g0x, gy = g0y, gz = g0z;
+  const n0 = Math.sqrt(gx * gx + gy * gy + gz * gz) || 9.81;
+  gx *= 9.81 / n0; gy *= 9.81 / n0; gz *= 9.81 / n0;
+  const g0sx = gx, g0sy = gy, g0sz = gz;
+  let sum = 0, nAng = 0, maxAng = 0, endAng = 0, gTravel = 0;
+  const angBuf = [];
+  for (let i = first + 1; i < last; i++) {
+    const a = (i - 1) % rec.cap, b = i % rec.cap;
+    const dt = (rec.t[b] - rec.t[a]) * 0.001;
+    if (!(dt > 0) || dt > 0.25) continue;
+    const ja = a * 3, jb = b * 3;
+    const wx = 0.5 * (rec.rot[ja + ix] + rec.rot[jb + ix]) * D2R;
+    const wy = 0.5 * (rec.rot[ja + iy] + rec.rot[jb + iy]) * D2R;
+    const wz = 0.5 * (rec.rot[ja + iz] + rec.rot[jb + iz]) * D2R;
+    // dg = -ω × g
+    const dgx = -(wy * gz - wz * gy);
+    const dgy = -(wz * gx - wx * gz);
+    const dgz = -(wx * gy - wy * gx);
+    gx += dgx * dt; gy += dgy * dt; gz += dgz * dt;
+    const ng = Math.sqrt(gx * gx + gy * gy + gz * gz);
+    if (ng > 1e-6) { const s = 9.81 / ng; gx *= s; gy *= s; gz *= s; }
+    const k = b * 3;
+    let mx, my, mz;
+    const lx = rec.lin[k], ly = rec.lin[k + 1], lz = rec.lin[k + 2];
+    const ax = rec.acc[k], ay = rec.acc[k + 1], az = rec.acc[k + 2];
+    if (lx === lx && ax === ax) { mx = ax - lx; my = ay - ly; mz = az - lz; }
+    else if (ax === ax) { mx = ax; my = ay; mz = az; }
+    else continue;
+    const nm = Math.sqrt(mx * mx + my * my + mz * mz);
+    if (!(nm > 1)) continue;
+    let c = (gx * mx + gy * my + gz * mz) / (9.81 * nm);
+    if (c > 1) c = 1; else if (c < -1) c = -1;
+    const ang = Math.acos(c) * R2D;
+    sum += ang; nAng++; if (ang > maxAng) maxAng = ang; endAng = ang;
+    angBuf.push(ang);
+    let cg = (mx * g0sx + my * g0sy + mz * g0sz) / (nm * 9.81);
+    if (cg > 1) cg = 1; else if (cg < -1) cg = -1;
+    const trav = Math.acos(cg) * R2D;
+    if (trav > gTravel) gTravel = trav;
+  }
+  if (!nAng) return { mean: 180, p95: 180, max: 180, end: 180, gTravel: 0 };
+  angBuf.sort((x, y) => x - y);
+  const p95 = angBuf[Math.min(angBuf.length - 1, Math.floor(0.95 * (angBuf.length - 1)))];
+  return { mean: sum / nAng, p95, max: maxAng, end: endAng, gTravel };
+}
+
+/**
+ * Scores gravity-consistency of packed rotationRate mappings and, if the margin is clear,
+ * recommends W3C or the cyclic (A53) map. Unnamed permutations can win the score table but
+ * never auto-apply. Returns a plain object (analysis path; allocation is fine).
+ *
+ * `rec.rot` must be packed as W3C (beta, gamma, alpha), which is how Motion Lab records and exports it.
+ */
+export function detectGyroMapping(rec, opts = {}) {
+  const [first, last] = recorderSpan(rec);
+  const n = last - first;
+  const scores = [];
+  for (let p = 0; p < GYRO_MAP_PERMS.length; p++) {
+    const perm = GYRO_MAP_PERMS[p];
+    const sc = gyroMapAngleScore(rec, perm.idx, first, last);
+    scores.push({ id: perm.id, name: perm.name, ...sc });
+  }
+  const gTravel = scores[0] ? scores[0].gTravel : 0;
+  const holdMean = gyroMapHoldScore(rec, first, last).mean;
+  const named = scores.filter((s) => s.id === GYRO_MAP_W3C || s.id === GYRO_MAP_CYCLIC).slice().sort((a, b) => a.mean - b.mean);
+  const all = scores.slice().sort((a, b) => a.mean - b.mean);
+  const winner = named[0];
+  const second = named[1];
+  const margin = second && winner ? second.mean - winner.mean : 0;
+  // clear margin: enough gravity travel, winner beats hold-g0 and the other named map, and no unnamed perm is dramatically better
+  const unnamedBest = all.find((s) => s.id !== GYRO_MAP_W3C && s.id !== GYRO_MAP_CYCLIC);
+  const unnamedSteals = unnamedBest && unnamedBest.mean < winner.mean * 0.7 && (winner.mean - unnamedBest.mean) >= 3;
+  const enoughMotion = n >= 60 && gTravel >= 10;
+  const beatsHold = winner.mean < holdMean * 0.7;
+  const clear = margin >= 4 || (winner && second && winner.mean * 1.8 <= second.mean);
+  const confident = !!(enoughMotion && beatsHold && clear && !unnamedSteals && winner && winner.mean < 15);
+  const mapId = confident ? winner.id : GYRO_MAP_W3C;
+  return {
+    mapId, name: GYRO_MAP_NAMES[mapId] || 'w3c', confident: confident ? 1 : 0,
+    margin, gTravel, holdMean, n, scores: all, winnerName: winner ? winner.name : 'w3c',
+  };
+}
+
+function gyroMapHoldScore(rec, first, last) {
+  // Frozen g0 vs measured gravity; same loop as gyroMapAngleScore with ω = 0.
+  let g0x = 0, g0y = 9.81, g0z = 0, got = 0;
+  for (let i = first; i < last; i++) {
+    const k = (i % rec.cap) * 3;
+    const lx = rec.lin[k], ly = rec.lin[k + 1], lz = rec.lin[k + 2];
+    const ax = rec.acc[k], ay = rec.acc[k + 1], az = rec.acc[k + 2];
+    if (lx === lx && ax === ax) { g0x = ax - lx; g0y = ay - ly; g0z = az - lz; got = 1; break; }
+    if (ax === ax) { g0x = ax; g0y = ay; g0z = az; got = 1; break; }
+  }
+  if (!got) return { mean: 180 };
+  const n0 = Math.sqrt(g0x * g0x + g0y * g0y + g0z * g0z) || 9.81;
+  g0x *= 9.81 / n0; g0y *= 9.81 / n0; g0z *= 9.81 / n0;
+  let sum = 0, nAng = 0;
+  for (let i = first; i < last; i++) {
+    const k = (i % rec.cap) * 3;
+    const lx = rec.lin[k], ly = rec.lin[k + 1], lz = rec.lin[k + 2];
+    const ax = rec.acc[k], ay = rec.acc[k + 1], az = rec.acc[k + 2];
+    let mx, my, mz;
+    if (lx === lx && ax === ax) { mx = ax - lx; my = ay - ly; mz = az - lz; }
+    else if (ax === ax) { mx = ax; my = ay; mz = az; }
+    else continue;
+    const nm = Math.sqrt(mx * mx + my * my + mz * mz);
+    if (!(nm > 1)) continue;
+    let c = (g0x * mx + g0y * my + g0z * mz) / (9.81 * nm);
+    if (c > 1) c = 1; else if (c < -1) c = -1;
+    sum += Math.acos(c) * R2D; nAng++;
+  }
+  return { mean: nAng ? sum / nAng : 180 };
+}
+
+export function resolveGyroMap(rec, requested, opts = {}) {
+  if (requested === GYRO_MAP_W3C || requested === 'w3c' || requested === 0) {
+    return { mapId: GYRO_MAP_W3C, name: 'w3c', confident: 1, source: 'manual', detect: null };
+  }
+  if (requested === GYRO_MAP_CYCLIC || requested === 'cyclic' || requested === 1) {
+    return { mapId: GYRO_MAP_CYCLIC, name: 'cyclic', confident: 1, source: 'manual', detect: null };
+  }
+  const detect = detectGyroMapping(rec, opts);
+  return { mapId: detect.mapId, name: detect.name, confident: detect.confident, source: detect.confident ? 'auto' : 'default-w3c', detect };
+}
+
 export const EV_CAP = 512;
 export const EV_STRIDE = 4; // type, tMs (event time; zero-crossing time for reversals), value, tEmitMs (when it was confirmed)
 
@@ -100,7 +282,7 @@ export function createSweepOut() {
     dDIn: 0, dDSigmaIn: 0, vFwdMps: 0, approach: 0,
     still: 1, reversals: 0, rowSwitches: 0, rowsMoved: 0, strokes: 0,
     blurX: 0, blurY: 0, blurPx: 0, blurAngleDeg: 0, blurRotPx: 0, blurTrPx: 0, blurModules: 0,
-    gyroBiasX: 0, gyroBiasY: 0, gyroBiasZ: 0,
+    gyroBiasX: 0, gyroBiasY: 0, gyroBiasZ: 0, biasReady: 0, stillAccumMs: 0,
   };
 }
 
@@ -144,7 +326,7 @@ export function createSweepTracker(userCfg = {}) {
   let approach = 0, approachCand = 0, approachHold = 0;
   let reversals = 0, rowSwitches = 0, rowsMoved = 0, strokes = 0;
   let dirCode = 0, dirConf = 0;
-  let tSinceStillMs = 0, movingMs = 0;
+  let tSinceStillMs = 0, movingMs = 0, biasReady = 0;
 
   function setConfig(c) { Object.assign(cfg, c); }
   function setStandoff(inches) { if (inches > 0) cfg.standoffIn = inches; }
@@ -165,7 +347,7 @@ export function createSweepTracker(userCfg = {}) {
     vLx = vLy = pwx = pwy = pwz = 0; revPending = 0; revTime = 0;
     approach = approachCand = approachHold = 0;
     reversals = rowSwitches = rowsMoved = strokes = 0;
-    dirCode = 0; dirConf = 0; tSinceStillMs = 0; movingMs = 0;
+    dirCode = 0; dirConf = 0; tSinceStillMs = 0; movingMs = 0; biasReady = 0;
     api.evCount = 0;
     const fresh = createSweepOut();
     for (const k in fresh) out[k] = fresh[k];
@@ -242,6 +424,7 @@ export function createSweepTracker(userCfg = {}) {
     if (nowStill !== stillFlag) { stillFlag = nowStill; emit(EV_STILL, tMs, nowStill); }
     if (nowStill) { sinceStill = 0; tSinceStillMs = 0; } else { sinceStill += dtMs; tSinceStillMs += dtMs; movingMs += dtMs; }
     if (stillAccum >= cfg.biasCalMs) {
+      biasReady = 1;
       const kb = dtMs / cfg.biasTauMs;
       bgx += (rx - bgx) * kb; bgy += (ry - bgy) * kb; bgz += (rz - bgz) * kb;
       // accel bias only when linear accel is provided by the OS (otherwise gravity tracker handles it)
@@ -308,8 +491,8 @@ export function createSweepTracker(userCfg = {}) {
     aPan += (aInst - aPan) * (dt / (0.06 + dt));
     // aim displacement increments over this sample (wall inches; y + = down)
     const Din = cfg.standoffIn;
-    const incX = Din * (Math.tan(panDeg * D2R) - Math.tan(panOld * D2R)) + (cfg.fuseAccel ? 0.5 * (vLx + vLxOld) * dt * IN_PER_M : 0);
-    const incY = -Din * (Math.tan(tiltDeg * D2R) - Math.tan(tiltOld * D2R)) - (cfg.fuseAccel ? 0.5 * (vLy + vLyOld) * dt * IN_PER_M : 0);
+    const incX = Din * (wallTan(panDeg) - wallTan(panOld)) + (cfg.fuseAccel ? 0.5 * (vLx + vLxOld) * dt * IN_PER_M : 0);
+    const incY = -Din * (wallTan(tiltDeg) - wallTan(tiltOld)) - (cfg.fuseAccel ? 0.5 * (vLy + vLyOld) * dt * IN_PER_M : 0);
 
     // ---- horizontal stroke / reversal state machine (hysteresis) ----
     const enter = cfg.dirEnterDps, exit = cfg.dirExitDps;
@@ -412,7 +595,7 @@ export function createSweepTracker(userCfg = {}) {
     // time to horizontal reversal: decelerating towards zero
     if (hDir !== 0 && aPan * fPan < -400) out.tReverseMs = (-fPan / aPan) * 1000; else out.tReverseMs = -1;
     out.panDeg = panDeg; out.tiltDeg = tiltDeg; out.camTiltDeg = tilt0Deg + tiltDeg;
-    const xg = D * Math.tan(panDeg * D2R), yg = -D * Math.tan(tiltDeg * D2R);
+    const xg = D * wallTan(panDeg), yg = -D * wallTan(tiltDeg);
     out.xGyroIn = xg; out.yGyroIn = yg;
     const rel = Math.sqrt(cfg.gyroScaleSigma * cfg.gyroScaleSigma + cfg.standoffSigmaFrac * cfg.standoffSigmaFrac);
     const bT2 = D * (cfg.gyroBiasSigmaDps * D2R) * ((tMs - tFirst) * 0.001);
@@ -431,6 +614,7 @@ export function createSweepTracker(userCfg = {}) {
     out.dDSigmaIn = (0.5 * cfg.accSigmaMps2 * ts * ts + 0.02 * Math.abs(pz)) * IN_PER_M + 0.4;
     out.vFwdMps = vFwd; out.approach = approach;
     out.still = nowStill; out.reversals = reversals; out.rowSwitches = rowSwitches; out.rowsMoved = rowsMoved; out.strokes = strokes;
+    out.biasReady = biasReady; out.stillAccumMs = stillAccum;
     // instantaneous blur vector (px smeared over one exposure), image axes x right / y down
     const eS = cfg.exposureMs * 0.001, fP = cfg.fPx;
     const dM = D * 0.0254;
@@ -540,10 +724,11 @@ export function recorderSpan(rec) {
   return [first, rec.count];
 }
 
-export function feedTracker(tracker, rec, i) {
+export function feedTracker(tracker, rec, i, mapId = GYRO_MAP_W3C) {
   const k = i % rec.cap, j = k * 3;
+  const w = packedToDevice(rec.rot[j], rec.rot[j + 1], rec.rot[j + 2], mapId);
   tracker.push(rec.t[k], rec.acc[j], rec.acc[j + 1], rec.acc[j + 2], rec.lin[j], rec.lin[j + 1], rec.lin[j + 2],
-    rec.rot[j], rec.rot[j + 1], rec.rot[j + 2]);
+    w[0], w[1], w[2]);
 }
 
 const num = (v, d) => (typeof v === 'number' && Number.isFinite(v) ? v : d);
@@ -605,6 +790,8 @@ export function analyseRecording(rec, cfg = {}, opts = {}) {
   const exposureMs = opts.exposureMs || 8.333;
   const fPx = opts.fPx || focalPx(2160, 3840);
   cfg = { fPx, exposureMs, ...cfg };
+  const resolved = resolveGyroMap(rec, opts.gyroMap === undefined ? GYRO_MAP_W3C : opts.gyroMap, opts);
+  const mapId = resolved.mapId;
   const tracker = createSweepTracker(cfg);
   const names = ['t', 'panDeg', 'tiltDeg', 'xGyroIn', 'yGyroIn', 'sigmaXIn', 'xAccIn', 'yAccIn', 'dDIn', 'dDSigmaIn', 'vFwdMps',
     'panRateDps', 'tiltRateDps', 'blurPx', 'dirCode', 'dirConf', 'strokeId', 'xFuseIn', 'yFuseIn'];
@@ -614,7 +801,7 @@ export function analyseRecording(rec, cfg = {}, opts = {}) {
   const bias = [0, 0, 0];
   const t0 = n > 0 ? rec.t[a % rec.cap] : 0;
   for (let i = 0; i < n; i++) {
-    feedTracker(tracker, rec, a + i);
+    feedTracker(tracker, rec, a + i, mapId);
     const o = tracker.out;
     bias[0] = o.gyroBiasX; bias[1] = o.gyroBiasY; bias[2] = o.gyroBiasZ;
     // bias[] is in device (x,y,z)=(beta,gamma,alpha) order of the recorder; tracker stores them the same way
@@ -635,5 +822,5 @@ export function analyseRecording(rec, cfg = {}, opts = {}) {
     const d = tracker.eventAt(base + i);
     evs.push({ type: d[0], name: EV_NAMES[d[0]], t: (d[1] - t0) * 0.001, value: d[2], tEmit: (d[3] - t0) * 0.001 });
   }
-  return { n, traces: tr, events: evs, final: { ...tracker.out }, tracker };
+  return { n, traces: tr, events: evs, final: { ...tracker.out }, tracker, gyroMap: resolved };
 }

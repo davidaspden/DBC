@@ -56,9 +56,9 @@
       <h1>Motion Lab</h1>
       <span class="links"><a href="./index.html">Scanner</a><a href="./array.html">Array Scan</a><a href="./diag.html">Device check</a></span>
     </header>
-    <p class="intro">Hold the phone still for a second, hit <b>Start</b>, do your sweep (or a 4&times;4 serpentine), then <b>Stop</b>.
-      The lab shows what the gyro + accelerometer can tell us inside one second: direction, reversals, row switches,
-      rough distances, approach, and a motion-blur vector. Nothing here touches the scanner.</p>
+    <p class="intro">Hit <b>Start</b>, hold the phone still until the prompt says the gyro bias is learned (~1 s), then do your sweep
+      (or a 4&times;4 serpentine) and hit <b>Stop</b>. The lab shows what the gyro + accelerometer can tell us inside one second:
+      direction, reversals, row switches, rough distances, approach, and a motion-blur vector. Nothing here touches the scanner.</p>
 
     <section class="card">
       <h2><span>Record</span><span id="state" class="mono">idle</span></h2>
@@ -82,6 +82,13 @@
         <label class="chk"><input id="chk-fuse" type="checkbox" checked> Fuse accel into direction/rows</label>
         <label class="chk"><input id="chk-invpan" type="checkbox"> Invert pan</label>
         <label class="chk"><input id="chk-invtilt" type="checkbox"> Invert tilt</label>
+        <label class="f">Gyro axes
+          <select id="sel-gyromap">
+            <option value="auto" selected>Auto (gravity check)</option>
+            <option value="w3c">W3C (beta→X, gamma→Y, alpha→Z)</option>
+            <option value="cyclic">Cyclic (alpha→X, beta→Y, gamma→Z)</option>
+          </select>
+        </label>
       </div>
       <div id="status" class="status mono">Ready. Needs HTTPS and a real device; desktop Chrome has no motion sensors (try Synthetic demo).</div>
     </section>
@@ -99,6 +106,7 @@
         <div class="m"><span class="k">&Delta;D / approach</span><span class="v mono" id="v-dd">0</span><span class="s" id="v-app">steady</span></div>
         <div class="m"><span class="k">Blur</span><span class="v mono" id="v-blur">0 px</span><span class="s" id="v-blurm">0.0 modules</span></div>
         <div class="m"><span class="k">Sensors</span><span class="v mono" id="v-src">-</span><span class="s" id="v-lin">linear: -</span></div>
+        <div class="m"><span class="k">Gyro axes</span><span class="v mono" id="v-gyromap">auto</span><span class="s" id="v-gyromap-s">default W3C until decided</span></div>
       </div>
     </section>
 
@@ -126,9 +134,11 @@
       <p><b>Gyro&times;D</b> is where the aim point moved on the wall for a pure rotation. <b>Fused</b> adds the camera's own sideways travel from the accelerometer (double integrated, zero-velocity reset when you pause), so it also catches side-steps.</p>
       <p><b>&Delta;D</b> is forward/back travel along the camera axis since the last still moment (a cross-check for auto-D when you step in). It drifts quickly: trust it for steps of a hand's length, not centimetres.</p>
       <p><b>Blur</b> is how many pixels the scene smears during one exposure at the current angular rate. Smear along the bars is harmless; across them is what kills a decode.</p>
+      <p><b>Gyro axes</b>: the page defaults to the W3C rotationRate names (beta about X, gamma about Y, alpha about Z). On some Android phones (Samsung A53 in Chrome 161) those names are cyclically permuted. Auto-detect compares each mapping against gravity and only switches when the margin is clear. You can override it. Exports always store the raw W3C-packed rates, plus whichever mapping was used to analyse them.</p>
+      <p><b>Hold still</b>: the live prompt tracks the ~0.3 s quiet window used to learn gyro bias. Sweep once it says the bias is learned; without that still, distances drift faster.</p>
       <p>Send a recording back with <b>Export JSON</b> (it includes every raw sample and your settings).</p>
     </details>
   </div>
-  <script type="module" src="./src/motion/lab.js?v=1"></script>
+  <script type="module" src="./src/motion/lab.js?v=2"></script>
 </body>
 </html>
