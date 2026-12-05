@@ -6,6 +6,14 @@
  *  - Runs a 2-second stationary gyro bias & RMS noise measurement
  */
 
+import {
+  GYRO_MAP_AUTO,
+  createRotMapRecorder,
+  rotMapRecorderPush,
+  resolveGyroMap,
+  remapW3cPackedDpsToDevice,
+} from '../util/rotation-rate-map.js';
+
 const RAD_TO_DEG = 180 / Math.PI;
 
 function round3(v) {
@@ -170,11 +178,11 @@ function probeSingleGenericSensor(name, durationMs = 1000) {
 
 function probeDeviceMotionFallback(durationMs = 1000) {
   if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') {
-    return Promise.resolve({ present: false, measuredHz: 0, hasRotationRate: false, sampleCount: 0 });
+    return Promise.resolve({ present: false, measuredHz: 0, hasRotationRate: false, sampleCount: 0, gyroMap: null, gyroMapSource: null, gyroMapConfident: 0 });
   }
   const present = 'DeviceMotionEvent' in window;
   if (!present) {
-    return Promise.resolve({ present: false, measuredHz: 0, hasRotationRate: false, sampleCount: 0 });
+    return Promise.resolve({ present: false, measuredHz: 0, hasRotationRate: false, sampleCount: 0, gyroMap: null, gyroMapSource: null, gyroMapConfident: 0 });
   }
 
   return new Promise((resolve) => {
@@ -182,6 +190,7 @@ function probeDeviceMotionFallback(durationMs = 1000) {
     let hasRot = false;
     let firstTs = 0;
     let lastTs = 0;
+    const rec = createRotMapRecorder(128);
 
     const onMotion = (ev) => {
       const ts = ev.timeStamp || performance.now();
@@ -191,6 +200,14 @@ function probeDeviceMotionFallback(durationMs = 1000) {
       const rr = ev.rotationRate;
       if (rr && (rr.alpha !== null || rr.beta !== null || rr.gamma !== null)) {
         hasRot = true;
+        const ag = ev.accelerationIncludingGravity;
+        rotMapRecorderPush(
+          rec, ts,
+          rr.alpha, rr.beta, rr.gamma,
+          ag && typeof ag.x === 'number' ? ag.x : NaN,
+          ag && typeof ag.y === 'number' ? ag.y : NaN,
+          ag && typeof ag.z === 'number' ? ag.z : NaN,
+        );
       }
     };
 
@@ -199,7 +216,16 @@ function probeDeviceMotionFallback(durationMs = 1000) {
       window.removeEventListener('devicemotion', onMotion);
       const elapsed = lastTs - firstTs;
       const hz = count > 1 && elapsed > 0 ? Math.round(((count - 1) * 10000) / elapsed) / 10 : 0;
-      resolve({ present: true, measuredHz: hz, hasRotationRate: hasRot, sampleCount: count });
+      const resolved = hasRot ? resolveGyroMap(rec, GYRO_MAP_AUTO) : null;
+      resolve({
+        present: true,
+        measuredHz: hz,
+        hasRotationRate: hasRot,
+        sampleCount: count,
+        gyroMap: resolved ? resolved.name : null,
+        gyroMapSource: resolved ? resolved.source : null,
+        gyroMapConfident: resolved ? resolved.confident : 0,
+      });
     }, durationMs);
   });
 }
@@ -333,6 +359,9 @@ export async function probeSensors() {
     gyroAvailable,
     gyroSource,
     gyroHz,
+    gyroMap: dmRes.gyroMap || null,
+    gyroMapSource: dmRes.gyroMapSource || null,
+    gyroMapConfident: dmRes.gyroMapConfident || 0,
     orientFrames,
     atRest: null,
   };
@@ -353,7 +382,11 @@ export async function measureGyroAtRest(ms = 2000) {
   let source = 'none';
   let error = null;
 
+  let gyroMap = null;
+  let gyroMapSource = null;
+  let gyroMapConfident = 0;
   const computeStats = () => {
+    const mapFields = { gyroMap, gyroMapSource, gyroMapConfident };
     if (n === 0) {
       return {
         source,
@@ -365,6 +398,7 @@ export async function measureGyroAtRest(ms = 2000) {
         pass: false,
         movedDuringTest: false,
         error: error || 'NoGyroSamples',
+        ...mapFields,
       };
     }
     let sx = 0; let sy = 0; let sz = 0;
@@ -397,6 +431,7 @@ export async function measureGyroAtRest(ms = 2000) {
       pass,
       movedDuringTest,
       error,
+      ...mapFields,
     };
   };
 
@@ -435,7 +470,10 @@ export async function measureGyroAtRest(ms = 2000) {
         done(false);
       }
     });
-    if (genericDone) return computeStats();
+    if (genericDone) {
+      gyroMapSource = 'generic-sensor';
+      return computeStats();
+    }
   }
 
   // Fallback to devicemotion rotationRate (already deg/s on Android Chrome / Safari)
@@ -443,14 +481,25 @@ export async function measureGyroAtRest(ms = 2000) {
     n = 0;
     source = 'devicemotion';
     error = null;
+    const rec = createRotMapRecorder(maxSamples);
     await new Promise((resolve) => {
       const onMotion = (ev) => {
         const rr = ev.rotationRate;
         if (!rr || n >= maxSamples) return;
         if (rr.alpha === null && rr.beta === null && rr.gamma === null) return;
+        const ts = ev.timeStamp || performance.now();
+        const ag = ev.accelerationIncludingGravity;
+        // Store W3C-packed (x=beta, y=gamma, z=alpha); remap after detect if cyclic.
         xs[n] = rr.beta || 0;
         ys[n] = rr.gamma || 0;
         zs[n] = rr.alpha || 0;
+        rotMapRecorderPush(
+          rec, ts,
+          rr.alpha, rr.beta, rr.gamma,
+          ag && typeof ag.x === 'number' ? ag.x : NaN,
+          ag && typeof ag.y === 'number' ? ag.y : NaN,
+          ag && typeof ag.z === 'number' ? ag.z : NaN,
+        );
         n++;
       };
       window.addEventListener('devicemotion', onMotion);
@@ -459,6 +508,13 @@ export async function measureGyroAtRest(ms = 2000) {
         resolve();
       }, ms);
     });
+    if (n > 0) {
+      const resolved = resolveGyroMap(rec, GYRO_MAP_AUTO);
+      gyroMap = resolved.name;
+      gyroMapSource = resolved.source;
+      gyroMapConfident = resolved.confident;
+      remapW3cPackedDpsToDevice(xs, ys, zs, n, resolved.mapId);
+    }
   }
 
   return computeStats();

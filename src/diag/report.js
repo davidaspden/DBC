@@ -135,6 +135,9 @@ export function formatReportText(report) {
   if (sens) {
     if (sens.gyroAvailable) {
       let sLine = `Sensors  ${sens.gyroSource} ${sens.gyroHz} Hz`;
+      const mapName = (sens.atRest && sens.atRest.gyroMap) || sens.gyroMap;
+      const mapSrc = (sens.atRest && sens.atRest.gyroMapSource) || sens.gyroMapSource;
+      if (mapName) sLine += ` · rotRate map ${mapName}${mapSrc ? ' (' + mapSrc + ')' : ''}`;
       if (sens.atRest && (sens.atRest.n > 0 || sens.atRest.biasRecorded === false)) {
         const b = sens.atRest.biasDps;
         const holdNote = sens.atRest.movedDuringTest ? 'MOVED' : (sens.atRest.pass ? 'still' : 'high-bias');

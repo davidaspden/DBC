@@ -21,6 +21,11 @@ import {
   packedFromRecorder,
   stampGyroMapMeta,
   buildGyroMapMeta,
+  createRotMapRecorder,
+  rotMapRecorderPush,
+  rotMapRecorderClear,
+  remapW3cPackedDpsToDevice,
+  formatGyroMapLabel,
 } from '../src/util/rotation-rate-map.js';
 
 let passed = 0;
@@ -159,6 +164,59 @@ await test('buildGyroMapMeta is compact (no score table)', () => {
   assert.equal(meta.gyroMap, 'cyclic');
   assert.equal(meta.gyroMapDetect.margin, 12.35);
   assert.equal(meta.gyroMapDetect.scores, undefined);
+});
+
+
+await test('createRotMapRecorder push is zero-alloc and detect matches sample lists', () => {
+  const rec = createRotMapRecorder(256);
+  const samples = makeRateSamples({ pack: 'cyclic' });
+  const before = rec.t;
+  for (const s of samples) {
+    rotMapRecorderPush(rec, s.tMs, s.rotRate.alpha, s.rotRate.beta, s.rotRate.gamma, s.acc.x, s.acc.y, s.acc.z);
+  }
+  assert.equal(rec.t, before);
+  assert.equal(rec.count, samples.length);
+  const det = resolveGyroMap(rec, GYRO_MAP_AUTO);
+  assert.equal(det.mapId, GYRO_MAP_CYCLIC);
+  assert.equal(det.confident, 1);
+  rotMapRecorderClear(rec);
+  assert.equal(rec.count, 0);
+  const still = makeRateSamples({ pack: 'cyclic', still: true });
+  for (const s of still) {
+    rotMapRecorderPush(rec, s.tMs, s.rotRate.alpha, s.rotRate.beta, s.rotRate.gamma, s.acc.x, s.acc.y, s.acc.z);
+  }
+  const detStill = resolveGyroMap(rec, GYRO_MAP_AUTO);
+  assert.equal(detStill.mapId, GYRO_MAP_W3C);
+  assert.equal(detStill.source, 'default-w3c');
+});
+
+await test('remapW3cPackedDpsToDevice turns cyclic-named rates into the device frame', () => {
+  const xs = new Float64Array([1, 1]); // beta
+  const ys = new Float64Array([2, 2]); // gamma
+  const zs = new Float64Array([3, 3]); // alpha
+  remapW3cPackedDpsToDevice(xs, ys, zs, 2, 'w3c');
+  assert.deepEqual(Array.from(xs), [1, 1]);
+  remapW3cPackedDpsToDevice(xs, ys, zs, 2, 'cyclic');
+  assert.deepEqual(Array.from(xs), [3, 3]); // wx = alpha
+  assert.deepEqual(Array.from(ys), [1, 1]); // wy = beta
+  assert.deepEqual(Array.from(zs), [2, 2]); // wz = gamma
+  assert.equal(formatGyroMapLabel('cyclic', 'auto'), 'cyclic (auto)');
+});
+
+await test('flow-seed / overlay omega uses mapped tilt (X) and pan (Y)', () => {
+  // W3C: a nod is beta, a pan is gamma. Cyclic: a nod is alpha, a pan is beta.
+  const w3cNod = { alpha: 0, beta: 25, gamma: 0 };
+  const cycNod = { alpha: 25, beta: 0, gamma: 0 };
+  const [wxW] = mapRotationRate(w3cNod.alpha, w3cNod.beta, w3cNod.gamma, GYRO_MAP_W3C);
+  const [wxC] = mapRotationRate(cycNod.alpha, cycNod.beta, cycNod.gamma, GYRO_MAP_CYCLIC);
+  assert.equal(wxW, 25);
+  assert.equal(wxC, 25);
+  const w3cPan = { alpha: 0, beta: 0, gamma: 50 };
+  const cycPan = { alpha: 0, beta: 50, gamma: 0 };
+  const wyW = mapRotationRate(w3cPan.alpha, w3cPan.beta, w3cPan.gamma, GYRO_MAP_W3C)[1];
+  const wyC = mapRotationRate(cycPan.alpha, cycPan.beta, cycPan.gamma, GYRO_MAP_CYCLIC)[1];
+  assert.equal(wyW, 50);
+  assert.equal(wyC, 50);
 });
 
 console.log(`\nAll ${passed} rotation-rate-map tests passed.`);

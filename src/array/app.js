@@ -3,7 +3,7 @@ import { isOn, setFlag, describe, toWorkerMask, WORKER_FLAG_BITS, resetToDefault
 import { mountDebugPanel } from '../ui/debug-panel.js?v=15';
 import { buildDebugPipelineSlot, bindDebugPipeline, renderDebugPipeline } from '../ui/debug-pipeline.js?v=12';
 import { mountTapeHelp } from '../ui/tape-help.js';
-import { createOrientationTracker, extractPanTiltRollDeg } from './orient.js?v=15';
+import { createOrientationTracker, extractPanTiltRollDeg } from './orient.js?v=16';
 import { createPanArrayMapper, CODE_SPAN_FRAC } from './pan-mapper.js?v=15';
 import { createAutoZeroStateMachine } from './autozero.js?v=15';
 import { createSlideWallMapper } from '../wallmap.js?v=6';

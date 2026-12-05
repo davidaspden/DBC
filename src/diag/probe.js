@@ -6,7 +6,7 @@
 import { stopCamera } from '../camera.js';
 import { requestCameraAccess, probeCameras } from './cameras.js';
 import { probeCapturePath } from './capture.js';
-import { requestMotionAccess, probeSensors, measureGyroAtRestWithRetry } from './sensors.js';
+import { requestMotionAccess, probeSensors, measureGyroAtRestWithRetry } from './sensors.js?v=1';
 import { recommend } from './recommend.js';
 
 function randomReportId() {

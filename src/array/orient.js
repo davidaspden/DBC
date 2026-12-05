@@ -10,6 +10,8 @@
  * and supports timestamp-interpolated orientation lookup to compensate for camera latency.
  */
 
+import { GYRO_MAP_W3C, GYRO_MAP_CYCLIC, GYRO_MAP_AUTO, createRotMapRecorder, rotMapRecorderPush, rotMapRecorderClear, resolveGyroMap } from '../util/rotation-rate-map.js';
+
 const RAD_TO_DEG = 180 / Math.PI;
 const DEG_TO_RAD = Math.PI / 180;
 const RING_SIZE = 128;
@@ -193,6 +195,9 @@ export function createOrientationTracker(opts = {}) {
   let gyroSensor = null;
   let accelSensor = null;
   let dmListener = null;
+  const dmRotRec = createRotMapRecorder(256);
+  let dmMapId = GYRO_MAP_W3C;
+
 
   // Low-pass filtered gravity vector (from 60 Hz Accelerometer on devices where
   // GravitySensor / RelativeOrientationSensor stalls at 1 Hz, e.g. Galaxy A53 5G)
@@ -460,6 +465,8 @@ export function createOrientationTracker(opts = {}) {
     lastSampleTs = 0;
     firstSampleTs = 0;
     measuredHz = 0;
+    rotMapRecorderClear(dmRotRec);
+    dmMapId = GYRO_MAP_W3C;
     ringCount = 0;
     ringHead = 0;
     quatIdentity(qCur);
@@ -662,13 +669,24 @@ export function createOrientationTracker(opts = {}) {
             resolve(true);
           }
           const ts = ev.timeStamp || performance.now();
-          // DeviceMotion rotationRate: beta = X (pitch), gamma = Y (pan), alpha = Z (roll) in deg/s
-          ingestRawGyro(
-            (rr.beta || 0) * DEG_TO_RAD,
-            (rr.gamma || 0) * DEG_TO_RAD,
-            (rr.alpha || 0) * DEG_TO_RAD,
-            ts
+          const ag = ev.accelerationIncludingGravity;
+          rotMapRecorderPush(
+            dmRotRec, ts,
+            rr.alpha || 0, rr.beta || 0, rr.gamma || 0,
+            ag && typeof ag.x === 'number' ? ag.x : NaN,
+            ag && typeof ag.y === 'number' ? ag.y : NaN,
+            ag && typeof ag.z === 'number' ? ag.z : NaN,
           );
+          if (dmRotRec.count >= 90 && dmRotRec.count % 30 === 0) {
+            dmMapId = resolveGyroMap(dmRotRec, GYRO_MAP_AUTO).mapId;
+          }
+          // W3C: beta=X, gamma=Y, alpha=Z. Cyclic (A53): alpha=X, beta=Y, gamma=Z.
+          // Default W3C; switch only on a clear gravity-consistency margin.
+          const cyclic = dmMapId === GYRO_MAP_CYCLIC;
+          const wx = cyclic ? (rr.alpha || 0) : (rr.beta || 0);
+          const wy = cyclic ? (rr.beta || 0) : (rr.gamma || 0);
+          const wz = cyclic ? (rr.gamma || 0) : (rr.alpha || 0);
+          ingestRawGyro(wx * DEG_TO_RAD, wy * DEG_TO_RAD, wz * DEG_TO_RAD, ts);
         };
         window.addEventListener('devicemotion', dmListener);
         setTimeout(() => {

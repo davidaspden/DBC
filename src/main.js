@@ -53,6 +53,7 @@ import {
   computeOverlayShift,
 } from './ui/frame-map.js';
 import { createFlowSeedEstimator, computeFocalLengthPx } from './motion/seed.js';
+import { GYRO_MAP_W3C, GYRO_MAP_CYCLIC, GYRO_MAP_AUTO, createRotMapRecorder, rotMapRecorderPush, resolveGyroMap } from './util/rotation-rate-map.js';
 
 const DEG_TO_RAD = Math.PI / 180;
 
@@ -785,15 +786,27 @@ function ensureMotionSensorListener() {
   if (app.motionListenerAttached || typeof window === 'undefined') return;
   if (!app.flowSeedEnabled && !app.overlayPredictEnabled) return;
   app.motionListenerAttached = true;
+  if (!app.gyroMapRec) app.gyroMapRec = createRotMapRecorder(256);
+  app.gyroMapId = GYRO_MAP_W3C;
   window.addEventListener('devicemotion', (ev) => {
     if (!app.flowSeedEnabled && !app.overlayPredictEnabled) return;
     const rr = ev.rotationRate;
     if (!rr) return;
+    const alpha = typeof rr.alpha === 'number' && Number.isFinite(rr.alpha) ? rr.alpha : 0;
     const beta = typeof rr.beta === 'number' && Number.isFinite(rr.beta) ? rr.beta : 0;
     const gamma = typeof rr.gamma === 'number' && Number.isFinite(rr.gamma) ? rr.gamma : 0;
-    const omegaXRad = beta * DEG_TO_RAD;
-    const omegaYRad = gamma * DEG_TO_RAD;
+    const ag = ev.accelerationIncludingGravity;
+    const ax = ag && typeof ag.x === 'number' ? ag.x : NaN;
+    const ay = ag && typeof ag.y === 'number' ? ag.y : NaN;
+    const az = ag && typeof ag.z === 'number' ? ag.z : NaN;
     const tsMs = performance.now();
+    rotMapRecorderPush(app.gyroMapRec, tsMs, alpha, beta, gamma, ax, ay, az);
+    if (app.gyroMapRec.count >= 90 && app.gyroMapRec.count % 30 === 0) {
+      app.gyroMapId = resolveGyroMap(app.gyroMapRec, GYRO_MAP_AUTO).mapId;
+    }
+    const cyclic = app.gyroMapId === GYRO_MAP_CYCLIC;
+    const omegaXRad = (cyclic ? alpha : beta) * DEG_TO_RAD;
+    const omegaYRad = (cyclic ? beta : gamma) * DEG_TO_RAD;
     if (app.flowSeedEnabled && app.flowSeed) {
       app.flowSeed.pushGyroSample(tsMs, omegaXRad, omegaYRad);
     }

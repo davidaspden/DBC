@@ -228,13 +228,13 @@ test('cache-busters: every importer of a changed module uses the same ?v= so the
   const rd = (p) => readFileSync(new URL(`../${p}`, import.meta.url), 'utf8');
   const ver = (src, mod) => [...src.matchAll(new RegExp(`${mod.replace('.', '\\.')}\\?v=(\\d+)`, 'g'))].map((m) => m[1]);
   const files = { app: rd('src/array/app.js'), mapper: rd('src/array/pan-mapper.js'), hints: rd('src/array/worker-hints.js'), main: rd('src/main.js'), dbg: rd('src/ui/debug-panel.js') };
-  assert.deepEqual([...new Set([...ver(files.app, 'orient.js'), ...ver(files.mapper, 'orient.js'), ...ver(files.hints, 'orient.js')])], ['15']);
+  assert.deepEqual([...new Set([...ver(files.app, 'orient.js'), ...ver(files.mapper, 'orient.js'), ...ver(files.hints, 'orient.js')])], ['16']);
   assert.deepEqual([...new Set([...ver(files.app, 'flags.js'), ...ver(files.main, 'flags.js'), ...ver(files.dbg, 'flags.js')])], ['15']);
   assert.deepEqual(ver(files.app, 'pan-mapper.js'), ['15']);
   assert.deepEqual(ver(files.app, 'autozero.js'), ['15']);
   assert.deepEqual([...ver(files.app, 'debug-panel.js'), ...ver(files.main, 'debug-panel.js')], ['15', '15']);
-  assert.match(rd('array.html'), /src\/array\/app\.js\?v=15/);
-  assert.match(rd('index.html'), /src\/main\.js\?v=15/);
+  assert.match(rd('array.html'), /src\/array\/app\.js\?v=16/);
+  assert.match(rd('index.html'), /src\/main\.js\?v=16/);
 });
 
 test('Auto Zero uses the code span (not 12% low) and is not vetoed by a stale start D when auto-D is trusted', () => {

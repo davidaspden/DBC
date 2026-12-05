@@ -11,7 +11,7 @@
  *  - Wall lies on Z = 0; camera stands at (Px, Py, D) looking along -Z when qRel = identity.
  */
 
-import { quatRotateVec, quatFromPanTiltRollDeg, quatConjugate, quatMultiply, quatNormalize } from './orient.js?v=15';
+import { quatRotateVec, quatFromPanTiltRollDeg, quatConjugate, quatMultiply, quatNormalize } from './orient.js?v=16';
 import { FC_PROFILE, computeCode128Modules, resolveTotePitch } from './config.js';
 import { evaluateOptics, estimateModules } from './optics.js';
 import { AXIS_REMAPS, applyAxisRemap } from './setup.js';

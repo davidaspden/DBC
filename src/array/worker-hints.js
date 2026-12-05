@@ -9,7 +9,7 @@
  * written into pre-allocated typed arrays so nothing is allocated per frame). Main-thread code only.
  */
 
-import { quatConjugate, quatRotateVec } from './orient.js?v=15';
+import { quatConjugate, quatRotateVec } from './orient.js?v=16';
 import { createPoseFitter } from './plane-pose.js?v=14';
 
 export const MAX_HINT_CELLS = 16;

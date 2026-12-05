@@ -450,10 +450,10 @@
 
   <script type="module">
     import { stopCamera } from './src/camera.js';
-    import { runFullProbe } from './src/diag/probe.js';
+    import { runFullProbe } from './src/diag/probe.js?v=1';
     import { recommend } from './src/diag/recommend.js';
     import { runLabelTest } from './src/diag/decode-test.js';
-    import { formatReportText, copyReport, shareReport } from './src/diag/report.js';
+    import { formatReportText, copyReport, shareReport } from './src/diag/report.js?v=1';
 
     const btnStart = document.getElementById('btn-start');
     const statusDot = document.getElementById('status-dot');
@@ -642,8 +642,9 @@
         return `<tr><td class="mono">${esc(name)}</td><td>${status}</td><td class="mono">${g.sampleCount}</td></tr>`;
       });
       const dm = sens.deviceMotion || {};
+      const dmMap = dm.gyroMap ? ` · map ${dm.gyroMap}${dm.gyroMapSource ? ' (' + dm.gyroMapSource + ')' : ''}` : '';
       rows.push(
-        `<tr><td class="mono">devicemotion</td><td>${dm.sampleCount > 0 ? `<span class="badge good">${dm.measuredHz} Hz${dm.hasRotationRate ? ' +rot' : ''}</span>` : '<span class="badge">no events</span>'}</td><td class="mono">${dm.sampleCount || 0}</td></tr>`
+        `<tr><td class="mono">devicemotion</td><td>${dm.sampleCount > 0 ? `<span class="badge good">${dm.measuredHz} Hz${dm.hasRotationRate ? ' +rot' : ''}${dmMap}</span>` : '<span class="badge">no events</span>'}</td><td class="mono">${dm.sampleCount || 0}</td></tr>`
       );
 
       let restHtml = '';
@@ -657,7 +658,7 @@
           : 'bias not recorded';
         restHtml = `
           <div class="cam-detail mono" style="margin-top:6px;">
-            <span class="dim">2 s stationary gyro (${esc(r.source)}):</span>
+            <span class="dim">2 s stationary gyro (${esc(r.source)}${r.gyroMap ? ', map ' + esc(r.gyroMap) + (r.gyroMapSource ? ' (' + esc(r.gyroMapSource) + ')' : '') : ''}):</span>
             ${biasStr} · rms ${r.rmsDps} dps
             <span class="badge ${tone}">${tag}</span>
           </div>

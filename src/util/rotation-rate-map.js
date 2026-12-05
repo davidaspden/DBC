@@ -375,3 +375,59 @@ export function stampGyroMapMeta(headerMeta, samples, opts = {}) {
   Object.assign(headerMeta, buildGyroMapMeta(resolved, { rotPacked: opts.rotPacked || 'raw' }));
   return headerMeta;
 }
+
+/** Preallocated ring compatible with `detectGyroMapping` / `packedFromRecorder`. Push is zero-alloc. */
+export function createRotMapRecorder(cap = 256) {
+  const c = cap | 0;
+  const lin = new Float64Array(c * 3);
+  lin.fill(NaN);
+  return {
+    cap: c,
+    count: 0,
+    t: new Float64Array(c),
+    rot: new Float64Array(c * 3),
+    acc: new Float64Array(c * 3),
+    lin,
+  };
+}
+
+export function rotMapRecorderClear(rec) {
+  if (rec) rec.count = 0;
+}
+
+/** Packs raw DeviceMotion (alpha, beta, gamma) + accel (m/s²). Missing accel is stored as NaN. */
+export function rotMapRecorderPush(rec, tMs, alpha, beta, gamma, ax, ay, az) {
+  const i = rec.count % rec.cap;
+  const j = i * 3;
+  rec.t[i] = tMs;
+  rec.rot[j] = beta === beta && beta != null ? beta : 0;
+  rec.rot[j + 1] = gamma === gamma && gamma != null ? gamma : 0;
+  rec.rot[j + 2] = alpha === alpha && alpha != null ? alpha : 0;
+  rec.acc[j] = ax;
+  rec.acc[j + 1] = ay;
+  rec.acc[j + 2] = az;
+  rec.count++;
+}
+
+/**
+ * In-place remap of W3C-packed dps arrays (x=beta, y=gamma, z=alpha) into the device frame.
+ * No-op for W3C. Used after a diagnostic capture so reported bias/rates are axis-correct.
+ */
+export function remapW3cPackedDpsToDevice(xs, ys, zs, n, mapId) {
+  if (mapId !== GYRO_MAP_CYCLIC && mapId !== 'cyclic') return;
+  const last = n | 0;
+  for (let i = 0; i < last; i++) {
+    const x = xs[i];
+    const y = ys[i];
+    const z = zs[i];
+    xs[i] = z;
+    ys[i] = x;
+    zs[i] = y;
+  }
+}
+
+/** Compact label for HUD / reports, e.g. `cyclic (auto)` or `w3c (default-w3c)`. */
+export function formatGyroMapLabel(name, source) {
+  const n = name || 'w3c';
+  return source ? `${n} (${source})` : n;
+}
