@@ -545,6 +545,13 @@ export const PRODUCT_FLAG_COVERAGE = Object.freeze({
     planned: 'AS1',
     reason: 'Main-thread lucky-frame deferral and per-box across-bar smear ranking (no worker bit); tested via lucky-frames suite.',
   },
+  plateSolve: {
+    registry: 'product',
+    scenarios: [],
+    tests: [{ file: 'tests/plate-solve.test.js' }, { file: 'tests/flags.test.js' }],
+    planned: 'AS2',
+    reason: 'Main-thread lattice plate solve from carried locks, read assignment and off-lattice rejection; tested via plate-solve suite and tools/array-loop.mjs --only plate.',
+  },
   overlayPredict: {
     registry: 'product',
     scenarios: [],

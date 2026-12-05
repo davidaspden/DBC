@@ -41,6 +41,8 @@ import {
   quatMultiply,
 } from '../array/orient.js';
 import { createPanArrayMapper } from '../array/pan-mapper.js';
+import { createWorkerHints, createLockCarry, projectCells, recordLockObservation } from '../array/worker-hints.js';
+import { createPlateSolver, plateSolve, plateAssign, plateLockOk, plateFrameCheck } from '../array/plate-solve.js';
 import { createAutoZeroStateMachine } from '../array/autozero.js';
 import { classifyHold, solveAxisRemap, AXIS_REMAPS } from '../array/setup.js';
 import { createSlideWallMapper } from '../wallmap.js';
@@ -279,6 +281,7 @@ export function recordStandbackRun(o = {}) {
         thetaDeg: d.thetaDeg,
         prefixOk: d.prefixOk,
         consensusCount: d.consensusCount,
+        x0: d.x0, y0: d.y0, x1: d.x1, y1: d.y1,
         truthCell: payloadToCell.has(d.payload) ? payloadToCell.get(d.payload) : -1,
       });
     }
@@ -520,6 +523,20 @@ export function runArrayLoop(run, sensors, o = {}) {
       wrong: 0,
       unplaced: 0,
     };
+    // AS2 (`plateSolve`): lock carry + lattice solve wired as array.html wires them (latticePredict carry)
+    const plateOn = Boolean(flags.plateSolve);
+    const hints = plateOn ? createWorkerHints() : null;
+    const carry = plateOn ? createLockCarry(mapper, null) : null;
+    const plate = plateOn ? createPlateSolver() : null;
+    // optional false-positive injection: a foreign tsX label half a pitch off a real read (between totes)
+    const fpRate = o.fpRate || 0;
+    const fpRng = fpRate > 0 ? mulberry32(o.fpSeed || 99) : null;
+    let fpN = 0;
+    m.fpInjected = 0;
+    m.fpPlaced = 0;
+    m.plateRejected = 0;
+    m.plateMoved = 0;
+    const plateStageAt = [];
     const aimErr = new Float64Array(run.frames.length);
     const aimErrOk = new Uint8Array(run.frames.length);
     const wrongLog = [];
@@ -539,8 +556,23 @@ export function runArrayLoop(run, sensors, o = {}) {
         aimErrOk[fi] = 1;
       }
 
-      for (let di = 0; di < fr.dets.length; di++) {
-        const d = fr.dets[di];
+      let dets = fr.dets;
+      if (fpRng && dets.length > 0 && fpRng() < fpRate) {
+        const src = dets[(fpRng() * dets.length) | 0];
+        // half a column and half a row off the real label, in the TRUE image lattice (pinhole at the true D)
+        const k = (frameW * 0.5) / Math.tan(run.hfovDeg * 0.5 * DEG) / run.trueDistanceIn; // px per inch on the wall
+        dets = dets.concat([{ payload: `tsXF${String(fpN++).padStart(7, '0')}`, cx: src.cx + (fpRng() < 0.5 ? -0.5 : 0.5) * scene.pitchXIn * k, cy: src.cy + (fpRng() < 0.5 ? -0.5 : 0.5) * scene.pitchYIn * k, lenPx: src.lenPx, thetaDeg: src.thetaDeg, prefixOk: true, consensusCount: 2, truthCell: -1, fake: true }]);
+        m.fpInjected++;
+      }
+      if (plateOn && dets.length > 0) {
+        projectCells(hints, mapper, qFrame, frameW, frameH);
+        plateSolve(plate, hints, carry, tFrameMs, frameW, frameH);
+        plateStageAt.push(plate.stage);
+        for (let k = 0; k < dets.length && k < plate.detU.length; k++) { plate.detU[k] = dets[k].cx; plate.detV[k] = dets[k].cy; }
+        plateFrameCheck(plate, dets.length);
+      }
+      for (let di = 0; di < dets.length; di++) {
+        const d = dets[di];
         m.detections++;
         if (d.truthCell >= 0) m.truthKnown++;
 
@@ -567,8 +599,16 @@ export function runArrayLoop(run, sensors, o = {}) {
           }
         }
 
+        let plateCell;
+        const frameFlag = plateOn && di < plate.detFlag.length ? plate.detFlag[di] : 0;
+        if (plateOn) {
+          const a = plateAssign(plate, d.cx, d.cy);
+          if (a === -2 || (frameFlag === 2 && !plateLockOk(plate, -1, 1, 0))) { m.plateRejected++; continue; }
+          if (a >= 0) plateCell = a;
+        }
         const res = mapper.addObservation(
           {
+            plateCell,
             payload: d.payload,
             cx: d.cx,
             cy: d.cy,
@@ -581,6 +621,12 @@ export function runArrayLoop(run, sensors, o = {}) {
           frameW,
           frameH
         );
+        if (res.placed && res.plateMoved) m.plateMoved++;
+        if (plateOn && res.placed && res.cell.state === 'READ' && plateLockOk(plate, res.errIn, Math.min(mapper.cfg.pitchXIn, mapper.cfg.pitchYIn), frameFlag)) {
+          projectCells(hints, mapper, qFrame, frameW, frameH);
+          recordLockObservation(hints, carry, res.cell.index, d.cx, d.cy, tFrameMs, d.x0, d.y0, d.x1, d.y1);
+        }
+        if (res.placed && d.fake) m.fpPlaced++;
         if (res.placed) {
           m.placed++;
           if (d.truthCell >= 0) {
@@ -697,6 +743,12 @@ export function runArrayLoop(run, sensors, o = {}) {
       hold: lastHold ? lastHold.verdict : null,
       wrongLog,
       table,
+      fpInjected: m.fpInjected,
+      fpPlaced: m.fpPlaced,
+      fpCells: cells.filter((c) => c.state === 'READ' && /^tsXF/.test(c.payload)).length,
+      plateRejected: m.plateRejected,
+      plateMoved: m.plateMoved,
+      plateFirstStage3Frame: plateStageAt.indexOf(3),
     };
   });
 }

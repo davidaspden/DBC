@@ -1,14 +1,15 @@
 import { startCamera, stopCamera, setTorch, listVideoDevices, getExposureInfo, setExposure, pickBackCameras, resPresetSize, cycleResPreset, formatGrantedRes, DEFAULT_RES_PRESET } from '../camera.js?v=9';
-import { isOn, setFlag, describe, toWorkerMask, WORKER_FLAG_BITS, resetToDefaults, applyTransientDefaults } from '../flags.js?v=16';
-import { mountDebugPanel } from '../ui/debug-panel.js?v=16';
+import { isOn, setFlag, describe, toWorkerMask, WORKER_FLAG_BITS, resetToDefaults, applyTransientDefaults } from '../flags.js?v=17';
+import { mountDebugPanel } from '../ui/debug-panel.js?v=17';
 import { buildDebugPipelineSlot, bindDebugPipeline, renderDebugPipeline } from '../ui/debug-pipeline.js?v=12';
 import { mountTapeHelp } from '../ui/tape-help.js';
 import { createOrientationTracker, extractPanTiltRollDeg } from './orient.js?v=16';
-import { createPanArrayMapper, CODE_SPAN_FRAC } from './pan-mapper.js?v=16';
+import { createPanArrayMapper, CODE_SPAN_FRAC } from './pan-mapper.js?v=17';
 import { createAutoZeroStateMachine } from './autozero.js?v=15';
 import { createSlideWallMapper } from '../wallmap.js?v=6';
 import { assessBlurGate, sanitizeExposureSec, BLUR_ASSUMED_EXPOSURE_SEC } from './blur.js?v=7';
 import { createLuckyState, luckyUpdateRate, luckyFrameDecision, luckyFilterRois } from './lucky.js?v=16';
+import { createPlateSolver, plateSolve, plateAssign, plateLockOk, plateFrameCheck } from './plate-solve.js?v=16';
 import { computeViewTransform, mapRectToHud } from './viewmap.js?v=6';
 import { createFrameToScreenMapper, readRealFrameSize, syncOverlayCanvasSize } from '../ui/frame-map.js?v=6';
 import { pxPerModule } from './optics.js?v=6';
@@ -134,6 +135,7 @@ const flagCamAlign = isOn('camAlign');
 const flagOverlayAlign = isOn('overlayAlign');
 const flagBlurGateV2 = isOn('blurGateV2');
 const lucky = createLuckyState(); // AS1 (`luckyFrames`)
+const plate = createPlateSolver(); // AS2 (`plateSolve`)
 const luckyParams = { wPanDps: 0, wPitchDps: 0, wRollDps: 0, exposureSec: BLUR_ASSUMED_EXPOSURE_SEC, focalLengthPx: 1350, frameW: 0, frameH: 0, padLen: 1.35, labelModules: 176 };
 const flagFcDefaults = isOn('fcLabelDefaults');
 const flagGravityZero = isOn('orientGravityZero');
@@ -310,6 +312,7 @@ const debugSnap = {
   decodeAnchor: { on: 0, errX: 0, errY: 0, errPx: 0 },
   blurGate: { on: 0, modules: 0, dps: 0, warn: 0, skip: 0 },
   lucky: { on: 0, decision: 0, sent: 0, deferred: 0, hopeless: 0, forced: 0, roiDropped: 0 },
+  plate: { on: 0, stage: 0, locks: 0, rmsPx: 0, pitchPx: 0, assigned: 0, moved: 0, rejected: 0 },
   cropFollow: { on: 0, x: 0, y: 0, w: 0, h: 0, srcW: 0, srcH: 0 },
   hudStats: { on: 0, p95: 0, lockMs: 0, ppm: 0, speed: '', zoom: '', exp: '' },
   arWall: { on: 0, state: 'LOST' },
@@ -545,7 +548,17 @@ worker.onmessage = (ev) => {
 
   let gotNewCell = false;
   let frameEpoch = standoffEpoch;
+  // AS2 (`plateSolve`): solve the lattice from the carried locks for this frame, then assign each read to a solved cell
+  const plateOn = isOn('plateSolve') && isOn('latticePredict') && !slideModeActive && stCur.active && dets.length > 0;
+  if (plateOn) {
+    projectCells(workerHints, mapper, qFrame, app.frameW, app.frameH);
+    plateSolve(plate, workerHints, getLockCarry(), tFrameMs, app.frameW, app.frameH);
+    for (let k = 0; k < dets.length && k < plate.detU.length; k++) { plate.detU[k] = dets[k].roiCenterX; plate.detV[k] = dets[k].roiCenterY; }
+    plateFrameCheck(plate, dets.length);
+  }
+  let detIdx = -1;
   for (const d of dets) {
+    detIdx++;
     if (!d.payload) continue;
 
     // A6 (`autoZeroFromLabel`): evaluate square centred label when armed
@@ -597,9 +610,18 @@ worker.onmessage = (ev) => {
       continue;
     }
 
+    let plateCell;
+    const frameFlag = plateOn && detIdx < plate.detFlag.length ? plate.detFlag[detIdx] : 0;
+    if (plateOn) {
+      const a = plateAssign(plate, d.roiCenterX, d.roiCenterY);
+      // off every solved cell, or off-lattice from the other labels in this frame and not on a solved cell: not this wall's
+      if (a === -2 || (frameFlag === 2 && !plateLockOk(plate, -1, 1, 0))) { plate.nFrameInconsistent += a === -2 ? 0 : 1; continue; }
+      if (a >= 0) plateCell = a;
+    }
     mapper.getCellStateSnapshot(cellStateSnap);
     const res = mapper.addObservation(
       {
+        plateCell,
         payload: d.payload,
         cx: d.roiCenterX,
         cy: d.roiCenterY,
@@ -617,12 +639,17 @@ worker.onmessage = (ev) => {
       // auto-D just re-anchored Zero with a new D: this frame's later detections need the corrected quaternion
       frameEpoch = standoffEpoch;
       orient.getQuaternionAt(tFrameMs - mapper.cfg.camSensorOffsetMs, qFrame);
+      if (plateOn) {
+        projectCells(workerHints, mapper, qFrame, app.frameW, app.frameH);
+        plateSolve(plate, workerHints, getLockCarry(), tFrameMs, app.frameW, app.frameH);
+      }
     }
+    if (res.placed && res.plateMoved) plate.nReassigned++;
     if (res.placed && cellStateSnap[res.cell.index] === 0) {
       gotNewCell = true;
     }
     // P14 (`latticePredict`): remember where this cell really was vs the gyro projection
-    if (res.placed && res.cell.state === 'READ' && isOn('latticePredict')) {
+    if (res.placed && res.cell.state === 'READ' && isOn('latticePredict') && (!plateOn || plateLockOk(plate, res.errIn, Math.min(mapper.cfg.pitchXIn, mapper.cfg.pitchYIn), frameFlag))) {
       projectCells(workerHints, mapper, qFrame, app.frameW, app.frameH);
       recordLockObservation(workerHints, getLockCarry(), res.cell.index, d.roiCenterX, d.roiCenterY, tFrameMs, d.x0, d.y0, d.x1, d.y1);
     }
@@ -1909,6 +1936,15 @@ function maybeUpdateDebugPanel(now) {
     debugSnap.agree = msg.consensusCount || 0;
   }
 
+  const pl = debugSnap.plate;
+  pl.on = isOn('plateSolve') ? 1 : 0;
+  pl.stage = plate.stage;
+  pl.locks = plate.nLocks;
+  pl.rmsPx = plate.rmsPx;
+  pl.pitchPx = plate.pitchPx;
+  pl.assigned = plate.nAssigned;
+  pl.moved = plate.nReassigned;
+  pl.rejected = plate.nRejected + plate.nFrameInconsistent;
   const lk = debugSnap.lucky;
   lk.on = isOn('luckyFrames') ? 1 : 0;
   lk.decision = lucky.decision;

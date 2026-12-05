@@ -20,7 +20,7 @@ import {
   setFlag,
   toWorkerMask,
   resetToDefaults,
-} from '../flags.js?v=16';
+} from '../flags.js?v=17';
 
 export const WALL_NORTH_STAR_SEC = 1;
 export const WALL_MILESTONE_SEC = 4;
@@ -319,6 +319,7 @@ export function mountDebugPanel(container, deps) {
   live.decode = makeLiveSection('decode', 'Detection / Decode', [
     { key: 'anchor', label: 'decodeAnchor err', id: 'dbg-live-anchor' },
     { key: 'theta', label: 'θ / agree', id: 'dbg-live-theta' },
+    { key: 'plate', label: 'plateSolve', id: 'dbg-live-plate' },
   ]);
   live.camera = makeLiveSection('camera', 'Camera / Exposure', [
     { key: 'crop', label: 'cropFollowRoi', id: 'dbg-live-crop' },
@@ -487,6 +488,7 @@ export function mountDebugPanel(container, deps) {
    *
    * snap.decodeAnchor: { on, errX, errY, errPx }
    * snap.blurGate: { on, modules, dps, warn, skip }
+   * snap.plate: { on, stage, locks, rmsPx, pitchPx, assigned, moved, rejected } (AS2 plateSolve)
    * snap.lucky: { on, decision, sent, deferred, hopeless, forced, roiDropped } (AS1 luckyFrames)
    * snap.cropFollow: { on, x, y, w, h, srcW, srcH }
    * snap.hudStats: { on, p95, lockMs, ppm, speed, zoom, exp }
@@ -499,7 +501,16 @@ export function mountDebugPanel(container, deps) {
     if (!snap) return;
     const da = snap.decodeAnchor;
     const showDecode = !!(da && da.on);
-    showSec(live.decode, showDecode);
+    const ps = snap.plate;
+    const showPlate = !!(ps && ps.on);
+    showSec(live.decode, showDecode || showPlate);
+    if (live.decode.nodes.plate) {
+      if (!showPlate) setText(live.decode.nodes.plate, 'off');
+      else {
+        const stg = ['none', 'shift', 'similarity', 'affine'][ps.stage | 0] || 'none';
+        setText(live.decode.nodes.plate, `${stg} · ${ps.locks | 0} locks · rms ${Number(ps.rmsPx || 0).toFixed(1)}/${Number(ps.pitchPx || 0).toFixed(0)} px · asg ${ps.assigned | 0} · moved ${ps.moved | 0} · rej ${ps.rejected | 0}`);
+      }
+    }
     if (showDecode) {
       const errPx = da.errPx != null ? da.errPx : Math.hypot(da.errX || 0, da.errY || 0);
       setText(live.decode.nodes.anchor, `${errPx.toFixed(1)} px  (${(da.errX || 0).toFixed(1)}, ${(da.errY || 0).toFixed(1)})`);

@@ -3,7 +3,8 @@
  * R7 — prints the array-mapper-in-the-loop scoreboard (`src/sim/array-loop.js`).
  *
  *   node tools/array-loop.mjs                 # S01/S02 (4 presets), S12 (start orientations), S07 (slide)
- *   node tools/array-loop.mjs --only s12      # one section: s01 | s12 | standoff | singles | s07
+ *   node tools/array-loop.mjs --only s12      # one section: s01 | s12 | standoff | singles | s07 | plate
+ *   node tools/array-loop.mjs --only plate    # AS2 plateSolve: mis-set D / roll / injected FPs, off vs plateSolve
  *   node tools/array-loop.mjs --native        # preset-native frame size and fps (slow)
  *   node tools/array-loop.mjs --legacy        # also compare flags-off mapped cells with d917944 (needs git history)
  *   node tools/array-loop.mjs --json out.json # also write the raw results
@@ -123,6 +124,29 @@ if (want('singles')) {
       const r = runArrayLoop(run, s, { flags: flagsFromNames(n === 'off' ? [] : [n]) });
       console.log(row(`${tag} ${n}`, r));
       out.singles[`${tag}:${n}`] = r;
+    }
+  }
+}
+
+if (only === 'plate') {
+  // AS2 (`plateSolve`): position confusion and false positives, plateSolve off vs on (latticePredict carry wiring)
+  console.log('\nAS2 plateSolve: tele-30 stand-back (true D 30 in), user D / roll mis-set, 30% of frames get a foreign tsX label half a pitch off');
+  console.log(`${HEAD}   fpIn fpPl fpCells plRej moved st3@f`);
+  out.plate = {};
+  const cases = [['D=30 upright', 30, 0], ['D=22.5 upright', 22.5, 0], ['D=37.5 upright', 37.5, 0], ['D=30 roll 25', 30, 25], ['D=22.5 roll 25', 22.5, 25]];
+  const recs = {};
+  for (const [tag, ud, roll] of cases) {
+    const key = String(roll);
+    recs[key] ||= recordStandbackRun({ ...BASE, stance: 'centre', rollOffsetDeg: roll });
+    const run = recs[key];
+    const sens = synthSensors(run, {});
+    for (const names of [[], ['plateSolve']]) {
+      for (const fp of [0, 0.3]) {
+        const r = runArrayLoop(run, sens, { flags: flagsFromNames(names), userDistanceIn: ud, fpRate: fp });
+        const t = `${tag} ${names.join('+') || 'off'}${fp ? ' +FP' : ''}`;
+        console.log(`${row(t, r)}   ${String(r.fpInjected).padStart(4)} ${String(r.fpPlaced).padStart(4)} ${String(r.fpCells).padStart(7)} ${String(r.plateRejected).padStart(5)} ${String(r.plateMoved).padStart(5)} ${String(r.plateFirstStage3Frame).padStart(5)}`);
+        out.plate[t] = r;
+      }
     }
   }
 }

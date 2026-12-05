@@ -491,8 +491,18 @@ export function createPanArrayMapper(opts = {}) {
       return { placed: false, reason: 'oblique', proj };
     }
 
-    const col = Math.round(proj.colFloat);
-    const row = Math.round(proj.rowFloat);
+    let col = Math.round(proj.colFloat);
+    let row = Math.round(proj.rowFloat);
+    // AS2 (`plateSolve`): the lattice solve already picked the cell from the locked totes; the gyro ray only gives errIn
+    const plate = Number.isInteger(obs.plateCell) && obs.plateCell >= 0 && obs.plateCell < cfg.rows * cfg.cols;
+    let plateMoved = false;
+    if (plate) {
+      const pr = (obs.plateCell / cfg.cols) | 0;
+      const pc = obs.plateCell % cfg.cols;
+      plateMoved = pr !== row || pc !== col;
+      row = pr;
+      col = pc;
+    }
     if (col < 0 || col >= cfg.cols || row < 0 || row >= cfg.rows) {
       recordUnplaced(obs.payload, proj.wx, proj.wy);
       return { placed: false, reason: 'out-of-bounds', proj };
@@ -505,7 +515,7 @@ export function createPanArrayMapper(opts = {}) {
     const tolX = cfg.pitchXIn * cfg.snapTolFracX;
     const tolY = cfg.pitchYIn * cfg.snapTolFracY;
 
-    if (Math.abs(ex) > tolX || Math.abs(ey) > tolY) {
+    if (!plate && (Math.abs(ex) > tolX || Math.abs(ey) > tolY)) {
       recordUnplaced(obs.payload, proj.wx, proj.wy);
       return { placed: false, reason: 'outside-snap-tolerance', proj, errIn };
     }
@@ -658,7 +668,7 @@ export function createPanArrayMapper(opts = {}) {
       stance.stanceWarning = true;
     }
 
-    return { placed: true, cell, proj, errIn };
+    return { placed: true, cell, proj, errIn, plateMoved };
   }
 
 
