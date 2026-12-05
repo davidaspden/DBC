@@ -1,13 +1,14 @@
 import { startCamera, stopCamera, setTorch, listVideoDevices, getExposureInfo, setExposure, pickBackCameras, resPresetSize, cycleResPreset, formatGrantedRes, DEFAULT_RES_PRESET } from '../camera.js?v=9';
-import { isOn, setFlag, describe, toWorkerMask, WORKER_FLAG_BITS, resetToDefaults, applyTransientDefaults } from '../flags.js?v=15';
-import { mountDebugPanel } from '../ui/debug-panel.js?v=15';
+import { isOn, setFlag, describe, toWorkerMask, WORKER_FLAG_BITS, resetToDefaults, applyTransientDefaults } from '../flags.js?v=16';
+import { mountDebugPanel } from '../ui/debug-panel.js?v=16';
 import { buildDebugPipelineSlot, bindDebugPipeline, renderDebugPipeline } from '../ui/debug-pipeline.js?v=12';
 import { mountTapeHelp } from '../ui/tape-help.js';
 import { createOrientationTracker, extractPanTiltRollDeg } from './orient.js?v=16';
 import { createPanArrayMapper, CODE_SPAN_FRAC } from './pan-mapper.js?v=16';
 import { createAutoZeroStateMachine } from './autozero.js?v=15';
 import { createSlideWallMapper } from '../wallmap.js?v=6';
-import { assessBlurGate, sanitizeExposureSec } from './blur.js?v=7';
+import { assessBlurGate, sanitizeExposureSec, BLUR_ASSUMED_EXPOSURE_SEC } from './blur.js?v=7';
+import { createLuckyState, luckyUpdateRate, luckyFrameDecision, luckyFilterRois } from './lucky.js?v=16';
 import { computeViewTransform, mapRectToHud } from './viewmap.js?v=6';
 import { createFrameToScreenMapper, readRealFrameSize, syncOverlayCanvasSize } from '../ui/frame-map.js?v=6';
 import { pxPerModule } from './optics.js?v=6';
@@ -132,6 +133,8 @@ function beep(freq = 1120, dur = 0.06) {
 const flagCamAlign = isOn('camAlign');
 const flagOverlayAlign = isOn('overlayAlign');
 const flagBlurGateV2 = isOn('blurGateV2');
+const lucky = createLuckyState(); // AS1 (`luckyFrames`)
+const luckyParams = { wPanDps: 0, wPitchDps: 0, wRollDps: 0, exposureSec: BLUR_ASSUMED_EXPOSURE_SEC, focalLengthPx: 1350, frameW: 0, frameH: 0, padLen: 1.35, labelModules: 176 };
 const flagFcDefaults = isOn('fcLabelDefaults');
 const flagGravityZero = isOn('orientGravityZero');
 const flagFastShutter = isOn('fastShutter');
@@ -306,6 +309,7 @@ const cellStateSnap = new Uint8Array(64); // B6/A9 zero-allocation cell snapshot
 const debugSnap = {
   decodeAnchor: { on: 0, errX: 0, errY: 0, errPx: 0 },
   blurGate: { on: 0, modules: 0, dps: 0, warn: 0, skip: 0 },
+  lucky: { on: 0, decision: 0, sent: 0, deferred: 0, hopeless: 0, forced: 0, roiDropped: 0 },
   cropFollow: { on: 0, x: 0, y: 0, w: 0, h: 0, srcW: 0, srcH: 0 },
   hudStats: { on: 0, p95: 0, lockMs: 0, ppm: 0, speed: '', zoom: '', exp: '' },
   arWall: { on: 0, state: 'LOST' },
@@ -1056,7 +1060,12 @@ async function extractAndSendFrame(tFrameMs) {
   // Along-scan blur guard: skip decoding frames during rapid along-scan motion
   const st = orient.getStatus();
   const blur = assessCurrentBlur(st);
-  if (app.blurGate && blur.skip) return;
+  if (isOn('luckyFrames')) {
+    // AS1: lucky frames replace the fixed skip; defer only when a sharper frame is predicted (bounded)
+    luckyUpdateRate(lucky, blur.alongScanDps, tFrameMs);
+    const dec = luckyFrameDecision(lucky, blur.modules);
+    if (app.blurGate && (dec === 1 || dec === 2)) return;
+  } else if (app.blurGate && blur.skip) return;
 
   // Re-read real live frame dimensions each frame (handles portrait 1080x1920 / 1080x2400 & rotations)
   if (flagOverlayAlign) {
@@ -1195,6 +1204,18 @@ async function extractAndSendFrame(tFrameMs) {
         predictedRoiCount = wantLattice
           ? fillCarriedRois(workerHints, getLockCarry(), mapper, cellStateSnap, tFrameMs, w, h)
           : fillPredictedRois(workerHints, mapper, cellStateSnap, w, h);
+        if (predictedRoiCount > 0 && isOn('luckyFrames')) {
+          // AS1: per-box across-bar smear; drop hopeless boxes (unless leaving frame), sharpest first
+          luckyParams.wPanDps = st.wPanDps || 0;
+          luckyParams.wPitchDps = st.wPitchDps || 0;
+          luckyParams.wRollDps = st.wRollDps || 0;
+          luckyParams.exposureSec = flagBlurGateV2 ? blurGateParams.exposureSec : BLUR_ASSUMED_EXPOSURE_SEC;
+          luckyParams.focalLengthPx = mapper.getFocalLengthPx(w, h);
+          luckyParams.frameW = w;
+          luckyParams.frameH = h;
+          luckyParams.labelModules = mapper.cfg.labelModules || 176;
+          predictedRoiCount = luckyFilterRois(lucky, workerHints.predRects, predictedRoiCount, luckyParams);
+        }
         if (predictedRoiCount > 0) predictedRois = workerHints.predRects;
       }
       if (wantLocked) {
@@ -1888,6 +1909,14 @@ function maybeUpdateDebugPanel(now) {
     debugSnap.agree = msg.consensusCount || 0;
   }
 
+  const lk = debugSnap.lucky;
+  lk.on = isOn('luckyFrames') ? 1 : 0;
+  lk.decision = lucky.decision;
+  lk.sent = lucky.nSent;
+  lk.deferred = lucky.nDeferred;
+  lk.hopeless = lucky.nHopeless;
+  lk.forced = lucky.nForced;
+  lk.roiDropped = lucky.nRoiDropped;
   const blurOn = isOn('blurGateV2');
   debugSnap.blurGate.on = blurOn ? 1 : 0;
   if (blurOn) {

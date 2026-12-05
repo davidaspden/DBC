@@ -125,6 +125,7 @@ See `docs/DBC-zero-alloc-buffer-strategies.md` for the concrete buffer additions
 │   │   ├── optics.js           # Pixels-per-module (PPM) evaluator (A1)
 │   │   ├── setup.js            # Hold attitude preflight classifier & 8-way D4 axis remap solver (A7)
 │   │   ├── blur.js             # Scan-angle-aware shutter blur-modules gate (B1)
+│   │   ├── lucky.js            # AS1 luckyFrames: gyro lucky-frame deferral & per-box across-bar smear ranking
 │   │   ├── viewmap.js          # Exact contain/cover camera-to-HUD view transform (B2)
 │   │   └── app.js              # Extracted `array.html` UI/camera/array controller module (H8)
 │   ├── ar/                     # AR dotted-wall mode modules (`arWall`/`arCompose`/`arRecordRaw`)

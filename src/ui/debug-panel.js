@@ -20,7 +20,7 @@ import {
   setFlag,
   toWorkerMask,
   resetToDefaults,
-} from '../flags.js?v=15';
+} from '../flags.js?v=16';
 
 export const WALL_NORTH_STAR_SEC = 1;
 export const WALL_MILESTONE_SEC = 4;
@@ -325,6 +325,7 @@ export function mountDebugPanel(container, deps) {
   ]);
   live.motion = makeLiveSection('motion', 'Motion / Blur', [
     { key: 'blur', label: 'blurGateV2', id: 'dbg-live-blur' },
+    { key: 'lucky', label: 'luckyFrames', id: 'dbg-live-lucky' },
   ]);
   live.perf = makeLiveSection('perf', 'Performance / Timing', [
     { key: 'p95', label: 'p95 / lock', id: 'dbg-live-p95' },
@@ -486,6 +487,7 @@ export function mountDebugPanel(container, deps) {
    *
    * snap.decodeAnchor: { on, errX, errY, errPx }
    * snap.blurGate: { on, modules, dps, warn, skip }
+   * snap.lucky: { on, decision, sent, deferred, hopeless, forced, roiDropped } (AS1 luckyFrames)
    * snap.cropFollow: { on, x, y, w, h, srcW, srcH }
    * snap.hudStats: { on, p95, lockMs, ppm, speed, zoom, exp }
    * snap.arWall: { on, state }
@@ -515,7 +517,17 @@ export function mountDebugPanel(container, deps) {
 
     const blur = snap.blurGate;
     const showBlur = !!(blur && blur.on);
-    showSec(live.motion, showBlur);
+    const lk = snap.lucky;
+    const showLucky = !!(lk && lk.on);
+    showSec(live.motion, showBlur || showLucky);
+    if (live.motion.nodes.lucky) {
+      if (!showLucky) setText(live.motion.nodes.lucky, 'off');
+      else {
+        const d = ['send', 'DEFER', 'SKIP', 'forced'][lk.decision | 0] || 'send';
+        setText(live.motion.nodes.lucky, `${d} · sent ${lk.sent | 0} · defer ${lk.deferred | 0} · skip ${lk.hopeless | 0} · forced ${lk.forced | 0} · box drop ${lk.roiDropped | 0}`);
+      }
+    }
+    if (!showBlur && live.motion.nodes.blur) setText(live.motion.nodes.blur, 'off');
     if (showBlur) {
       const gate = blur.skip ? 'SKIP' : (blur.warn ? 'WARN' : 'ok');
       const cls = blur.skip ? 'bad' : (blur.warn ? 'warn' : 'good');

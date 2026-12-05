@@ -538,6 +538,13 @@ export const PRODUCT_FLAG_COVERAGE = Object.freeze({
     planned: 'P19',
     reason: 'Corner-first progressive plane fit for array predicted RoIs (main-thread, no worker bit); tested via plane-refine suite.',
   },
+  luckyFrames: {
+    registry: 'product',
+    scenarios: [],
+    tests: [{ file: 'tests/lucky-frames.test.js' }, { file: 'tests/flags.test.js' }],
+    planned: 'AS1',
+    reason: 'Main-thread lucky-frame deferral and per-box across-bar smear ranking (no worker bit); tested via lucky-frames suite.',
+  },
   overlayPredict: {
     registry: 'product',
     scenarios: [],
