@@ -72,12 +72,14 @@ function el(doc, tag, props = {}, kids = []) {
  *   describeSimFlags: Function, setSimFlag: Function,
  *   getState: () => object, getPresetId: () => string,
  *   onChange?: () => void, onCameraProfile?: (id: string) => void, download?: (name: string, text: string) => void,
- *   runAb?: Function, yieldFn?: (() => Promise<void>) | null
+ *   runAb?: Function, yieldFn?: (() => Promise<void>) | null,
+ *   workerFlags?: boolean   // false: the page lists worker flags elsewhere (shared debug panel); show sim flags, A/B and scenario only
  * }} deps
  */
 export function mountLabsPanel(container, deps) {
   const doc = deps.document;
   const abRunner = deps.runAb || runAb;
+  const showWorker = deps.workerFlags !== false;
   const ui = {};
   let lastRows = null;
   let busy = false;
@@ -99,7 +101,7 @@ export function mountLabsPanel(container, deps) {
     });
     ui.mask.textContent = `(mask ${model.maskText})`;
     ui.workerList.textContent = '';
-    for (const f of model.workerFlags) {
+    for (const f of showWorker ? model.workerFlags : []) {
       const cb = el(doc, 'input', { type: 'checkbox', checked: f.enabled });
       cb.addEventListener('change', () => {
         deps.setFlag(f.name, cb.checked, true);
@@ -185,16 +187,18 @@ export function mountLabsPanel(container, deps) {
   }
 
   function resetAll() {
-    for (const f of deps.describeFlags()) deps.setFlag(f.name, false, false);
+    if (showWorker) for (const f of deps.describeFlags()) deps.setFlag(f.name, false, false);
     for (const f of deps.describeSimFlags()) deps.setSimFlag(f.name, false, false);
-    try { if (typeof localStorage !== 'undefined') { localStorage.removeItem('dbc.flags'); localStorage.removeItem('dbc.simflags'); } } catch {}
+    try { if (typeof localStorage !== 'undefined') { if (showWorker) localStorage.removeItem('dbc.flags'); localStorage.removeItem('dbc.simflags'); } } catch {}
     renderFlags();
     if (deps.onChange) deps.onChange();
   }
 
   // ---- build DOM ------------------------------------------------------------------------------
   ui.mask = el(doc, 'span', { className: 'mono', text: '(mask 0x0)' });
-  const summary = el(doc, 'summary', {}, [el(doc, 'span', { text: 'Labs — flags, A/B, scenario ' }), ui.mask]);
+  const summary = showWorker
+    ? el(doc, 'summary', {}, [el(doc, 'span', { text: 'Labs — flags, A/B, scenario ' }), ui.mask])
+    : el(doc, 'summary', {}, [el(doc, 'span', { text: 'Sim tools — sim flags, A/B, scenario' })]);
   ui.workerList = el(doc, 'div', { className: 'labs-grid' });
   ui.simList = el(doc, 'div', { className: 'labs-grid' });
   ui.params = el(doc, 'div', { className: 'mono' });
@@ -210,7 +214,7 @@ export function mountLabsPanel(container, deps) {
   ui.scale = el(doc, 'select', {}, [el(doc, 'option', { value: '1', text: 'full size' }), el(doc, 'option', { value: '0.5', text: 'half size (fast)' })]);
   ui.run = el(doc, 'button', { type: 'button', text: 'Run A/B (off vs selected)' });
   ui.dl = el(doc, 'button', { type: 'button', text: 'Download scenario JSON' });
-  ui.reset = el(doc, 'button', { type: 'button', text: 'Reset all flags OFF' });
+  ui.reset = el(doc, 'button', { type: 'button', text: showWorker ? 'Reset all flags OFF' : 'Reset sim flags OFF' });
   ui.status = el(doc, 'div', { className: 'mono', text: '' });
   ui.results = el(doc, 'div', { className: 'mono' });
   ui.run.addEventListener('click', runAbNow);
@@ -218,8 +222,10 @@ export function mountLabsPanel(container, deps) {
   ui.reset.addEventListener('click', resetAll);
 
   container.appendChild(summary);
-  container.appendChild(el(doc, 'div', { text: 'Worker flags (live: applied on the next frame)' }));
-  container.appendChild(ui.workerList);
+  if (showWorker) {
+    container.appendChild(el(doc, 'div', { text: 'Worker flags (live: applied on the next frame)' }));
+    container.appendChild(ui.workerList);
+  }
   container.appendChild(el(doc, 'div', { text: 'Sim / AR flags' }));
   container.appendChild(ui.simList);
   container.appendChild(el(doc, 'div', { text: 'Run parameters (from the page controls)' }));

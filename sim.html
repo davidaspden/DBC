@@ -32,53 +32,30 @@
     }
     .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 
+    /* Phone first: one column, key controls and stats on the first screen, the rest in fold-away cards.
+       Wide screens put the viewport on the left and the cards on the right. */
     .layout {
       max-width: 1420px;
       margin: 0 auto;
-      padding: 12px 14px 24px;
+      padding: 8px 10px 24px;
       display: grid;
-      grid-template-columns: minmax(0, 1fr) 370px;
-      gap: 14px;
+      grid-template-columns: minmax(0, 1fr);
+      gap: 8px;
       align-items: start;
     }
-    @media (max-width: 980px) {
-      .layout {
-        grid-template-columns: 1fr;
-      }
+    @media (min-width: 981px) {
+      .layout { grid-template-columns: minmax(0, 1fr) 380px; gap: 12px; padding: 12px 14px 24px; }
     }
-
     header {
       grid-column: 1 / -1;
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 10px;
-      flex-wrap: wrap;
+      flex-wrap: nowrap;
     }
-    .title-group {
-      display: flex;
-      align-items: baseline;
-      gap: 10px;
-      flex-wrap: wrap;
-    }
-    h1 {
-      margin: 0;
-      font-size: 18px;
-      font-weight: 800;
-      letter-spacing: -0.01em;
-    }
-    .spec-pill {
-      font-size: 11px;
-      color: #cbd5e1;
-      background: var(--surface-2);
-      border: 1px solid var(--border);
-      border-radius: 999px;
-      padding: 3px 9px;
-    }
-    .nav-links {
-      display: flex;
-      gap: 8px;
-    }
+    h1 { margin: 0; font-size: 15px; font-weight: 800; letter-spacing: -0.01em; }
+    .nav-links { display: flex; gap: 8px; }
     .nav-link {
       color: var(--accent);
       text-decoration: none;
@@ -89,14 +66,23 @@
       border: 1px solid rgba(56, 189, 248, 0.35);
       background: rgba(14, 165, 233, 0.1);
     }
-
-    /* Left Column: Viewport + Telemetry + 4x4 Wall Map */
-    .stage-col {
-      display: flex;
-      flex-direction: column;
-      gap: 12px;
-      min-width: 0;
+    .page-menu { position: relative; flex: 0 0 auto; }
+    .page-menu > summary {
+      list-style: none; cursor: pointer; user-select: none;
+      color: var(--accent); font-size: 11px; font-weight: 700;
+      padding: 5px 10px; border-radius: 6px; white-space: nowrap;
+      border: 1px solid rgba(56, 189, 248, 0.35); background: rgba(14, 165, 233, 0.10);
     }
+    .page-menu > summary::-webkit-details-marker { display: none; }
+    .page-menu .nav-links {
+      position: absolute; right: 0; top: calc(100% + 4px); z-index: 40;
+      flex-direction: column; gap: 4px; padding: 6px; min-width: 150px;
+      background: rgba(9, 13, 20, 0.97); border: 1px solid rgba(56, 189, 248, 0.45); border-radius: 8px;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.6);
+    }
+    .page-menu .nav-link { padding: 8px 10px; font-size: 12px; }
+
+    .stage-col, .controls-col { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
     .viewport-shell {
       position: relative;
       width: 100%;
@@ -107,257 +93,147 @@
       display: flex;
       align-items: center;
       justify-content: center;
-      max-height: 70vh;
       touch-action: none;
       cursor: grab;
     }
     .viewport-shell:active { cursor: grabbing; }
+    /* width is set from the frame aspect by the page script so a portrait frame is not stretched */
     .canvas-frame {
       position: relative;
       width: 100%;
-      max-height: 70vh;
       aspect-ratio: 16 / 9;
       background: #020617;
     }
-    #gl-canvas, #hud-canvas {
-      position: absolute;
-      inset: 0;
-      width: 100%;
-      height: 100%;
-      display: block;
-    }
+    #gl-canvas, #hud-canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
     #hud-canvas { pointer-events: none; }
 
-    .metrics-strip {
-      display: grid;
-      grid-template-columns: repeat(6, minmax(0, 1fr));
-      gap: 6px;
-    }
-    @media (max-width: 640px) {
-      .metrics-strip {
-        grid-template-columns: repeat(3, minmax(0, 1fr));
-      }
-    }
-    .metric {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 6px 8px;
-    }
-    .metric-label {
-      display: block;
-      font-size: 9px;
-      text-transform: uppercase;
-      color: var(--muted);
-      letter-spacing: 0.04em;
-    }
-    .metric-val {
-      display: block;
-      font-size: 13px;
-      font-weight: 800;
-      color: #f8fafc;
-      margin-top: 2px;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-    }
+    .metrics-strip { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; }
+    .metric { background: var(--surface); border: 1px solid var(--border); border-radius: 7px; padding: 3px 6px; }
+    .metric-label { display: block; font-size: 8px; text-transform: uppercase; color: var(--muted); letter-spacing: 0.04em; }
+    .metric-val { display: block; font-size: 12px; font-weight: 800; color: #f8fafc; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .metric-val.good { color: #4ade80; }
     .metric-val.warn { color: #fbbf24; }
     .metric-val.bad { color: #f87171; }
     .metric-val.accent { color: var(--accent); }
 
-    /* 4x4 Wall Coverage Scorecard */
     .card {
       background: var(--surface);
       border: 1px solid var(--border);
       border-radius: 11px;
-      padding: 11px 12px;
+      padding: 8px 9px;
       display: flex;
       flex-direction: column;
-      gap: 9px;
+      gap: 6px;
     }
     .card-head {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      font-size: 11px;
-      text-transform: uppercase;
-      letter-spacing: 0.06em;
-      font-weight: 800;
-      color: var(--accent);
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; font-weight: 800; color: var(--accent);
     }
-    .wall-grid-wrap {
-      display: grid;
-      grid-template-columns: minmax(0, 1fr) 170px;
-      gap: 12px;
-      align-items: center;
-    }
-    @media (max-width: 640px) {
-      .wall-grid-wrap { grid-template-columns: 1fr; }
-    }
-    .wall-grid {
-      display: grid;
-      grid-template-columns: repeat(4, minmax(0, 1fr));
-      gap: 6px;
-    }
+    .wall-grid-wrap { display: grid; grid-template-columns: minmax(0, 1fr) 84px; gap: 8px; align-items: center; }
+    .wall-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; }
     .cell-tile {
-      position: relative;
-      background: var(--surface-2);
-      border: 1px solid rgba(148, 163, 184, 0.25);
-      border-radius: 7px;
-      padding: 6px 5px;
-      text-align: center;
+      position: relative; background: var(--surface-2); border: 1px solid rgba(148, 163, 184, 0.25);
+      border-radius: 6px; padding: 4px 2px; text-align: center;
       transition: background-color 120ms ease, border-color 120ms ease;
     }
-    .cell-tile.decoded {
-      background: var(--green-bg);
-      border-color: var(--green);
-    }
-    .cell-tile.active-target {
-      box-shadow: 0 0 0 2px var(--accent);
-    }
-    .cell-id {
-      font-size: 11px;
-      font-weight: 800;
-      color: #f8fafc;
-    }
-    .cell-meta {
-      font-size: 9px;
-      color: var(--muted);
-      margin-top: 2px;
-    }
+    .cell-tile.decoded { background: var(--green-bg); border-color: var(--green); }
+    .cell-tile.active-target { box-shadow: 0 0 0 2px var(--accent); }
+    .cell-id { font-size: 10px; font-weight: 800; color: #f8fafc; }
+    .cell-meta { font-size: 9px; color: var(--muted); margin-top: 1px; }
     .cell-tile.decoded .cell-meta { color: #86efac; }
-
     #minimap-canvas {
-      width: 100%;
-      aspect-ratio: 56 / 64;
-      background: #020617;
-      border: 1px solid var(--border);
-      border-radius: 7px;
-      display: block;
+      width: 100%; aspect-ratio: 56 / 64; background: #020617;
+      border: 1px solid var(--border); border-radius: 7px; display: block;
+    }
+    @media (min-width: 981px) { .wall-grid-wrap { grid-template-columns: minmax(0, 1fr) 170px; gap: 12px; } }
+    #m-lock-summary { font-size: 10px; text-align: right; }
+    /* Phone: one flat column so the playback controls sit right under the stats and the matrix and fold-away cards follow */
+    @media (max-width: 980px) {
+      .stage-col, .controls-col { display: contents; }
+      #matrix-card { order: 1; }
+      .controls-col > .fold-card { order: 2; }
     }
 
-    /* Right Column: Controls */
-    .controls-col {
-      display: flex;
-      flex-direction: column;
-      gap: 10px;
-    }
-    .btn-row {
-      display: flex;
-      gap: 6px;
-      flex-wrap: wrap;
-    }
+    .btn-row { display: flex; gap: 6px; flex-wrap: wrap; }
     button {
-      flex: 1 1 auto;
-      min-height: 36px;
-      padding: 0 10px;
-      border-radius: 8px;
-      border: 1px solid rgba(148, 163, 184, 0.35);
-      background: #1e293b;
-      color: var(--text);
-      font-family: inherit;
-      font-size: 12px;
-      font-weight: 700;
-      cursor: pointer;
+      flex: 1 1 auto; min-height: 40px; padding: 0 10px; border-radius: 8px;
+      border: 1px solid rgba(148, 163, 184, 0.35); background: #1e293b; color: var(--text);
+      font-family: inherit; font-size: 12px; font-weight: 700; cursor: pointer;
     }
-    button.primary {
-      background: var(--primary);
-      border-color: var(--accent);
-      color: #04121d;
-    }
-    button.chip {
-      min-height: 28px;
-      font-size: 11px;
-      padding: 0 8px;
-    }
-    button.chip.active {
-      background: rgba(56, 189, 248, 0.22);
-      border-color: var(--accent);
-      color: #e0f2fe;
-    }
+    button.primary { background: var(--primary); border-color: var(--accent); color: #04121d; }
+    button.chip { min-height: 32px; font-size: 11px; padding: 0 8px; }
+    button.chip.active { background: rgba(56, 189, 248, 0.22); border-color: var(--accent); color: #e0f2fe; }
 
-    .field {
-      display: flex;
-      flex-direction: column;
-      gap: 4px;
-    }
-    .field-top {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      font-size: 12px;
-      color: #cbd5e1;
-    }
-    .field-val {
-      font-weight: 700;
-      color: var(--accent);
-    }
-    select, input[type="range"] {
-      width: 100%;
-    }
+    .field { display: flex; flex-direction: column; gap: 3px; }
+    .field-top { display: flex; justify-content: space-between; align-items: center; font-size: 12px; color: #cbd5e1; }
+    .field-val { font-weight: 700; color: var(--accent); }
+    select, input[type="range"] { width: 100%; }
     select {
-      background: #020617;
-      color: var(--text);
-      border: 1px solid var(--border);
-      border-radius: 7px;
-      padding: 7px 8px;
-      font-size: 12px;
-      font-family: inherit;
+      background: #020617; color: var(--text); border: 1px solid var(--border);
+      border-radius: 7px; padding: 8px 8px; font-size: 12px; font-family: inherit; min-height: 36px;
     }
-    input[type="range"] {
-      accent-color: var(--primary);
-      margin: 0;
-    }
-    .check-row {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      font-size: 12px;
-      color: #cbd5e1;
-    }
-    .check-row label {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      cursor: pointer;
-    }
-    .progress-track {
-      height: 5px;
-      background: #020617;
-      border-radius: 999px;
-      overflow: hidden;
-      border: 1px solid var(--border);
-    }
-    .progress-fill {
-      height: 100%;
-      width: 0%;
-      background: var(--primary);
-      transition: width 60ms linear;
-    }
-    .hint {
-      font-size: 11px;
-      color: var(--muted);
-      line-height: 1.4;
-      margin: 0;
-    }
+    input[type="range"] { accent-color: var(--primary); margin: 0; }
+    .check-row { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; color: #cbd5e1; }
+    .check-row label { display: flex; align-items: center; gap: 6px; cursor: pointer; min-height: 28px; }
+    .progress-track { height: 4px; background: #020617; border-radius: 999px; overflow: hidden; border: 1px solid var(--border); }
+    .progress-fill { height: 100%; width: 0%; background: var(--primary); transition: width 60ms linear; }
+    .hint { font-size: 11px; color: var(--muted); line-height: 1.4; margin: 0; }
+
+    /* Key controls row: path + speed, then resolution and orientation */
+    .ctl-row { display: flex; gap: 6px; align-items: stretch; }
+    .ctl-row > button, .ctl-row > .seg { min-height: 40px; }
+    .seg { display: flex; flex: 1 1 0; border: 1px solid rgba(148, 163, 184, 0.35); border-radius: 8px; overflow: hidden; min-width: 0; }
+    .seg > button { flex: 1 1 0; min-height: 40px; border: 0; border-radius: 0; padding: 0 4px; font-size: 12px; background: #1e293b; min-width: 0; }
+    .seg > button + button { border-left: 1px solid rgba(148, 163, 184, 0.25); }
+    .seg > button.active { background: var(--green-bg); color: #86efac; box-shadow: inset 0 -3px 0 var(--green); }
+    #btn-orient { flex: 0 0 auto; min-width: 118px; }
+    .granted { margin: 0; font-size: 10px; color: var(--muted); line-height: 1.3; }
+
+    /* Fold-away cards */
+    .fold-card { padding: 0; gap: 0; }
+    .fold-card > summary { list-style: none; cursor: pointer; padding: 9px 11px; user-select: none; justify-content: flex-start; gap: 0; }
+    .fold-card > summary::-webkit-details-marker { display: none; }
+    .fold-card > summary::before { content: '\25B8'; color: #64748b; margin-right: 6px; }
+    .fold-card[open] > summary::before { content: '\25BE'; }
+    .fold-card > summary .mono { margin-left: auto; color: #e2e8f0; text-transform: none; letter-spacing: 0; font-weight: 700; }
+    .fold-card[open] > summary { border-bottom: 1px solid var(--border); margin-bottom: 8px; }
+    .fold-card > :not(summary) { margin-left: 11px; margin-right: 11px; }
+    .fold-card > :last-child { margin-bottom: 10px; }
+    .fold-card[open] { gap: 8px; }
+    .fold { border: 1px solid var(--border); border-radius: 8px; background: rgba(15, 23, 42, 0.6); }
+    .fold > summary { cursor: pointer; list-style: none; padding: 8px 10px; font-size: 11px; font-weight: 800; letter-spacing: 0.04em; text-transform: uppercase; color: var(--accent); display: flex; gap: 0; user-select: none; }
+    .fold > summary::-webkit-details-marker { display: none; }
+    .fold > summary::before { content: '\25B8'; color: #64748b; margin-right: 6px; }
+    .fold[open] > summary::before { content: '\25BE'; }
+    .fold > :not(summary) { margin: 4px 10px; }
+    .fold > :last-child { margin-bottom: 10px; }
+    /* Sim-only flags + A/B (labs-panel.js) */
+    .labs-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(138px, 1fr)); gap: 2px 8px; }
+    #labs-panel > div:not(.labs-grid):not(.mono) { font-size: 11px; font-weight: 700; color: var(--muted); }
+    #labs-panel > div { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+    #labs-panel > .labs-grid { display: grid; }
+    .labs-flag { display: flex; align-items: center; gap: 6px; font-size: 11px; color: #e2e8f0; min-height: 28px; cursor: pointer; min-width: 0; word-break: break-word; }
+    .labs-flag input { margin: 0; accent-color: var(--accent); width: 16px; height: 16px; flex: 0 0 16px; }
+    .labs-row { font-size: 10px; color: #cbd5e1; line-height: 1.4; word-break: break-word; }
+    #labs-panel .mono, #labs-panel input[type="number"] { font-size: 11px; }
+    #labs-panel button { min-height: 34px; }
+    #labs-panel input[type="file"] { max-width: 100%; font-size: 11px; }
+    #m-flags { word-break: break-word; }
   </style>
 </head>
 <body>
   <main class="layout">
     <header>
-      <div class="title-group">
-        <h1>WebGL 4×4 Tote Wall Simulator</h1>
-        <span class="spec-pill mono">14″×16″ totes (4×4 = 56″×64″) · centered 2″×6″ vertical Code 128</span>
-      </div>
-      <nav class="nav-links">
-        <a class="nav-link" href="./index.html">&larr; Live Scanner</a>
-        <a class="nav-link" href="./array.html">Array Scan</a>
-        <a class="nav-link" href="./ar.html?sim=arWall">AR Wall</a>
-        <a class="nav-link" href="./diag.html">Device Check</a>
-      </nav>
+      <h1>WebGL 4×4 Tote Wall Simulator</h1>
+      <details class="page-menu" id="page-menu">
+        <summary>Pages &#9662;</summary>
+        <nav class="nav-links">
+          <a class="nav-link" href="./index.html">&larr; Live Scanner</a>
+          <a class="nav-link" href="./array.html">Array Scan</a>
+          <a class="nav-link" href="./ar.html?sim=arWall">AR Wall</a>
+          <a class="nav-link" href="./diag.html">Device Check</a>
+        </nav>
+      </details>
     </header>
 
     <section class="stage-col">
@@ -397,56 +273,47 @@
           <span class="metric-label">Blur / FP</span>
           <span id="m-blur" class="metric-val">0 px · 0 FP</span>
         </div>
-        <div class="metric">
-          <span class="metric-label">Worker flags</span>
-          <span id="m-flags" class="metric-val">none · mask 0</span>
-        </div>
       </div>
 
-      <div class="card">
-        <div class="card-head">
-          <span>4×4 Tote Decode Matrix (Real DBC Worker)</span>
-          <span id="m-lock-summary" class="mono">Waiting for first lock…</span>
-        </div>
+      <details class="card fold-card" id="matrix-card" open>
+        <summary class="card-head"><span>4×4 decode matrix</span><span id="m-lock-summary" class="mono">Waiting for first lock…</span></summary>
         <div class="wall-grid-wrap">
           <div id="wall-grid" class="wall-grid"></div>
           <canvas id="minimap-canvas" width="224" height="256" aria-label="Wall camera footprint minimap"></canvas>
         </div>
-      </div>
+      </details>
     </section>
 
     <aside class="controls-col">
-      <details id="labs-panel" class="card" style="padding:8px 10px;"></details>
-
       <div class="card">
-        <div class="card-head">
-          <span>Playback &amp; Presets</span>
-          <span id="gl-badge" class="mono">WebGL</span>
-        </div>
         <div class="btn-row">
           <button id="btn-play" class="primary" type="button">Pause</button>
           <button id="btn-restart" type="button">Restart</button>
           <button id="btn-step" type="button">Step +1</button>
           <button id="btn-clear" type="button">Clear 16</button>
         </div>
-        <div class="btn-row">
-          <button class="chip" data-preset="a53-8-720" type="button">A53 8″ Slide 720p</button>
-          <button class="chip" data-preset="a53-8-1080" type="button">A53 8″ Slide 1080p</button>
-          <button class="chip" data-preset="tele-30" type="button">3× Tele 30″ Pan</button>
-          <button class="chip" data-preset="full-wall" type="button">Full Wall 48″</button>
+        <div class="field">
+          <div class="field-top">
+            <label for="sel-preset">Scenario preset</label>
+            <span id="gl-badge" class="mono">WebGL</span>
+          </div>
+          <select id="sel-preset">
+            <option value="">Pick a preset…</option>
+            <optgroup label="Phone sweeps">
+              <option value="a53-8-720">A53 8″ Slide 720p</option>
+              <option value="a53-8-1080">A53 8″ Slide 1080p</option>
+              <option value="tele-30">3× Tele 30″ Pan</option>
+              <option value="full-wall">Full Wall 48″</option>
+            </optgroup>
+            <optgroup label="FC 3.5″ realism">
+              <option value="fc-8-3p5">FC 3.5″ 8″ A53</option>
+              <option value="fc-12-3p5-auto">FC 3.5″ 12″ Auto 1/60</option>
+              <option value="fc-tele-30-3p5">FC 3.5″ 30″ 3× Tele</option>
+              <option value="fc-30-1x-fail">FC 3.5″ 30″ 1× Fail</option>
+              <option value="fc-jitter-hard">FC 3.5″ Hard Jitter</option>
+            </optgroup>
+          </select>
         </div>
-        <div class="btn-row" aria-label="FC 3.5 inch realism presets">
-          <button class="chip" data-preset="fc-8-3p5" type="button">FC 3.5″ 8″ A53</button>
-          <button class="chip" data-preset="fc-12-3p5-auto" type="button">FC 3.5″ 12″ Auto 1/60</button>
-          <button class="chip" data-preset="fc-tele-30-3p5" type="button">FC 3.5″ 30″ 3× Tele</button>
-          <button class="chip" data-preset="fc-30-1x-fail" type="button">FC 3.5″ 30″ 1× Fail</button>
-          <button class="chip" data-preset="fc-jitter-hard" type="button">FC 3.5″ Hard Jitter</button>
-        </div>
-      </div>
-
-      <div class="card">
-        <div class="card-head"><span>Path &amp; Speed</span></div>
-
         <div class="field">
           <div class="field-top">
             <label for="sel-path">Camera path</label>
@@ -454,7 +321,6 @@
           </div>
           <select id="sel-path"></select>
         </div>
-
         <div class="field">
           <div class="field-top">
             <label for="rng-speed">Sweep speed</label>
@@ -468,30 +334,19 @@
             <button class="chip speed-chip" data-speed="50" type="button">50 in/s</button>
           </div>
         </div>
-
-        <div class="field">
-          <div class="field-top">
-            <label for="sel-fps">Simulated camera FPS cap</label>
+        <div class="ctl-row" aria-label="Capture resolution and orientation">
+          <div class="seg" id="seg-res" role="group" aria-label="Resolution">
+            <button type="button" data-res="720p">720</button>
+            <button type="button" data-res="1080p">1080</button>
+            <button type="button" data-res="4K">4K</button>
           </div>
-          <select id="sel-fps">
-            <option value="0">Uncapped (Monitor Hz)</option>
-            <option value="60">60 fps</option>
-            <option value="30" selected>30 fps (Standard mobile)</option>
-            <option value="13">13 fps (Galaxy A53 5G live)</option>
-            <option value="8">8 fps (Low-light stress)</option>
-          </select>
+          <button id="btn-orient" type="button" aria-label="Frame orientation" title="Portrait / landscape frames">Portrait</button>
         </div>
-
-        <div class="check-row">
-          <label><input id="chk-loop" type="checkbox" checked> Loop path</label>
-          <label><input id="chk-multi" type="checkbox" checked> Multi-barcode</label>
-          <label><input id="chk-roi" type="checkbox" checked> RoI overlay</label>
-        </div>
+        <p id="res-granted" class="granted mono">Frame: 1280×720 landscape</p>
       </div>
 
-      <div class="card">
-        <div class="card-head"><span>Camera Optics</span></div>
-
+      <details class="card fold-card" id="optics-card">
+        <summary class="card-head"><span>Camera &amp; lens</span><span id="optics-summary" class="mono"></span></summary>
         <div class="field">
           <div class="field-top">
             <label for="rng-dist">Camera distance Z</label>
@@ -499,7 +354,6 @@
           </div>
           <input id="rng-dist" type="range" min="6" max="72" step="1" value="14">
         </div>
-
         <div class="field">
           <div class="field-top">
             <label for="sel-fov">Lens horizontal FOV</label>
@@ -512,23 +366,8 @@
             <option value="105">105° — Ultrawide 0.5×</option>
           </select>
         </div>
-
         <div class="field">
-          <div class="field-top">
-            <label for="sel-res">Capture resolution</label>
-          </div>
-          <select id="sel-res">
-            <option value="1280x720" selected>1280×720 (720p Landscape)</option>
-            <option value="720x1280">720×1280 (720p Portrait)</option>
-            <option value="1920x1080">1920×1080 (1080p Landscape)</option>
-            <option value="1080x1920">1080×1920 (1080p Portrait)</option>
-          </select>
-        </div>
-
-        <div class="field">
-          <div class="field-top">
-            <label for="sel-start-orient">Start orientation (F3)</label>
-          </div>
+          <div class="field-top"><label for="sel-start-orient">Start orientation (F3)</label></div>
           <select id="sel-start-orient">
             <option value="normal" selected>Normal (0° roll)</option>
             <option value="roll15">Rolled +15°</option>
@@ -537,11 +376,10 @@
             <option value="tilt20">Tilted +20° upward</option>
           </select>
         </div>
-      </div>
+      </details>
 
-      <div class="card">
-        <div class="card-head"><span>Motion Blur &amp; Warehouse Conditions</span></div>
-
+      <details class="card fold-card" id="blur-card">
+        <summary class="card-head"><span>Blur &amp; warehouse conditions</span><span id="blur-summary" class="mono"></span></summary>
         <div class="field">
           <div class="field-top">
             <label for="sel-shutter">Shutter exposure (motion blur)</label>
@@ -555,7 +393,6 @@
             <option value="16">16 ms (1/60 s) — Heavy blur</option>
           </select>
         </div>
-
         <div class="field">
           <div class="field-top">
             <label for="rng-jitter">Handheld wobble / jitter</label>
@@ -563,7 +400,6 @@
           </div>
           <input id="rng-jitter" type="range" min="0" max="100" step="5" value="15">
         </div>
-
         <div class="field">
           <div class="field-top">
             <label for="rng-shadow">Shadow gradient</label>
@@ -571,7 +407,6 @@
           </div>
           <input id="rng-shadow" type="range" min="0" max="100" step="5" value="35">
         </div>
-
         <div class="field">
           <div class="field-top">
             <label for="rng-noise">Sensor noise</label>
@@ -579,11 +414,35 @@
           </div>
           <input id="rng-noise" type="range" min="0" max="8" step="0.5" value="1.5">
         </div>
+      </details>
 
-        <p class="hint">
-          Tip: Drag directly on the 3D view to switch to Manual mode and pan by hand; scroll wheel adjusts Z distance.
-        </p>
-      </div>
+      <details class="card fold-card" id="more-controls">
+        <summary class="card-head"><span>More controls</span></summary>
+        <div class="field">
+          <div class="field-top"><label for="sel-fps">Simulated camera FPS cap</label></div>
+          <select id="sel-fps">
+            <option value="0">Uncapped (Monitor Hz)</option>
+            <option value="60">60 fps</option>
+            <option value="30" selected>30 fps (Standard mobile)</option>
+            <option value="13">13 fps (Galaxy A53 5G live)</option>
+            <option value="8">8 fps (Low-light stress)</option>
+          </select>
+        </div>
+        <div class="check-row">
+          <label><input id="chk-loop" type="checkbox" checked> Loop path</label>
+          <label><input id="chk-multi" type="checkbox" checked> Multi-barcode</label>
+          <label><input id="chk-roi" type="checkbox" checked> RoI overlay</label>
+        </div>
+        <p class="hint">Drag on the 3D view to switch to Manual and pan by hand; the scroll wheel changes Z (so does the distance slider under Camera &amp; lens).</p>
+      </details>
+
+      <details id="debug-panel-wrap" class="card fold-card">
+        <summary class="card-head"><span id="debug-summary">Flags &amp; debug</span></summary>
+        <div id="debug-panel-root"></div>
+        <details id="labs-panel" class="fold"></details>
+        <p class="hint">Only worker flags change results here (the sim runs the real worker); main-thread flags are listed but inert. Opening this card turns on the worker debug snapshot, so close it when timing.</p>
+        <div id="m-flags" class="hint mono">none · mask 0</div>
+      </details>
     </aside>
   </main>
 
@@ -605,7 +464,10 @@
     import { describeSimFlags, setSimFlag, isSimOn } from './src/sim/simflags.js';
     import { readTapeSensors, registerTapePath } from './src/sim/tape-pose.js?v=1';
     import { enableMeasuredMotion, disableMeasuredMotion, getActiveMotionGenerator, legacyJitterModel, validateMotionModel } from './src/sim/measured-motion.js';
-    import { mountLabsPanel } from './src/sim/labs-panel.js';
+    import { mountLabsPanel } from './src/sim/labs-panel.js?v=2';
+    import { resPresetSize } from './src/camera.js?v=10';
+    import { mountDebugPanel } from './src/ui/debug-panel.js?v=21';
+    import { buildDebugPipelineSlot, bindDebugPipeline, renderDebugPipeline } from './src/ui/debug-pipeline.js?v=13';
     import { createCameraProfileHook } from './src/sim/camera-profile-hook.js';
 
     const glCanvas = document.getElementById('gl-canvas');
@@ -647,7 +509,15 @@
     const lblDist = document.getElementById('lbl-dist');
     const selFov = document.getElementById('sel-fov');
     const lblFov = document.getElementById('lbl-fov');
-    const selRes = document.getElementById('sel-res');
+    const selPreset = document.getElementById('sel-preset');
+    const segRes = document.getElementById('seg-res');
+    const btnOrient = document.getElementById('btn-orient');
+    const resGranted = document.getElementById('res-granted');
+    const opticsSummary = document.getElementById('optics-summary');
+    const blurSummary = document.getElementById('blur-summary');
+    const debugPanelRoot = document.getElementById('debug-panel-root');
+    const debugPanelWrap = document.getElementById('debug-panel-wrap');
+    const debugSummary = document.getElementById('debug-summary');
     const selStartOrient = document.getElementById('sel-start-orient');
 
     const selShutter = document.getElementById('sel-shutter');
@@ -753,6 +623,8 @@
 
     function updateAspectFrame() {
       canvasFrame.style.aspectRatio = `${state.width} / ${state.height}`;
+      // keep the frame under ~36% of the screen height without stretching it (portrait frames get narrower)
+      canvasFrame.style.width = `min(100%, ${(36 * state.width / state.height).toFixed(2)}dvh)`;
       hudCanvas.width = state.width;
       hudCanvas.height = state.height;
     }
@@ -787,6 +659,8 @@
       lblJitter.textContent = `${Math.round(state.jitter * 100)}%`;
       lblShadow.textContent = `${Math.round(state.shadowStrength * 100)}%`;
       lblNoise.textContent = `${(state.noiseStrength * 100).toFixed(1)}%`;
+      opticsSummary.textContent = `${state.distanceIn} in \u00b7 ${state.hfovDeg}\u00b0`;
+      blurSummary.textContent = `${state.shutterMs} ms \u00b7 jit ${Math.round(state.jitter * 100)}%`;
 
       const optics = computeOptics({
         distanceIn: state.distanceIn,
@@ -800,6 +674,45 @@
       mPpm.className = `metric-val ${optics.ppm >= 2.0 ? 'good' : (optics.ppm >= 1.5 ? 'warn' : 'bad')}`;
     }
 
+    // Tensor / pipeline debug: the worker only builds its debug snapshot while the Flags & debug card is open
+    function debugOpen() { return !!(debugPanelWrap && debugPanelWrap.open); }
+    let debugPanel = null;
+    let debugPipelineView = null;
+    let lastDebugUiMs = 0;
+    const debugSnap = {
+      decodeAnchor: { on: 0, errX: 0, errY: 0, errPx: 0 },
+      blurGate: { on: 0, modules: 0, dps: 0, warn: 0, skip: 0 },
+      lucky: { on: 0, decision: 0, sent: 0, deferred: 0, hopeless: 0, forced: 0, roiDropped: 0 },
+      plate: { on: 0, stage: 0, locks: 0, rmsPx: 0, pitchPx: 0, assigned: 0, moved: 0, rejected: 0 },
+      repair: { on: 0, attempted: 0, accepted: 0, ambiguous: 0, rejected: 0, skipped: 0, readsRepaired: 0, readsPlain: 0 },
+      cropFollow: { on: 0, x: 0, y: 0, w: 0, h: 0, srcW: 0, srcH: 0 },
+      hudStats: { on: 0, p95: 0, lockMs: 0, ppm: 0, speed: '', zoom: '', exp: '' },
+      arWall: { on: 0, state: 'LOST' },
+      arCompose: { on: 0, composeMs: 0 },
+      theta: 0,
+      agree: 0,
+      wall: { visible: 0, rows: 4, cols: 4, states: new Uint8Array(64), sweepStartMs: -1, completeMs: -1, nowMs: 0 },
+    };
+    function updateDebugUi(msg, nowMs) {
+      if (!debugPanel || !debugOpen()) return;
+      if (debugPipelineView && msg.debug) renderDebugPipeline(debugPipelineView, msg, state.width, state.height);
+      if (nowMs - lastDebugUiMs < 200) return;
+      lastDebugUiMs = nowMs;
+      const da = debugSnap.decodeAnchor;
+      da.on = describeFlags().some((f) => f.name === 'decodeAnchor' && f.enabled) ? 1 : 0;
+      if (da.on) {
+        const det = (Array.isArray(msg.detections) && msg.detections.length > 0) ? msg.detections[0] : msg;
+        if (det && (det.detected === 1 || (det.roiW | 0) > 0)) {
+          da.errX = (det.roiCenterX || 0) - ((det.roiX || 0) + (det.roiW || 0) * 0.5);
+          da.errY = (det.roiCenterY || 0) - ((det.roiY || 0) + (det.roiH || 0) * 0.5);
+          da.errPx = Math.hypot(da.errX, da.errY);
+        }
+        debugSnap.theta = typeof msg.thetaDeg === 'number' ? msg.thetaDeg : 0;
+        debugSnap.agree = msg.consensusCount || 0;
+      }
+      debugPanel.updateLive(debugSnap);
+    }
+
     // Handle real worker results
     worker.onmessage = (ev) => {
       const msg = ev.data;
@@ -810,6 +723,7 @@
           recycledBuffer = msg.buffer;
         }
         latestResult = msg;
+        updateDebugUi(msg, performance.now());
 
         mWorker.textContent = `${msg.tTotalMs.toFixed(1)} ms`;
         mWorker.className = `metric-val ${msg.tTotalMs < 15 ? 'good' : (msg.tTotalMs < 25 ? 'warn' : 'bad')}`;
@@ -1047,7 +961,7 @@
             tFrameMs: state.simTimeSec * 1000,
             flags: toWorkerMask(),
             multi: state.multi,
-            debug: false,
+            debug: debugOpen(),
             buffer: bufToSend,
           },
           [bufToSend]
@@ -1100,9 +1014,26 @@
       const [w, h] = resStr.split('x').map(Number);
       state.width = w;
       state.height = h;
+      syncResUi(w, h);
       updateAspectFrame();
       allocWorkerBuffer(w, h);
       updateStaticLabels();
+    }
+
+    // Highlight the matching 720/1080/4K button and orientation; a size that is none of them clears the highlight.
+    function syncResUi(w, h) {
+      let key = '';
+      for (const k of ['720p', '1080p', '4K']) {
+        const l = resPresetSize(k, 'landscape');
+        const q = resPresetSize(k, 'portrait');
+        if ((l.width === w && l.height === h) || (q.width === w && q.height === h)) key = k;
+      }
+      resKey = key || resKey;
+      resOrient = h > w ? 'portrait' : 'landscape';
+      segRes.querySelectorAll('button').forEach((b) => b.classList.toggle('active', b.dataset.res === key));
+      btnOrient.textContent = resOrient === 'portrait' ? 'Landscape' : 'Portrait';
+      btnOrient.title = `Frames are ${resOrient}; tap for ${resOrient === 'portrait' ? 'landscape' : 'portrait'}`;
+      resGranted.textContent = `Frame: ${w}\u00d7${h} ${resOrient}${key === '4K' ? ' (4K: slow to render and read back on weak GPUs)' : ''}`;
     }
 
     let activePresetId = 'a53-8-720';
@@ -1118,7 +1049,6 @@
         state.fpsCap = 13;
         state.shutterMs = 2;
         state.jitter = 0.15;
-        selRes.value = '1280x720';
         applyResolution('1280x720');
       } else if (name === 'a53-8-1080') {
         state.pathId = 'snake-h';
@@ -1128,7 +1058,6 @@
         state.fpsCap = 13;
         state.shutterMs = 2;
         state.jitter = 0.15;
-        selRes.value = '1920x1080';
         applyResolution('1920x1080');
       } else if (name === 'tele-30') {
         state.pathId = 'pan-snake';
@@ -1138,7 +1067,6 @@
         state.fpsCap = 30;
         state.shutterMs = 2;
         state.jitter = 0.15;
-        selRes.value = '1920x1080';
         applyResolution('1920x1080');
       } else if (name === 'full-wall') {
         state.pathId = 'manual';
@@ -1148,7 +1076,6 @@
         state.fpsCap = 30;
         state.shutterMs = 0;
         state.jitter = 0;
-        selRes.value = '1920x1080';
         applyResolution('1920x1080');
       } else if (name === 'fc-8-3p5') {
         state.pathId = 'snake-h';
@@ -1158,7 +1085,6 @@
         state.fpsCap = 13;
         state.shutterMs = 4;
         state.jitter = 0.25;
-        selRes.value = '1920x1080';
         applyResolution('1920x1080');
       } else if (name === 'fc-12-3p5-auto') {
         state.pathId = 'snake-h';
@@ -1168,7 +1094,6 @@
         state.fpsCap = 13;
         state.shutterMs = 16;
         state.jitter = 0.30;
-        selRes.value = '1920x1080';
         applyResolution('1920x1080');
       } else if (name === 'fc-tele-30-3p5') {
         state.pathId = 'pan-snake';
@@ -1178,7 +1103,6 @@
         state.fpsCap = 30;
         state.shutterMs = 4;
         state.jitter = 0.25;
-        selRes.value = '1920x1080';
         applyResolution('1920x1080');
       } else if (name === 'fc-30-1x-fail') {
         state.pathId = 'pan-snake';
@@ -1188,7 +1112,6 @@
         state.fpsCap = 13;
         state.shutterMs = 8;
         state.jitter = 0.20;
-        selRes.value = '1920x1080';
         applyResolution('1920x1080');
       } else if (name === 'fc-jitter-hard') {
         state.pathId = 'snake-h';
@@ -1198,7 +1121,6 @@
         state.fpsCap = 10;
         state.shutterMs = 8;
         state.jitter = 0.65;
-        selRes.value = '1920x1080';
         applyResolution('1920x1080');
       }
       rngJitter.value = String(Math.round(state.jitter * 100));
@@ -1233,10 +1155,6 @@
       renderAndDispatchOnce();
     });
     btnClear.addEventListener('click', resetDetections);
-
-    document.querySelectorAll('[data-preset]').forEach((btn) => {
-      btn.addEventListener('click', () => applyPreset(btn.dataset.preset));
-    });
 
     selPath.addEventListener('change', () => {
       state.pathId = selPath.value;
@@ -1283,7 +1201,24 @@
       state.hfovDeg = Number(selFov.value);
       updateStaticLabels();
     });
-    selRes.addEventListener('change', () => applyResolution(selRes.value));
+    // 720 | 1080 | 4K plus a portrait/landscape toggle (same sizes as the array page: src/camera.js resPresetSize)
+    let resKey = '720p';
+    let resOrient = 'landscape';
+    function applyResChoice() {
+      const sz = resPresetSize(resKey, resOrient);
+      applyResolution(`${sz.width}x${sz.height}`);
+    }
+    segRes.addEventListener('click', (e) => {
+      const b = e.target.closest ? e.target.closest('button[data-res]') : null;
+      if (!b) return;
+      resKey = b.dataset.res;
+      applyResChoice();
+    });
+    btnOrient.addEventListener('click', () => {
+      resOrient = resOrient === 'portrait' ? 'landscape' : 'portrait';
+      applyResChoice();
+    });
+    selPreset.addEventListener('change', () => { if (selPreset.value) applyPreset(selPreset.value); });
 
     selShutter.addEventListener('change', () => {
       state.shutterMs = Number(selShutter.value);
@@ -1351,9 +1286,34 @@
       updateStaticLabels();
     }, { passive: false });
 
-    // R3: Labs panel (flags live, A/B on the CPU renderer, scenario JSON download)
+    // Shared flags + debug card (same module as the array page): worker flags with Baseline / Defaults /
+    // Monday-on presets, and the pipeline / tensor view. Opening the card turns the worker debug snapshot on.
+    {
+      const pipelineSlot = buildDebugPipelineSlot(document);
+      debugPipelineView = bindDebugPipeline(pipelineSlot);
+      debugPanel = mountDebugPanel(debugPanelRoot, {
+        document,
+        describeFlags,
+        setFlag,
+        toWorkerMask,
+        pipelineSlot,
+        showWall: false,
+        presets: true,
+        summaryEl: debugSummary,
+        onPreset() { refreshFlagsHud(); },
+        onChange() { refreshFlagsHud(); },
+        onReset() { refreshFlagsHud(); },
+      });
+      debugPanelWrap.addEventListener('toggle', () => {
+        if (!debugPanelWrap.open) return;
+        if (latestResult && latestResult.debug && debugPipelineView) renderDebugPipeline(debugPipelineView, latestResult, state.width, state.height);
+      });
+    }
+
+    // R3: sim-only tools (sim/AR flags, A/B on the CPU renderer, scenario JSON). Worker flags live in the card above.
     mountLabsPanel(document.getElementById('labs-panel'), {
       document,
+      workerFlags: false,
       describeFlags,
       setFlag,
       toWorkerMask,
@@ -1453,6 +1413,7 @@
     syncMotion();
 
     // Boot
+    syncResUi(state.width, state.height);
     updateAspectFrame();
     allocWorkerBuffer(state.width, state.height);
     updateStaticLabels();
