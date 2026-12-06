@@ -98,6 +98,8 @@ export function replayTape(parsed, workerFlagsMask = 0, opts = {}) {
   let goldenMatched = 0;
   let extraDecoded = 0;
   let missingPayloads = [];
+  // R3 (`checksumRepair`): decoder counters summed over frames + final reads repaired vs plain + per-payload repair tag
+  const repair = { attempted: 0, accepted: 0, ambiguous: 0, rejected: 0, skipped: 0, readsRepaired: 0, readsPlain: 0, readsList: 0, repairedPayloads: {} };
 
   for (const frame of parsed.frames) {
     const w = frame.meta.width | 0;
@@ -107,12 +109,28 @@ export function replayTape(parsed, workerFlagsMask = 0, opts = {}) {
     }
     state.flags = workerFlagsMask | 0;
     if (vertical !== undefined) state.scanline.mode = vertical ? 1 : 0;
+    const c128 = state.consensus.c128;
+    const rb = [c128.repairAttempted, c128.repairAccepted, c128.repairAmbiguous, c128.repairRejected, c128.repairSkipped];
     const t0 = performance.now();
     processFrameMulti(frame.luma, w, h, state, result, true);
     times.push(performance.now() - t0);
+    repair.attempted += c128.repairAttempted - rb[0];
+    repair.accepted += c128.repairAccepted - rb[1];
+    repair.ambiguous += c128.repairAmbiguous - rb[2];
+    repair.rejected += c128.repairRejected - rb[3];
+    repair.skipped += c128.repairSkipped - rb[4];
 
     const dets = extractMultiDetections(state);
     totalReads += dets.length;
+    const frameRepairs = [];
+    for (const d of dets) {
+      if (d.repaired === 0) { repair.readsPlain++; continue; }
+      repair.readsRepaired++;
+      if (d.repaired === 2) repair.readsList++;
+      frameRepairs.push({ payload: d.payload, repaired: d.repaired, pos: [d.repairPos0, d.repairPos1].filter((x) => x >= 0) });
+      const rp = repair.repairedPayloads[d.payload] || (repair.repairedPayloads[d.payload] = { repaired: d.repaired, pos: [d.repairPos0, d.repairPos1].filter((x) => x >= 0), frames: 0 });
+      rp.frames++;
+    }
     const gotSet = new Set(dets.map((d) => d.payload));
     const exp = Array.isArray(frame.meta.expectedPayloads) ? frame.meta.expectedPayloads : [];
     for (const p of gotSet) {
@@ -133,6 +151,7 @@ export function replayTape(parsed, workerFlagsMask = 0, opts = {}) {
         tFrameMs: frame.meta.tFrameMs,
         reads: dets.length,
         payloads: [...gotSet],
+        repairs: frameRepairs,
         gyro: extractGyroRate(frame.meta.sensorSample, gyroMapId),
       };
       if (flowEnabled) {
@@ -178,9 +197,16 @@ export function replayTape(parsed, workerFlagsMask = 0, opts = {}) {
     firstSeen,
     // AT7 additions
     meanReadsPerFrame,
+    // R3 additions: decoder repair counters, repaired vs plain final reads, repaired payload tags
+    repair,
   };
   if (perFrameRows) out.perFrame = perFrameRows;
   return out;
+}
+
+/** R3 (`checksumRepair`): one-line repair summary (counters + repaired vs plain final reads). */
+export function formatRepairLine(r) {
+  return `checksumRepair: attempted=${r.attempted} accepted=${r.accepted} ambiguous=${r.ambiguous} rejected=${r.rejected} skipped=${r.skipped} | reads repaired=${r.readsRepaired} (list ${r.readsList}) plain=${r.readsPlain}`;
 }
 
 /**
@@ -202,7 +228,8 @@ export function formatPerFrameTable(rep) {
     const g = r.gyro
       ? `${r.gyro.wPanDps ?? '-'}/${r.gyro.wPitchDps ?? '-'}/${r.gyro.wRollDps ?? '-'}`
       : '-';
-    const payloads = r.payloads.length ? r.payloads.join(',') : '-';
+    const rmap = new Map((r.repairs || []).map((x) => [x.payload, x.repaired]));
+    const payloads = r.payloads.length ? r.payloads.map((p) => (rmap.has(p) ? `${p}[R${rmap.get(p)}]` : p)).join(',') : '-';
     if (hasFlow) {
       const fdx = Number.isFinite(r.flowDx) ? r.flowDx.toFixed(2).padStart(7) : '-'.padStart(7);
       const fdy = Number.isFinite(r.flowDy) ? r.flowDy.toFixed(2).padStart(7) : '-'.padStart(7);
@@ -214,6 +241,7 @@ export function formatPerFrameTable(rep) {
     }
   }
   lines.push(`meanReadsPerFrame=${rep.meanReadsPerFrame}`);
+  if (rep.repair) lines.push(formatRepairLine(rep.repair));
   return lines.join('\n');
 }
 
@@ -290,6 +318,10 @@ if (typeof process !== 'undefined' && process.argv[1] && process.argv[1].endsWit
     `Replay ${tapePath}: frames=${rep.frameCount} golden=${rep.goldenMatched}/${rep.goldenTotal} ` +
     `extra=${rep.extraDecoded} p50=${rep.p50Ms}ms p95=${rep.p95Ms}ms -> ${rep.pass ? 'PASS' : 'FAIL'}`
   );
+  console.log(formatRepairLine(rep.repair));
+  for (const [p, r] of Object.entries(rep.repair.repairedPayloads)) {
+    console.log(`  repaired ${p}: R${r.repaired} symbol(s) ${r.pos.join(',') || '-'} in ${r.frames} frame(s)`);
+  }
   if (perFrame) {
     console.log(formatPerFrameTable(rep));
   }

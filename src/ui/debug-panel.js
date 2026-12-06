@@ -20,7 +20,7 @@ import {
   setFlag,
   toWorkerMask,
   resetToDefaults,
-} from '../flags.js?v=17';
+} from '../flags.js?v=19';
 
 export const WALL_NORTH_STAR_SEC = 1;
 export const WALL_MILESTONE_SEC = 4;
@@ -320,6 +320,7 @@ export function mountDebugPanel(container, deps) {
     { key: 'anchor', label: 'decodeAnchor err', id: 'dbg-live-anchor' },
     { key: 'theta', label: 'θ / agree', id: 'dbg-live-theta' },
     { key: 'plate', label: 'plateSolve', id: 'dbg-live-plate' },
+    { key: 'repair', label: 'checksumRepair', id: 'dbg-live-repair' },
   ]);
   live.camera = makeLiveSection('camera', 'Camera / Exposure', [
     { key: 'crop', label: 'cropFollowRoi', id: 'dbg-live-crop' },
@@ -489,6 +490,7 @@ export function mountDebugPanel(container, deps) {
    * snap.decodeAnchor: { on, errX, errY, errPx }
    * snap.blurGate: { on, modules, dps, warn, skip }
    * snap.plate: { on, stage, locks, rmsPx, pitchPx, assigned, moved, rejected } (AS2 plateSolve)
+   * snap.repair: { on, attempted, accepted, ambiguous, rejected, skipped, readsRepaired, readsPlain } (R3 checksumRepair)
    * snap.lucky: { on, decision, sent, deferred, hopeless, forced, roiDropped } (AS1 luckyFrames)
    * snap.cropFollow: { on, x, y, w, h, srcW, srcH }
    * snap.hudStats: { on, p95, lockMs, ppm, speed, zoom, exp }
@@ -503,7 +505,13 @@ export function mountDebugPanel(container, deps) {
     const showDecode = !!(da && da.on);
     const ps = snap.plate;
     const showPlate = !!(ps && ps.on);
-    showSec(live.decode, showDecode || showPlate);
+    const rp = snap.repair;
+    const showRepair = !!(rp && rp.on);
+    showSec(live.decode, showDecode || showPlate || showRepair);
+    if (live.decode.nodes.repair) {
+      if (!showRepair) setText(live.decode.nodes.repair, 'off');
+      else setText(live.decode.nodes.repair, `att ${rp.attempted | 0} · ok ${rp.accepted | 0} · ambig ${rp.ambiguous | 0} · rej ${rp.rejected | 0} · skip ${rp.skipped | 0} · reads R/plain ${rp.readsRepaired | 0}/${rp.readsPlain | 0}`);
+    }
     if (live.decode.nodes.plate) {
       if (!showPlate) setText(live.decode.nodes.plate, 'off');
       else {

@@ -1,6 +1,7 @@
 import { startCamera, stopCamera, setTorch, listVideoDevices, getExposureInfo, setExposure, pickBackCameras, resPresetSize, cycleResPreset, formatGrantedRes, DEFAULT_RES_PRESET } from '../camera.js?v=9';
-import { isOn, setFlag, describe, toWorkerMask, WORKER_FLAG_BITS, resetToDefaults, applyTransientDefaults } from '../flags.js?v=17';
-import { mountDebugPanel } from '../ui/debug-panel.js?v=17';
+import { isOn, setFlag, describe, toWorkerMask, WORKER_FLAG_BITS, resetToDefaults, applyTransientDefaults } from '../flags.js?v=19';
+import { mountDebugPanel } from '../ui/debug-panel.js?v=19';
+import { createRepairView, noteRepairMessage, collectRepairTags, accumulateRepairTags, drawRepairMarker } from '../util/repair-stats.js';
 import { buildDebugPipelineSlot, bindDebugPipeline, renderDebugPipeline } from '../ui/debug-pipeline.js?v=12';
 import { mountTapeHelp } from '../ui/tape-help.js';
 import { createOrientationTracker, extractPanTiltRollDeg } from './orient.js?v=16';
@@ -215,6 +216,8 @@ let tapeRecording = false;
 let tapeInFlight = 0;
 let lastTapeStem = '';
 const tapePayloads = new Set();
+const tapeRepairs = new Map(); // R3 (`checksumRepair`): payload -> first repair tag seen while recording
+const repairView = createRepairView();
 
 // Sync B6 config inputs with active mapper config
 selToteOrient.value = mapper.cfg.toteOrientation;
@@ -313,6 +316,7 @@ const debugSnap = {
   blurGate: { on: 0, modules: 0, dps: 0, warn: 0, skip: 0 },
   lucky: { on: 0, decision: 0, sent: 0, deferred: 0, hopeless: 0, forced: 0, roiDropped: 0 },
   plate: { on: 0, stage: 0, locks: 0, rmsPx: 0, pitchPx: 0, assigned: 0, moved: 0, rejected: 0 },
+  repair: { on: 0, attempted: 0, accepted: 0, ambiguous: 0, rejected: 0, skipped: 0, readsRepaired: 0, readsPlain: 0 },
   cropFollow: { on: 0, x: 0, y: 0, w: 0, h: 0, srcW: 0, srcH: 0 },
   hudStats: { on: 0, p95: 0, lockMs: 0, ppm: 0, speed: '', zoom: '', exp: '' },
   arWall: { on: 0, state: 'LOST' },
@@ -466,6 +470,8 @@ worker.onmessage = (ev) => {
           ? msg.detections.map((d) => d.payload).filter(Boolean)
           : (msg.payload ? [msg.payload] : []);
         for (let i = 0; i < detPayloads.length; i++) tapePayloads.add(detPayloads[i]);
+        const tapeRepairRows = collectRepairTags(msg.detections);
+        accumulateRepairTags(tapeRepairs, tapeRepairRows);
         tapeInFlight++;
         tapeRecorder.pushFrame({
           frameId: msg.frameId || 0,
@@ -477,6 +483,7 @@ worker.onmessage = (ev) => {
           cropY: msg.cropY || 0,
           luma: retView,
           expectedPayloads: detPayloads,
+          repairs: tapeRepairRows,
           sensorSample: {
             q: [qNow[0], qNow[1], qNow[2], qNow[3]],
             wPanDps: stNow.wPanDps,
@@ -545,6 +552,7 @@ worker.onmessage = (ev) => {
   const dets = Array.isArray(msg.detections) && msg.detections.length > 0
     ? msg.detections
     : (msg.detected === 1 && msg.payload ? [msg] : []);
+  noteRepairMessage(repairView, msg, dets); // R3 (`checksumRepair`) counters + repaired/plain read tally
 
   let gotNewCell = false;
   let frameEpoch = standoffEpoch;
@@ -832,6 +840,8 @@ function drawCameraHud(footprint, status) {
       camHudCtx.fillRect(bx, by - fs - 4, tw + 10, fs + 8);
       camHudCtx.fillStyle = '#86efac';
       camHudCtx.fillText(d.payload, bx + 5, by - 2);
+      // R3 (`checksumRepair`): amber R1 (single-erasure) / R2 (list decode) badge on repaired reads
+      if ((d.repaired | 0) !== 0) drawRepairMarker(camHudCtx, box.x + box.w, box.y, d.repaired | 0, fs);
     }
 
     if (fm && dets.length === 0 && msg.roiConfidence >= 0.55 && msg.roiW > 0 && msg.roiH > 0) {
@@ -1752,6 +1762,7 @@ btnTape.addEventListener('click', () => {
   if (!tapeRecording) {
     tapeRecorder.start();
     tapePayloads.clear();
+    tapeRepairs.clear();
     tapeInFlight = 0;
     tapeRecording = true;
     btnTape.classList.add('active');
@@ -1769,6 +1780,8 @@ if (btnTapeSidecar) {
     const rawDist = inpTapeDistance && inpTapeDistance.value !== '' ? inpTapeDistance.value : Math.round(mapper.stance.d);
     const sidecar = buildPlainTapeSidecar({
       payloads: tapePayloads,
+      repairs: tapeRepairs,
+      repairStats: repairView,
       device: (typeof navigator !== 'undefined' && navigator.userAgent) || '',
       lighting: inpTapeLighting ? inpTapeLighting.value : '',
       distanceIn: rawDist,
@@ -1945,6 +1958,15 @@ function maybeUpdateDebugPanel(now) {
   pl.assigned = plate.nAssigned;
   pl.moved = plate.nReassigned;
   pl.rejected = plate.nRejected + plate.nFrameInconsistent;
+  const rp = debugSnap.repair; // R3 (`checksumRepair`)
+  rp.on = (isOn('checksumRepair') || repairView.attempted > 0 || repairView.readsRepaired > 0) ? 1 : 0;
+  rp.attempted = repairView.attempted;
+  rp.accepted = repairView.accepted;
+  rp.ambiguous = repairView.ambiguous;
+  rp.rejected = repairView.rejected;
+  rp.skipped = repairView.skipped;
+  rp.readsRepaired = repairView.readsRepaired;
+  rp.readsPlain = repairView.readsPlain;
   const lk = debugSnap.lucky;
   lk.on = isOn('luckyFrames') ? 1 : 0;
   lk.decision = lucky.decision;

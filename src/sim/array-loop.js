@@ -94,6 +94,39 @@ export function flagsFromNames(names) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// R3 (`checksumRepair`) visibility: decoder repair counters and repaired-vs-plain final reads per recorded run
+// ---------------------------------------------------------------------------------------------
+const REPAIR_TOTALS = { runs: 0, attempted: 0, accepted: 0, ambiguous: 0, rejected: 0, skipped: 0, readsRepaired: 0, readsPlain: 0, repairedWrong: 0 };
+
+export function resetRepairTotals() {
+  for (const k of Object.keys(REPAIR_TOTALS)) REPAIR_TOTALS[k] = 0;
+}
+
+export function getRepairTotals() {
+  return { ...REPAIR_TOTALS };
+}
+
+function summariseRepair(ws, frames) {
+  const c = ws.consensus.c128;
+  const r = {
+    attempted: c.repairAttempted, accepted: c.repairAccepted, ambiguous: c.repairAmbiguous,
+    rejected: c.repairRejected, skipped: c.repairSkipped, readsRepaired: 0, readsPlain: 0, repairedWrong: 0,
+  };
+  for (const fr of frames) {
+    for (const d of fr.dets) {
+      if (!d.repaired) r.readsPlain++;
+      else {
+        r.readsRepaired++;
+        if (d.truthCell < 0) r.repairedWrong++;
+      }
+    }
+  }
+  REPAIR_TOTALS.runs++;
+  for (const k of Object.keys(r)) REPAIR_TOTALS[k] += r[k];
+  return r;
+}
+
+// ---------------------------------------------------------------------------------------------
 // Small quaternion helpers (allocation is fine here: tool code)
 // ---------------------------------------------------------------------------------------------
 
@@ -282,6 +315,7 @@ export function recordStandbackRun(o = {}) {
         prefixOk: d.prefixOk,
         consensusCount: d.consensusCount,
         x0: d.x0, y0: d.y0, x1: d.x1, y1: d.y1,
+        repaired: d.repaired | 0,
         truthCell: payloadToCell.has(d.payload) ? payloadToCell.get(d.payload) : -1,
       });
     }
@@ -305,6 +339,7 @@ export function recordStandbackRun(o = {}) {
     durationSec,
     workerMask,
     frames,
+    repair: summariseRepair(ws, frames),
     poseAt,
     aimOnWall,
   };
@@ -720,6 +755,7 @@ export function runArrayLoop(run, sensors, o = {}) {
     const r1 = (x) => (x === null ? null : Math.round(x * 10) / 10);
     return {
       flags: Object.keys(flags).filter((k) => flags[k]),
+      repair: run.repair,
       detections: m.detections,
       placed: m.placed,
       correct: m.correct,
@@ -816,6 +852,7 @@ export function recordSlideRun(o = {}) {
         cy: d.roiCenterY,
         lenPx: d.roiMajorLen,
         prefixOk: d.prefixOk,
+        repaired: d.repaired | 0,
         truthCell: payloadToCell.has(d.payload) ? payloadToCell.get(d.payload) : -1,
       });
     }
@@ -826,7 +863,7 @@ export function recordSlideRun(o = {}) {
       dets,
     };
   }
-  return { kind: 'slide', presetId, scene, seed, width, height, fps, hfovDeg: preset.hfovDeg, durationSec, workerMask, frames };
+  return { kind: 'slide', presetId, scene, seed, width, height, fps, hfovDeg: preset.hfovDeg, durationSec, workerMask, frames, repair: summariseRepair(ws, frames) };
 }
 
 /**
@@ -945,6 +982,7 @@ export function runSlideLoop(run, o = {}) {
     const sorted = drift.slice().sort((a, b) => a - b);
     const r1 = (x) => Math.round(x * 10) / 10;
     return {
+      repair: run.repair,
       detections: m.detections,
       placed: m.placed,
       correct: m.correct,

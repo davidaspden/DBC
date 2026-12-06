@@ -31,9 +31,10 @@ import {
   DEFAULT_RES_PRESET,
 } from './camera.js';
 import { ROI_CONFIDENCE_THRESHOLD } from './worker/roi.js';
-import { isOn, setFlag, describe, toWorkerMask, resetToDefaults } from './flags.js?v=17';
+import { isOn, setFlag, describe, toWorkerMask, resetToDefaults } from './flags.js?v=19';
 import { describeSimFlags, setSimFlag } from './sim/simflags.js';
-import { mountDebugPanel } from './ui/debug-panel.js?v=17';
+import { mountDebugPanel } from './ui/debug-panel.js?v=19';
+import { createRepairView, noteRepairMessage, collectRepairTags, accumulateRepairTags, drawRepairMarker } from './util/repair-stats.js';
 import { bindDebugPipeline, ensureDebugPipelineStyles, renderDebugPipeline } from './ui/debug-pipeline.js?v=12';
 import { mountTapeHelp } from './ui/tape-help.js';
 import { formatExposureLabel } from './capture/exposure.js';
@@ -222,6 +223,8 @@ const app = {
   tapeInFlight: 0,
   lastTapeStem: '',
   tapePayloads: new Set(),
+  tapeRepairs: new Map(),
+  repairView: createRepairView(),
   lastCropX: 0,
   lastCropY: 0,
   lastCropW: 0,
@@ -911,6 +914,8 @@ function handleWorkerMessage(event) {
           ? msg.detections.map((d) => d.payload).filter(Boolean)
           : (msg.payload ? [msg.payload] : []);
         for (let i = 0; i < detPayloads.length; i++) app.tapePayloads.add(detPayloads[i]);
+        const tapeRepairRows = collectRepairTags(msg.detections);
+        accumulateRepairTags(app.tapeRepairs, tapeRepairRows);
         app.tapeInFlight++;
         app.tapeRecorder.pushFrame({
           frameId: msg.frameId || 0,
@@ -922,6 +927,7 @@ function handleWorkerMessage(event) {
           cropY: msg.cropY || 0,
           luma: returnedView,
           expectedPayloads: detPayloads,
+          repairs: tapeRepairRows,
         }).then(() => {
           app.tapeInFlight = Math.max(0, app.tapeInFlight - 1);
           if (!app.tapeRecorder) return;
@@ -1071,6 +1077,7 @@ function updateTelemetryHUD(msg, now) {
   const dets = Array.isArray(msg.detections) && msg.detections.length > 0
     ? msg.detections
     : (msg.detected === 1 && msg.payload ? [msg] : []);
+  noteRepairMessage(app.repairView, msg, dets); // R3 (`checksumRepair`) counters + repaired/plain read tally
 
   if (dets.length > 0) {
     let newestDet = null;
@@ -1204,6 +1211,17 @@ function redispatchStaticIfNeeded() {
   }
 }
 
+function copyRepairSnap(dst, v, flagOn) {
+  dst.on = flagOn || v.attempted > 0 || v.readsRepaired > 0 ? 1 : 0;
+  dst.attempted = v.attempted;
+  dst.accepted = v.accepted;
+  dst.ambiguous = v.ambiguous;
+  dst.rejected = v.rejected;
+  dst.skipped = v.skipped;
+  dst.readsRepaired = v.readsRepaired;
+  dst.readsPlain = v.readsPlain;
+}
+
 function updateDebugPanelLive(msg, now) {
   const panel = app.debugPanel;
   if (!panel || !app.debugSnap) return;
@@ -1252,6 +1270,7 @@ function updateDebugPanelLive(msg, now) {
 
   snap.arWall.on = 0;
   snap.arCompose.on = 0;
+  copyRepairSnap(snap.repair, app.repairView, isOn('checksumRepair'));
 
   const grid = app.uboatGrid;
   if (grid) {
@@ -1288,6 +1307,7 @@ function mountIndexDebugPanel() {
     hudStats: { on: 0, p95: 0, lockMs: 0, ppm: 0, speed: '', zoom: '', exp: '' },
     arWall: { on: 0, state: 'LOST' },
     arCompose: { on: 0, composeMs: 0 },
+    repair: { on: 0, attempted: 0, accepted: 0, ambiguous: 0, rejected: 0, skipped: 0, readsRepaired: 0, readsPlain: 0 },
     theta: 0,
     agree: 0,
     wall: {
@@ -1514,6 +1534,8 @@ function drawHudOverlay(msg) {
       ctx.fillRect(box.x, labelY - 15, textW, 18);
       ctx.fillStyle = boxColor;
       ctx.fillText(tag, box.x + 5, labelY - 2);
+      // R3 (`checksumRepair`): amber R1 (single-erasure) / R2 (list decode) badge on repaired reads
+      if ((d.repaired | 0) !== 0) drawRepairMarker(ctx, box.x + box.w, box.y, d.repaired | 0, 12);
     }
     return;
   }
@@ -2207,6 +2229,7 @@ if (app.tapeRecordEnabled && els.btnTape && app.tapeRecorder) {
     if (!app.tapeRecording) {
       app.tapeRecorder.start();
       app.tapePayloads.clear();
+      app.tapeRepairs.clear();
       app.tapeInFlight = 0;
       app.tapeRecording = true;
       els.btnTape.classList.add('active');
@@ -2221,6 +2244,8 @@ if (app.tapeRecordEnabled && els.btnTape && app.tapeRecorder) {
       app.lastTapeStem = stem;
       const sidecar = buildPlainTapeSidecar({
         payloads: app.tapePayloads,
+        repairs: app.tapeRepairs,
+        repairStats: app.repairView,
         device: (typeof navigator !== 'undefined' && navigator.userAgent) || '',
         lighting: els.inpTapeLighting ? els.inpTapeLighting.value : '',
         distanceIn: els.inpTapeDistance ? els.inpTapeDistance.value : '',
