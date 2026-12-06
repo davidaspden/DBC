@@ -48,6 +48,7 @@ export const WARN_FLAG_NAMES = Object.freeze([
 export const FLAG_DEFS = Object.freeze([
   // Platform
   { name: 'tapeRecord',          bit: null,                                  default: false, item: 'GR3',  group: 'camera', reload: true,  desc: 'Record raw Y-plane + sensor tapes (.dbct) for Node replay' },
+  { name: 'tapeCompact',         bit: null,                                  default: false, item: 'ZIG-36', group: 'camera', desc: 'Compact floor tapes: 4x context frame + full-res RoI crops, keep frames on change (needs a tape to be recording)' },
 
   // Stream W — Worker / Decoder
   { name: 'vertFallback',        bit: WORKER_FLAG_BITS.vertFallback,         default: false, item: 'W1',   group: 'decode',  desc: 'Full-width vertical fallback scanlines (S3)' },

@@ -1233,6 +1233,24 @@ export function extractMultiDetections(state) {
 }
 
 /**
+ * ZIG-36 (`tapeCompact`): this frame's Stage 1 cluster boxes as `Int32Array[x, y, w, h, ...]`
+ * (full-frame px). Built only when the main thread asks (`msg.tapeRois === true`) while a compact
+ * tape is recording, outside the decode path; it does not touch decode state.
+ */
+export function extractTapeRois(state) {
+  const roi = state.roi;
+  const n = roi.clusterCount | 0;
+  const out = new Int32Array(n * 4);
+  for (let c = 0; c < n; c++) {
+    out[c * 4] = roi.clusterX[c];
+    out[c * 4 + 1] = roi.clusterY[c];
+    out[c * 4 + 2] = roi.clusterW[c];
+    out[c * 4 + 3] = roi.clusterH[c];
+  }
+  return out;
+}
+
+/**
  * Builds an intermediate pipeline debug snapshot ONLY when `msg.debug === true`.
  * When multi-barcode detections exist, re-samples Detection #0's exact center scanline
  * (and collects center scanlines across all decoded detections) so Debug View never shows
@@ -1533,6 +1551,8 @@ if (
       const payloadHex = decoded === 1 ? extractPayloadHex(workerResult) : null;
       const symbolsHex = decoded === 1 ? extractSymbolsHex(workerResult) : null;
       const debug = msg.debug ? buildDebugSnapshot(luma, width, height, workerState, workerResult) : null;
+      // ZIG-36 (`tapeCompact`): Stage 1 cluster boxes for compact tape crops, only while a compact tape records
+      const tapeRois = msg.tapeRois === true ? extractTapeRois(workerState) : null;
 
       self.postMessage(
         {
@@ -1579,6 +1599,7 @@ if (
           flowConf: workerResult.flowConf,
           flowTiles: workerResult.flowTiles,
           debug,
+          tapeRois,
           buffer,
         },
         [buffer]

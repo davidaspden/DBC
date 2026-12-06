@@ -58,3 +58,17 @@ Use the WebGL 4×4 tote-wall simulator to export deterministic synthetic `.dbct`
 - [`docs/floor-capture-kit.md`](floor-capture-kit.md) — Galaxy A53 5G floor capture checklist and sidecar JSON schema.
 - [`docs/ar-replay.md`](ar-replay.md) — Offline AR replay & scoring options.
 - [`tools/tape-format.md`](../tools/tape-format.md) — Binary `.dbct` v1 and `meta.ar` format specification.
+
+## Compact tapes and flag combos (ZIG-36)
+
+Tick **Compact** in the tape panel (default from the `tapeCompact` flag) to store a 4x context frame
+plus full-res RoI crops, and only frames that changed. That is roughly a third of the full-frame size
+on floor sweeps (about 10–16 MB per second at 1080x1920), so one tape per one-second sweep is cheap.
+
+Replay one tape across several worker-flag combos and compare what each gained or lost against the first:
+
+```bash
+node tools/replay.mjs dbc-tape.dbct --worker-flags=0 --worker-flags=live --worker-flags=0x10000000
+```
+
+`live` uses the flags recorded with the tape (header `meta.workerFlags` or frame `meta.live.flags`).
