@@ -52,9 +52,13 @@ test('sim.html: 720 / 1080 / 4K with a portrait/landscape toggle, using the shar
 
 test('sim.html: every preset still resolves to applyResolution and no preset code touches the removed select', () => {
   assert.ok(!script.includes('selRes'));
-  const ids = [...html.matchAll(/<option value="((?:a53|tele|full|fc)[a-z0-9-]*)"/g)].map((m) => m[1]);
-  assert.equal(ids.length, 9);
+  const presetBlock = html.slice(html.indexOf('id="sel-preset"'), html.indexOf('id="sel-path"'));
+  const ids = [...presetBlock.matchAll(/<option value="([a-z0-9-]+)"/g)].map((m) => m[1]);
+  assert.equal(ids.length, 10);
   for (const id of ids) assert.ok(script.includes(`name === '${id}'`), id);
+  assert.ok(html.includes('id="sel-shake"'));
+  for (const lv of ['off', 'mild', 'rough', 'brutal']) assert.ok(html.includes(`value="${lv}"`), lv);
+  assert.match(script, /import \{[^}]*sampleCameraPose[^}]*\} from '\.\/src\/sim\/paths\.js\?v=1'/);
 });
 
 test('sim.html: shared flag presets + debug card wired to the sim worker output', () => {
@@ -71,7 +75,7 @@ test('sim.html: shared flag presets + debug card wired to the sim worker output'
 test('sim.html: worker posts still carry the flag mask, one frame site, cache-busted modules', () => {
   assert.equal((script.match(/worker\.postMessage\(\s*\{\s*type:\s*'frame'/g) || []).length, 1);
   assert.ok(script.includes('flags: toWorkerMask()'));
-  assert.match(script, /labs-panel\.js\?v=2'/);
+  assert.match(script, /labs-panel\.js\?v=3'/);
 });
 
 // ---- labs-panel compact mode (workerFlags: false) with a fake DOM -------------------------------

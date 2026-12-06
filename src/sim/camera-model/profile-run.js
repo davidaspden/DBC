@@ -64,6 +64,8 @@ export function createProfileRun(spec, seed, workerMask, o) {
     distanceIn: spec.distanceIn,
     speedInPerSec: spec.speed,
     jitter: spec.jitter,
+    shake: spec.shake || 'off',
+    seed: spec.seed ?? (spec.seeds && spec.seeds[0]) ?? 1,
     loop: spec.loop !== false,
     manualPose: spec.manualPose || undefined,
   };

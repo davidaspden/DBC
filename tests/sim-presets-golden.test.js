@@ -14,6 +14,7 @@ import {
   FC_PRESET_IDS,
   getPreset,
   createSceneForPreset,
+  SHAKE_PRESET_IDS,
 } from '../src/sim/presets.js';
 import { encodeCode128B } from '../src/sim/label.js';
 
@@ -70,6 +71,25 @@ test('Golden preset values remain bit-for-bit identical across original, FC and 
     assert.equal(sc.label.heightIn, expected.labelHeightIn);
   }
   assert.deepEqual(SIM_PRESETS['full-wall'].manualPose, { x: 0, y: 0, z: 52, yawDeg: 0, pitchDeg: 0, rollDeg: 0 });
+  // existing presets stay shake-off (or omit the field) so goldens stay bit-identical
+  for (const id of [...ORIGINAL_PRESET_IDS, ...FC_PRESET_IDS]) {
+    assert.equal(getPreset(id).shake || 'off', 'off', id);
+  }
+});
+
+test('Rough hand preset is tele 70 in at 200 in/s with shake rough, and is not in the original/FC golden lists', () => {
+  assert.deepEqual([...SHAKE_PRESET_IDS], ['rough-hand']);
+  const p = getPreset('rough-hand');
+  assert.equal(p.pathId, 'pan-snake');
+  assert.equal(p.distanceIn, 70);
+  assert.equal(p.hfovDeg, 26);
+  assert.equal(p.speedInPerSec, 200);
+  assert.equal(p.shake, 'rough');
+  assert.equal(p.jitter, 0.15);
+  assert.equal(p.fcMode, true);
+  assert.equal(p.labelHeightIn, 3.5);
+  assert.ok(!ORIGINAL_PRESET_IDS.includes('rough-hand'));
+  assert.ok(!FC_PRESET_IDS.includes('rough-hand'));
 });
 
 test('SIM_PRESETS matches sim.html applyPreset() values verbatim', () => {

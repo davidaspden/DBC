@@ -16,6 +16,7 @@ import {
   computeCode128Modules,
   mulberry32,
 } from './label.js';
+import { sampleHandShake, normalizeShake } from './hand-shake.js';
 
 export const TOTE_WIDTH_IN = 14;
 export const TOTE_HEIGHT_IN = 16;
@@ -373,6 +374,9 @@ export const PATH_DEFINITIONS = [
   { id: 'manual', label: 'Manual Drag / Zoom', lengthIn: 0 },
 ];
 
+// Reusable shake output (zero per-frame allocations in sampleCameraPose).
+const SHAKE_OUT = { yawDeg: 0, pitchDeg: 0, rollDeg: 0, zIn: 0, pathIn: 0, speedScale: 0 };
+
 // T3: optional measured-motion generator `(tSec) => { yawDeg, pitchDeg, rollDeg }`. `null` by default,
 // so `sampleCameraPose` is bit-identical to before unless `setMeasuredMotionHook` is called (flag `simMeasuredMotion`).
 let measuredMotionHook = null;
@@ -411,6 +415,8 @@ export function unregisterExtraPath(id) {
  *   distanceIn: number,
  *   speedInPerSec: number,
  *   jitter?: number,
+ *   shake?: 'off' | 'mild' | 'rough' | 'brutal',
+ *   seed?: number,
  *   loop?: boolean,
  *   manualPose?: { x: number, y: number, z: number, yawDeg: number, pitchDeg: number, rollDeg: number }
  * }} cfg
@@ -427,13 +433,25 @@ export function sampleCameraPose(pathId, tSec, cfg) {
 
   if (pathId === 'manual') {
     const m = cfg.manualPose || { x: 0, y: 0, z: zBase, yawDeg: 0, pitchDeg: 0, rollDeg: 0 };
+    let yawDeg = m.yawDeg || 0;
+    let pitchDeg = m.pitchDeg || 0;
+    let rollDeg = m.rollDeg || 0;
+    let z = m.z ?? zBase;
+    const shakeLevel = normalizeShake(cfg.shake);
+    if (shakeLevel !== 'off') {
+      sampleHandShake(tSec, shakeLevel, cfg.seed ?? 1, SHAKE_OUT);
+      yawDeg += SHAKE_OUT.yawDeg;
+      pitchDeg += SHAKE_OUT.pitchDeg;
+      rollDeg += SHAKE_OUT.rollDeg;
+      z += SHAKE_OUT.zIn;
+    }
     return {
       x: m.x,
       y: m.y,
-      z: m.z ?? zBase,
-      yawDeg: m.yawDeg || 0,
-      pitchDeg: m.pitchDeg || 0,
-      rollDeg: m.rollDeg || 0,
+      z: Math.max(4, z),
+      yawDeg,
+      pitchDeg,
+      rollDeg,
       targetX: m.x,
       targetY: m.y,
       speedInPerSec: 0,
@@ -512,6 +530,22 @@ export function sampleCameraPose(pathId, tSec, cfg) {
     rollDeg += jitter * (3.2 * Math.sin(tSec * 2.2 + 0.7) + 1.2 * Math.cos(tSec * 5.7));
   }
 
+  // Jagged hand-shake (default off): seeded step jolts + high-frequency noise + path surges.
+  // When shake is off this block is a no-op, so poses stay bit-identical to the jitter-only model.
+  const shakeLevel = normalizeShake(cfg.shake);
+  let speedScale = 1;
+  if (shakeLevel !== 'off') {
+    sampleHandShake(tSec, shakeLevel, cfg.seed ?? 1, SHAKE_OUT);
+    yawDeg += SHAKE_OUT.yawDeg;
+    pitchDeg += SHAKE_OUT.pitchDeg;
+    rollDeg += SHAKE_OUT.rollDeg;
+    z += SHAKE_OUT.zIn;
+    x += s.vx * SHAKE_OUT.pathIn;
+    y += s.vy * SHAKE_OUT.pathIn;
+    speedScale = 1 + SHAKE_OUT.speedScale;
+  }
+
+  const instSpeed = finished ? 0 : activeSpeed * speedScale;
   return {
     x,
     y,
@@ -521,10 +555,10 @@ export function sampleCameraPose(pathId, tSec, cfg) {
     rollDeg,
     targetX: s.x,
     targetY: s.y,
-    speedInPerSec: finished ? 0 : activeSpeed,
-    vxInPerSec,
-    vyInPerSec,
-    alongScanSpeedInPerSec: Math.abs(vyInPerSec), // Ladder label: vertical motion smears bars; horizontal is harmless
+    speedInPerSec: instSpeed,
+    vxInPerSec: s.vx * instSpeed,
+    vyInPerSec: s.vy * instSpeed,
+    alongScanSpeedInPerSec: Math.abs(s.vy * instSpeed), // Ladder label: vertical motion smears bars; horizontal is harmless
     progress,
     durationSec,
     finished,
@@ -571,18 +605,27 @@ export function sampleBottomRowPose(pitchDeg, tSec = 0, cfg = {}) {
   const targetX = Number.isFinite(cfg.targetX) ? cfg.targetX : 0;
   const targetY = Number.isFinite(cfg.targetY) ? cfg.targetY : defaultTargetY;
   const pRad = resolvedPitch * DEG2RAD;
-  const yawDeg = Number.isFinite(cfg.yawDeg) ? cfg.yawDeg : 0;
-  const rollDeg = Number.isFinite(cfg.rollDeg) ? cfg.rollDeg : 0;
+  let yawDeg = Number.isFinite(cfg.yawDeg) ? cfg.yawDeg : 0;
+  let rollDeg = Number.isFinite(cfg.rollDeg) ? cfg.rollDeg : 0;
   const x = targetX;
   const y = targetY - zBase * Math.sin(pRad);
-  const z = Math.max(4, zBase * Math.cos(pRad));
+  let z = Math.max(4, zBase * Math.cos(pRad));
+  let pitchOut = resolvedPitch;
+  const shakeLevel = normalizeShake(cfg.shake);
+  if (shakeLevel !== 'off') {
+    sampleHandShake(tSec, shakeLevel, cfg.seed ?? 1, SHAKE_OUT);
+    yawDeg += SHAKE_OUT.yawDeg;
+    pitchOut += SHAKE_OUT.pitchDeg;
+    rollDeg += SHAKE_OUT.rollDeg;
+    z = Math.max(4, z + SHAKE_OUT.zIn);
+  }
 
   return {
     x,
     y,
     z,
     yawDeg,
-    pitchDeg: resolvedPitch,
+    pitchDeg: pitchOut,
     rollDeg,
     targetX,
     targetY,

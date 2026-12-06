@@ -312,6 +312,9 @@
               <option value="fc-30-1x-fail">FC 3.5″ 30″ 1× Fail</option>
               <option value="fc-jitter-hard">FC 3.5″ Hard Jitter</option>
             </optgroup>
+            <optgroup label="Hand shake">
+              <option value="rough-hand">Rough hand — 70″ tele 200 in/s</option>
+            </optgroup>
           </select>
         </div>
         <div class="field">
@@ -402,6 +405,18 @@
         </div>
         <div class="field">
           <div class="field-top">
+            <label for="sel-shake">Jagged hand-shake</label>
+            <span id="lbl-shake" class="field-val mono">Off</span>
+          </div>
+          <select id="sel-shake">
+            <option value="off" selected>Off — smooth sinusoid only</option>
+            <option value="mild">Mild — occasional jolts</option>
+            <option value="rough">Rough — jerky roll and tilt</option>
+            <option value="brutal">Brutal — hard spikes and surges</option>
+          </select>
+        </div>
+        <div class="field">
+          <div class="field-top">
             <label for="rng-shadow">Shadow gradient</label>
             <span id="lbl-shadow" class="field-val mono">35%</span>
           </div>
@@ -458,13 +473,13 @@
       createWallCells,
       computeOptics,
       sampleCameraPose,
-    } from './src/sim/paths.js';
+    } from './src/sim/paths.js?v=1';
     import { createWebGLWallRenderer } from './src/sim/webgl-wall.js';
     import { describe as describeFlags, toWorkerMask, setFlag } from './src/flags.js';
     import { describeSimFlags, setSimFlag, isSimOn } from './src/sim/simflags.js';
     import { readTapeSensors, registerTapePath } from './src/sim/tape-pose.js?v=1';
     import { enableMeasuredMotion, disableMeasuredMotion, getActiveMotionGenerator, legacyJitterModel, validateMotionModel } from './src/sim/measured-motion.js';
-    import { mountLabsPanel } from './src/sim/labs-panel.js?v=2';
+    import { mountLabsPanel } from './src/sim/labs-panel.js?v=3';
     import { resPresetSize } from './src/camera.js?v=10';
     import { mountDebugPanel } from './src/ui/debug-panel.js?v=21';
     import { buildDebugPipelineSlot, bindDebugPipeline, renderDebugPipeline } from './src/ui/debug-pipeline.js?v=13';
@@ -524,6 +539,8 @@
     const lblShutter = document.getElementById('lbl-shutter');
     const rngJitter = document.getElementById('rng-jitter');
     const lblJitter = document.getElementById('lbl-jitter');
+    const selShake = document.getElementById('sel-shake');
+    const lblShake = document.getElementById('lbl-shake');
     const rngShadow = document.getElementById('rng-shadow');
     const lblShadow = document.getElementById('lbl-shadow');
     const rngNoise = document.getElementById('rng-noise');
@@ -586,6 +603,8 @@
       height: 720,
       shutterMs: 2,
       jitter: 0.15,
+      shake: 'off',
+      seed: 1,
       shadowStrength: 0.35,
       noiseStrength: 0.015,
       fcMode: false,
@@ -657,10 +676,14 @@
       lblFov.textContent = `${state.hfovDeg}°`;
       lblShutter.textContent = state.shutterMs === 0 ? '0 ms (sharp)' : `${state.shutterMs} ms (1/${Math.round(1000 / state.shutterMs)}s)`;
       lblJitter.textContent = `${Math.round(state.jitter * 100)}%`;
+      const shakeLabel = state.shake === 'off' ? 'Off' : state.shake[0].toUpperCase() + state.shake.slice(1);
+      lblShake.textContent = shakeLabel;
       lblShadow.textContent = `${Math.round(state.shadowStrength * 100)}%`;
       lblNoise.textContent = `${(state.noiseStrength * 100).toFixed(1)}%`;
       opticsSummary.textContent = `${state.distanceIn} in \u00b7 ${state.hfovDeg}\u00b0`;
-      blurSummary.textContent = `${state.shutterMs} ms \u00b7 jit ${Math.round(state.jitter * 100)}%`;
+      blurSummary.textContent = state.shake && state.shake !== 'off'
+        ? `${state.shutterMs} ms \u00b7 jit ${Math.round(state.jitter * 100)}% \u00b7 shake ${state.shake}`
+        : `${state.shutterMs} ms \u00b7 jit ${Math.round(state.jitter * 100)}%`;
 
       const optics = computeOptics({
         distanceIn: state.distanceIn,
@@ -889,6 +912,8 @@
         distanceIn: state.distanceIn,
         speedInPerSec: state.speedInPerSec,
         jitter: state.jitter,
+        shake: state.shake,
+        seed: state.seed,
         loop: state.loop,
         manualPose: state.manualPose,
       };
@@ -1039,8 +1064,9 @@
     let activePresetId = 'a53-8-720';
     function applyPreset(name) {
       activePresetId = name;
-      const isFc = name.startsWith('fc-');
+      const isFc = name.startsWith('fc-') || name === 'rough-hand';
       setLabelMode(isFc);
+      state.shake = 'off';
       if (name === 'a53-8-720') {
         state.pathId = 'snake-h';
         state.distanceIn = 10;
@@ -1122,8 +1148,19 @@
         state.shutterMs = 8;
         state.jitter = 0.65;
         applyResolution('1920x1080');
+      } else if (name === 'rough-hand') {
+        state.pathId = 'pan-snake';
+        state.distanceIn = 70;
+        state.hfovDeg = 26;
+        state.speedInPerSec = 200;
+        state.fpsCap = 30;
+        state.shutterMs = 2;
+        state.jitter = 0.15;
+        state.shake = 'rough';
+        applyResolution('1920x1080');
       }
       rngJitter.value = String(Math.round(state.jitter * 100));
+      selShake.value = state.shake;
       selPath.value = state.pathId;
       rngDist.value = String(state.distanceIn);
       selFov.value = String(state.hfovDeg);
@@ -1227,6 +1264,11 @@
     rngJitter.addEventListener('input', () => {
       state.jitter = Number(rngJitter.value) / 100;
       updateStaticLabels();
+    });
+    selShake.addEventListener('change', () => {
+      state.shake = selShake.value || 'off';
+      updateStaticLabels();
+      if (!state.playing) renderAndDispatchOnce();
     });
     rngShadow.addEventListener('input', () => {
       state.shadowStrength = Number(rngShadow.value) / 100;
@@ -1411,6 +1453,16 @@
       }
     });
     syncMotion();
+
+    // Optional deep-link for motion params: ?shake=rough&seed=1
+    const bootParams = new URLSearchParams(location.search);
+    const qShake = bootParams.get('shake');
+    if (qShake === 'off' || qShake === 'mild' || qShake === 'rough' || qShake === 'brutal') {
+      state.shake = qShake;
+      selShake.value = qShake;
+    }
+    const qSeed = Number(bootParams.get('seed'));
+    if (Number.isFinite(qSeed) && qSeed !== 0) state.seed = qSeed | 0;
 
     // Boot
     syncResUi(state.width, state.height);

@@ -43,6 +43,7 @@ export function buildLabsModel({ workerFlags, simFlags, state, presetId, mask })
       ['fps', String(state.fpsCap)],
       ['shutter', `${state.shutterMs} ms`],
       ['jitter', String(state.jitter)],
+      ['shake', state.shake || 'off'],
       ['frame', `${state.width}x${state.height}`],
       ['label', `${state.fcMode ? 'FC 2x' : '2x'}${state.labelHeightIn} in`],
     ],
