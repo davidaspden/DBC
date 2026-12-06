@@ -60,6 +60,7 @@ import {
   decodeAllCode128FromRuns,
   verifyCode128Checksum,
   decodeCode128SymbolsToBytes,
+  REPAIR_WEAK_Q10,
 } from './decoders/code128.js';
 
 export const SYMBOLOGY_NONE = 0;
@@ -83,6 +84,13 @@ export function createConsensusState() {
     slotLastLine: new Int16Array(MAX_EXACT_SLOTS),
     slotSymbols: new Uint8Array(MAX_EXACT_SLOTS * MAX_CODE128_SYMBOLS),
     slotSymCounts: new Uint8Array(MAX_EXACT_SLOTS),
+    // R3 (`checksumRepair`): per-slot plain-vote count and the repair tag (+ changed symbol positions) of its first repaired vote
+    slotPlain: new Uint8Array(MAX_EXACT_SLOTS),
+    slotPlainClean: new Uint8Array(MAX_EXACT_SLOTS), // plain reads whose weakest symbol was not weak (confirm a list decode)
+    slotRepaired: new Uint8Array(MAX_EXACT_SLOTS),
+    slotRepairPos0: new Int8Array(MAX_EXACT_SLOTS),
+    slotRepairPos1: new Int8Array(MAX_EXACT_SLOTS),
+    lastVoteSlot: 0,
     slotMinX: new Float32Array(MAX_EXACT_SLOTS),
     slotMinY: new Float32Array(MAX_EXACT_SLOTS),
     slotMaxX: new Float32Array(MAX_EXACT_SLOTS),
@@ -130,6 +138,52 @@ export function createConsensusState() {
 }
 
 /**
+ * R3 (`checksumRepair`): books one vote on slot `s`. A plain vote bumps `slotPlain`; the first repaired vote stamps the
+ * slot with its tag and changed symbol positions (a slot with >= 2 plain votes never needed a repair).
+ */
+export function noteSlotRepairVote(cState, s, tag, pos0, pos1, isNew, minConf) {
+  if (isNew === 1) {
+    cState.slotPlain[s] = 0;
+    cState.slotPlainClean[s] = 0;
+    cState.slotRepaired[s] = 0;
+    cState.slotRepairPos0[s] = -1;
+    cState.slotRepairPos1[s] = -1;
+  }
+  if (tag === 0) {
+    if (cState.slotPlain[s] < 255) cState.slotPlain[s] = (cState.slotPlain[s] + 1) | 0;
+    if (minConf >= REPAIR_WEAK_Q10 && cState.slotPlainClean[s] < 255) cState.slotPlainClean[s] = (cState.slotPlainClean[s] + 1) | 0;
+  } else if (cState.slotRepaired[s] === 0 || (tag === 2 && cState.slotRepaired[s] === 1)) {
+    // first repaired vote stamps the slot; a list-decode (2) vote upgrades a single-erasure (1) stamp
+    cState.slotRepaired[s] = tag;
+    cState.slotRepairPos0[s] = pos0;
+    cState.slotRepairPos1[s] = pos1;
+  }
+}
+
+/**
+ * R3 (`checksumRepair`) lock rule for slot `s`: >= MIN_CONSENSUS_AGREEMENT votes, and a slot holding a list-decode
+ * (R2) vote additionally needs >= 1 CLEAN plain Mod-103 read of the same payload (no weak symbol; R2 is the riskiest
+ * repair, so correlated repaired reads or a shaky plain read alone never lock it). Slots without any repaired vote behave exactly as before.
+ */
+export function slotLocked(cState, s) {
+  if ((cState.slotVotes[s] | 0) < MIN_CONSENSUS_AGREEMENT) return false;
+  return !(cState.slotRepaired[s] === 2 && (cState.slotPlainClean[s] | 0) === 0);
+}
+
+/** Repair tag of slot `s` as it should be reported: 0 when two plain votes lock it without any repair. */
+export function slotEffectiveRepairTag(cState, s) {
+  return (cState.slotPlain[s] | 0) >= MIN_CONSENSUS_AGREEMENT ? 0 : (cState.slotRepaired[s] | 0);
+}
+
+function tagResultFromVoteSlot(cState, result) {
+  const vs = cState.lastVoteSlot | 0;
+  const tag = slotEffectiveRepairTag(cState, vs);
+  result.repaired = tag;
+  result.repairPos0 = tag !== 0 ? cState.slotRepairPos0[vs] : -1;
+  result.repairPos1 = tag !== 0 ? cState.slotRepairPos1[vs] : -1;
+}
+
+/**
  * Records a Mod-103-validated payload into the Tier A exact consensus table.
  */
 function recordExactVote(cState, payloadBytes, payloadLen) {
@@ -152,6 +206,8 @@ function recordExactVote(cState, payloadBytes, payloadLen) {
     if (same === 1) {
       const votes = (slotVotes[s] + 1) | 0;
       slotVotes[s] = votes;
+      noteSlotRepairVote(cState, s, cState.c128.repaired, cState.c128.repairPos0, cState.c128.repairPos1, 0, cState.c128.minConfQ10);
+      cState.lastVoteSlot = s;
       return votes;
     }
   }
@@ -163,6 +219,8 @@ function recordExactVote(cState, payloadBytes, payloadLen) {
     }
     slotLens[slotCount] = len;
     slotVotes[slotCount] = 1;
+    noteSlotRepairVote(cState, slotCount, cState.c128.repaired, cState.c128.repairPos0, cState.c128.repairPos1, 1, cState.c128.minConfQ10);
+    cState.lastVoteSlot = slotCount;
     cState.slotCount = (slotCount + 1) | 0;
     return 1;
   }
@@ -190,6 +248,9 @@ function emitResult(result, payloadBytes, payloadLen, symbols, symbolCount, agre
   result.symbologyId = SYMBOLOGY_CODE_128;
   result.payloadLen = maxCopy | 0;
   result.consensusCount = agreeCount | 0;
+  result.repaired = 0;
+  result.repairPos0 = -1;
+  result.repairPos1 = -1;
 }
 
 /**
@@ -578,10 +639,11 @@ function tryTierCProfileAveraging(scanState, cState, result) {
           continue;
         }
         const votes = recordExactVote(cState, c128.payloadBytes, c128.payloadLen);
-        if (votes >= MIN_CONSENSUS_AGREEMENT) {
+        if (votes >= MIN_CONSENSUS_AGREEMENT && slotLocked(cState, cState.lastVoteSlot | 0)) {
           cState.lastLineIdx = b;
           recordTierCSpan(scanState, cState, b, iStart);
           emitResult(result, c128.payloadBytes, c128.payloadLen, c128.symbols, c128.symbolCount, votes);
+          tagResultFromVoteSlot(cState, result);
           return 1;
         }
         groupDecoded = 1;
@@ -606,10 +668,11 @@ function tryTierCProfileAveraging(scanState, cState, result) {
             continue;
           }
           const votes = recordExactVote(cState, c128.payloadBytes, c128.payloadLen);
-          if (votes >= MIN_CONSENSUS_AGREEMENT) {
+          if (votes >= MIN_CONSENSUS_AGREEMENT && slotLocked(cState, cState.lastVoteSlot | 0)) {
             cState.lastLineIdx = b;
             recordTierCSpan(scanState, cState, b, iStart);
             emitResult(result, c128.payloadBytes, c128.payloadLen, c128.symbols, c128.symbolCount, votes);
+            tagResultFromVoteSlot(cState, result);
             return 1;
           }
           break;
@@ -794,10 +857,12 @@ export function runScanlineConsensus(luma, width, height, hasRoi, scanState, cSt
       const votes = recordExactVote(cState, c128.payloadBytes, c128.payloadLen);
       storeSoftCandidate(cState);
       // W4 (`requirePrefix`): tsX + crib match earns fast lock on 1 line; plain labels still require >= 2
-      const neededVotes = (useReqPrefix && isTsx && c128.cribMatched === 1) ? 1 : MIN_CONSENSUS_AGREEMENT;
-      if (votes >= neededVotes) {
+      // R3 (`checksumRepair`): a repaired read never earns the 1-vote fast lock; it needs a 2nd agreeing scanline
+      const neededVotes = (useReqPrefix && isTsx && c128.cribMatched === 1 && c128.repaired === 0) ? 1 : MIN_CONSENSUS_AGREEMENT;
+      if (votes >= neededVotes && slotLocked(cState, cState.lastVoteSlot | 0)) {
         cState.lastLineIdx = i;
         emitResult(result, c128.payloadBytes, c128.payloadLen, c128.symbols, c128.symbolCount, votes);
+        tagResultFromVoteSlot(cState, result);
         return 1;
       }
     } else if (status === 1) {
@@ -874,6 +939,7 @@ function recordMultiLineHit(cState, scanState, lineIdx, hitIdx) {
       if (slotLastLine[s] === lineIdx) return;
       slotLastLine[s] = lineIdx;
       slotVotes[s] = (slotVotes[s] + 1) | 0;
+      noteSlotRepairVote(cState, s, c128.hitRepaired[hitIdx] | 0, c128.hitRepairPos0[hitIdx], c128.hitRepairPos1[hitIdx], 0, c128.hitMinConf[hitIdx]);
       if (loX < cState.slotMinX[s]) cState.slotMinX[s] = loX;
       if (loY < cState.slotMinY[s]) cState.slotMinY[s] = loY;
       if (hiX > cState.slotMaxX[s]) cState.slotMaxX[s] = hiX;
@@ -902,6 +968,7 @@ function recordMultiLineHit(cState, scanState, lineIdx, hitIdx) {
     cState.slotSymCounts[slotCount] = sCount;
     slotLens[slotCount] = pLen;
     slotVotes[slotCount] = 1;
+    noteSlotRepairVote(cState, slotCount, c128.hitRepaired[hitIdx] | 0, c128.hitRepairPos0[hitIdx], c128.hitRepairPos1[hitIdx], 1, c128.hitMinConf[hitIdx]);
     slotLastLine[slotCount] = lineIdx;
     cState.slotMinX[slotCount] = loX;
     cState.slotMinY[slotCount] = loY;
@@ -1084,7 +1151,7 @@ export function runScanlineConsensusMulti(luma, width, height, hasRoi, scanState
     if (!isMergedCluster && i >= 1) {
       let locked = 0;
       for (let s = 0; s < cState.slotCount; s++) {
-        if (cState.slotVotes[s] >= MIN_CONSENSUS_AGREEMENT) {
+        if (slotLocked(cState, s)) {
           locked++;
           cState.lastLineIdx = i;
         }
@@ -1095,7 +1162,7 @@ export function runScanlineConsensusMulti(luma, width, height, hasRoi, scanState
 
   let lockedCount = 0;
   for (let s = 0; s < cState.slotCount; s++) {
-    if (cState.slotVotes[s] >= MIN_CONSENSUS_AGREEMENT) {
+    if (slotLocked(cState, s)) {
       lockedCount++;
     }
   }
@@ -1111,6 +1178,11 @@ export function runScanlineConsensusMulti(luma, width, height, hasRoi, scanState
       cState.slotSymCounts[0] = sCount;
       cState.slotLens[0] = pLen;
       cState.slotVotes[0] = result.consensusCount;
+      cState.slotPlain[0] = result.repaired !== 0 ? 1 : MIN_CONSENSUS_AGREEMENT;
+      cState.slotPlainClean[0] = 1;
+      cState.slotRepaired[0] = result.repaired | 0;
+      cState.slotRepairPos0[0] = result.repairPos0;
+      cState.slotRepairPos1[0] = result.repairPos1;
       cState.slotMinX[0] = result.roiX;
       cState.slotMinY[0] = result.roiY;
       cState.slotMaxX[0] = result.roiX + result.roiW;

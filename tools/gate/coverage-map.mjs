@@ -489,6 +489,13 @@ export const PRODUCT_FLAG_COVERAGE = Object.freeze({
     planned: 'R2',
     reason: 'Sheared-label PCA major-axis failover (fires only after a bar-normal miss, gated by shear band / elongation / coherence / per-frame cap); dedicated R2 unit test plus flags registry coverage.',
   },
+  checksumRepair: {
+    registry: 'product',
+    scenarios: [],
+    tests: [{ file: 'tests/checksum-repair.test.js' }, { file: 'tests/flags.test.js' }],
+    planned: 'R3',
+    reason: 'Mod-103 single-erasure solve and unique top-k list decode of weak symbols (default off, needs a 2nd agreeing scanline); dedicated R3 unit test with FP sweep, flag-off bit-identity and visibility (counters, result tag) checks.',
+  },
   flowSeed: {
     registry: 'product',
     scenarios: [],

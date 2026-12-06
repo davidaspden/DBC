@@ -8,6 +8,10 @@
  *   node tools/array-loop.mjs --native        # preset-native frame size and fps (slow)
  *   node tools/array-loop.mjs --legacy        # also compare flags-off mapped cells with d917944 (needs git history)
  *   node tools/array-loop.mjs --json out.json # also write the raw results
+ *   node tools/array-loop.mjs --worker-flags=checksumRepair,cribMatch  # decode the recorded frames with these worker flags
+ *
+ * The footer prints the R3 (`checksumRepair`) totals over every recorded decode: repairs attempted / accepted /
+ * ambiguous / rejected / skipped, and how many final reads were repaired vs plain (and repaired reads on no truth cell).
  *
  * Default frame size is 960x540 so the whole board runs in about a minute; the flag-independent
  * render+decode is done once per scenario and replayed for each flag set.
@@ -25,15 +29,19 @@ import {
   tableKey,
   START_ORIENTATIONS,
   A_ALL_STANDBACK,
+  getRepairTotals,
 } from '../src/sim/array-loop.js';
 import { ORIGINAL_PRESET_IDS } from '../src/sim/presets.js';
+import { resolveFlags, flagsToWorkerMask } from '../src/flags.js';
 
 const argv = process.argv.slice(2);
 const native = argv.includes('--native');
 const legacy = argv.includes('--legacy');
 const only = argv.includes('--only') ? argv[argv.indexOf('--only') + 1] : null;
 const jsonOut = argv.includes('--json') ? argv[argv.indexOf('--json') + 1] : null;
-const size = native ? {} : { width: 960, height: 540 };
+const wfArg = argv.find((a) => a.startsWith('--worker-flags='));
+const workerMask = wfArg ? flagsToWorkerMask(resolveFlags({ search: `?flags=${wfArg.slice('--worker-flags='.length)}` })) : 0;
+const size = native ? { workerMask } : { width: 960, height: 540, workerMask };
 const want = (s) => !only || only === s;
 const out = {};
 
@@ -161,5 +169,10 @@ if (want('s07')) {
     out.s07[tag] = r;
   }
 }
+
+// R3 (`checksumRepair`): decoder repair counters and repaired-vs-plain final reads over every recorded decode
+const rt = getRepairTotals();
+out.repair = rt;
+console.log(`\nchecksumRepair (worker flags: ${wfArg ? wfArg.slice('--worker-flags='.length) : 'none'}) over ${rt.runs} recorded decode(s): attempted=${rt.attempted} accepted=${rt.accepted} ambiguous=${rt.ambiguous} rejected=${rt.rejected} skipped=${rt.skipped} | final reads repaired=${rt.readsRepaired} plain=${rt.readsPlain} | repaired reads on no truth cell=${rt.repairedWrong}`);
 
 if (jsonOut) writeFileSync(jsonOut, JSON.stringify(out));

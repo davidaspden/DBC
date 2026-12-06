@@ -56,7 +56,7 @@ await test('T2 replay.mjs stays backwards compatible: same legacy fields, same C
   assert.equal(rep.firstSeen[rep.decodedPayloads[0]].tSec >= 0, true);
   const cli = run(['tools/replay.mjs', goodPath]);
   assert.equal(cli.status, 0, cli.stderr);
-  assert.match(cli.stdout, /^Replay .*: frames=\d+ golden=\d+\/\d+ extra=\d+ p50=[\d.]+ms p95=[\d.]+ms -> PASS\n$/);
+  assert.match(cli.stdout, /^Replay .*: frames=\d+ golden=\d+\/\d+ extra=\d+ p50=[\d.]+ms p95=[\d.]+ms -> PASS\n(?:checksumRepair: attempted=\d+ accepted=\d+ ambiguous=\d+ rejected=\d+ skipped=\d+ \| reads repaired=\d+ \(list \d+\) plain=\d+\n)?$/);
   // vertical option is opt-in: undefined leaves the mode alone (identical to the old call)
   const a = replayTape(good, 0, {});
   const b = replayTape(good, 0);

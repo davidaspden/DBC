@@ -14,7 +14,7 @@
  *  Zero floats, zero helper calls taking float args, zero V8 HeapNumber allocations.
  */
 
-import { FLAG_CRIB_MATCH, FLAG_STOP_GUARD, FLAG_MATCH_FILTER } from '../flagbits.js';
+import { FLAG_CRIB_MATCH, FLAG_STOP_GUARD, FLAG_MATCH_FILTER, FLAG_CHECKSUM_REPAIR, FLAG_REQUIRE_PREFIX_STRICT } from '../flagbits.js';
 
 export const MAX_CODE128_SYMBOLS = 64;
 export const MAX_CODE128_PAYLOAD = 128;
@@ -100,6 +100,19 @@ for (let c = 0; c < 103; c++) {
   CODE128_FAST_LUT[key] = c;
 }
 
+// R3 (`checksumRepair`): modular inverses mod 103 (103 is prime, so every position weight 1..102 is invertible)
+const INV_MOD_103 = new Uint8Array(103);
+for (let a = 1; a < 103; a++) {
+  for (let b = 1; b < 103; b++) {
+    if (((a * b) % 103) === 1) { INV_MOD_103[a] = b; break; }
+  }
+}
+export const REPAIR_WEAK_Q10 = 640;     // symbol confidence below this counts as "weak" (clean reads sit at ~900+)
+export const REPAIR_SINGLE_RANK = 3;    // single-erasure: the solved symbol must be one of the 3 nearest templates of the bars
+export const REPAIR_LIST_K = 3;         // list decode tries the K nearest templates for each of the two weak symbols
+export const REPAIR_MAX_PER_FRAME = 8;  // repair attempts per frame (budget reset by processFrame / processFrameMulti)
+const REPAIR_MAX_ERR_Q8 = 680;          // same per-symbol error bound the plain decoder accepts (MAX_CHAR_ERR_Q8)
+
 /**
  * Pre-allocated scratch state for single-scanline Code 128 decoding (all integers).
  */
@@ -121,6 +134,25 @@ export function createCode128State() {
 
     workSymbols: new Uint8Array(MAX_CODE128_SYMBOLS),
     workConfsQ10: new Int32Array(MAX_CODE128_SYMBOLS),
+    // R3 (`checksumRepair`): per-symbol width-normalised runs (Q8 modules, 6 per symbol) kept for re-ranking templates,
+    // plus the repair scratch, tag of the current decode and cumulative counters (all pre-allocated ints)
+    workNormQ8: new Int16Array(MAX_CODE128_SYMBOLS * 6),
+    repairErrQ8: new Int32Array(103),
+    repairCandA: new Uint8Array(REPAIR_LIST_K),
+    repairCandB: new Uint8Array(REPAIR_LIST_K),
+    repairCandErrA: new Int32Array(REPAIR_LIST_K),
+    repairCandErrB: new Int32Array(REPAIR_LIST_K),
+    minConfQ10: 1024,   // weakest symbol confidence of the last decode that passed Mod-103 (set only when `checksumRepair` is on)
+    repairErrSumQ8: 0,  // template error (Q8) of the repaired symbol(s) of the last accepted repair
+    repaired: 0,        // 0 plain, 1 single-erasure solve, 2 list decode (tag of the last decode)
+    repairPos0: -1,     // symbol index changed by the repair (-1 none)
+    repairPos1: -1,
+    repairBudget: REPAIR_MAX_PER_FRAME,
+    repairAttempted: 0, // a solve ran (1-2 weak symbols, budget left)
+    repairAccepted: 0,  // exactly one candidate passed every guard
+    repairAmbiguous: 0, // list decode found more than one passing combination
+    repairRejected: 0,  // no candidate passed (unsupported by the bars, bad payload, or prefix crib failed)
+    repairSkipped: 0,   // checksum failed but 0 or 3+ weak symbols, weak Start, or the per-frame cap was hit
 
     symbols: new Uint8Array(MAX_CODE128_SYMBOLS),
     symbolConfsQ10: new Int32Array(MAX_CODE128_SYMBOLS),
@@ -138,6 +170,10 @@ export function createCode128State() {
     hitPayloadLens: new Uint16Array(MAX_LINE_HITS),
     hitSymbols: new Uint8Array(MAX_LINE_HITS * MAX_CODE128_SYMBOLS),
     hitSymbolCounts: new Uint8Array(MAX_LINE_HITS),
+    hitMinConf: new Uint16Array(MAX_LINE_HITS),
+    hitRepaired: new Uint8Array(MAX_LINE_HITS),
+    hitRepairPos0: new Int8Array(MAX_LINE_HITS),
+    hitRepairPos1: new Int8Array(MAX_LINE_HITS),
     hitStartPx: new Float32Array(MAX_LINE_HITS),
     hitEndPx: new Float32Array(MAX_LINE_HITS),
     prefixPosQ8: new Int32Array(514),
@@ -262,6 +298,176 @@ export function decodeCode128SymbolsToBytes(symbols, count, outBytes) {
 }
 
 /**
+ * R3 (`checksumRepair`): per-symbol template error (same metric as the plain decoder) of every code 0..102 against
+ * the stored width-normalised runs of symbol `idx`, written to `state.repairErrQ8`.
+ */
+function repairRankSymbol(state, idx) {
+  const norm = state.workNormQ8;
+  const errOut = state.repairErrQ8;
+  const patQ8 = CODE128_PATTERNS_Q8;
+  const eQ8 = CODE128_E_SUMS_Q8;
+  const b = Math.imul(idx, 6);
+  const cn0 = norm[b], cn1 = norm[b + 1], cn2 = norm[b + 2], cn3 = norm[b + 3], cn4 = norm[b + 4], cn5 = norm[b + 5];
+  const ce0 = (cn0 + cn1) | 0, ce1 = (cn1 + cn2) | 0, ce2 = (cn2 + cn3) | 0, ce3 = (cn3 + cn4) | 0;
+  for (let code = 0; code < 103; code++) {
+    const p = Math.imul(code, 6);
+    const ep = code << 2;
+    let d = (ce0 - eQ8[ep]) | 0;
+    let err = d < 0 ? -d : d;
+    d = (ce1 - eQ8[ep + 1]) | 0; err = (err + (d < 0 ? -d : d)) | 0;
+    d = (ce2 - eQ8[ep + 2]) | 0; err = (err + (d < 0 ? -d : d)) | 0;
+    d = (ce3 - eQ8[ep + 3]) | 0; err = (err + (d < 0 ? -d : d)) | 0;
+    let ind = 0;
+    d = (cn0 - patQ8[p]) | 0; ind = (ind + (d < 0 ? -d : d)) | 0;
+    d = (cn1 - patQ8[p + 1]) | 0; ind = (ind + (d < 0 ? -d : d)) | 0;
+    d = (cn2 - patQ8[p + 2]) | 0; ind = (ind + (d < 0 ? -d : d)) | 0;
+    d = (cn3 - patQ8[p + 3]) | 0; ind = (ind + (d < 0 ? -d : d)) | 0;
+    d = (cn4 - patQ8[p + 4]) | 0; ind = (ind + (d < 0 ? -d : d)) | 0;
+    d = (cn5 - patQ8[p + 5]) | 0; ind = (ind + (d < 0 ? -d : d)) | 0;
+    errOut[code] = (err + ((Math.imul(ind, 115) >> 8) | 0)) | 0;
+  }
+}
+
+/** True when `sym` is Start B + 't','s','X' (the FC tote prefix crib). */
+function repairHasTsxCrib(sym) {
+  return sym[0] === CODE128_START_B && sym[1] === 84 && sym[2] === 83 && sym[3] === 56;
+}
+
+/** Fills `out[0..K)` with the K lowest-error template codes (error <= bound) from `errArr`; returns the count. */
+function repairTopK(errArr, out, outErr, bound) {
+  let n = 0;
+  for (let k = 0; k < REPAIR_LIST_K; k++) {
+    let best = -1;
+    let bestE = 0x7fffffff;
+    for (let code = 0; code < 103; code++) {
+      const e = errArr[code] | 0;
+      if (e >= bestE || e > bound) continue;
+      let used = 0;
+      for (let j = 0; j < n; j++) if (out[j] === code) { used = 1; break; }
+      if (used === 1) continue;
+      best = code;
+      bestE = e;
+    }
+    if (best < 0) break;
+    outErr[n] = bestE;
+    out[n++] = best;
+  }
+  return n;
+}
+
+/**
+ * R3 (`checksumRepair`): tries to repair a Stop-anchored read whose Mod-103 checksum failed.
+ *  - exactly 1 weak symbol (data or check): solve it exactly mod 103; accept only when the solved value is one of the
+ *    3 nearest templates of the measured widths and within the plain decoder's per-symbol error bound;
+ *  - exactly 2 weak symbols: try the 3 nearest templates of each (9 combinations); accept only if exactly ONE passes;
+ *  - never touches Start/Stop; 3+ weak symbols, a weak Start, or an exhausted per-frame budget are skipped;
+ *  - list decode always requires the tsX crib; single solve requires it when `requirePrefixStrict` is on.
+ * On success `workSymbols` holds the repaired symbols and `state.repaired/repairPos0/repairPos1` are set.
+ * Pure int arithmetic, zero allocations.
+ *
+ * @returns {number} 0 not repaired, 1 single-erasure, 2 list decode
+ */
+function repairChecksumRead(state, symCount) {
+  const sym = state.workSymbols;
+  const conf = state.workConfsQ10;
+  const n = symCount | 0;
+  let w0 = -1;
+  let w1 = -1;
+  let weak = 0;
+  for (let k = 1; k < n; k++) {
+    if (conf[k] < REPAIR_WEAK_Q10) {
+      if (weak === 0) w0 = k; else if (weak === 1) w1 = k;
+      weak++;
+    }
+  }
+  if (weak === 0 || weak > 2 || conf[0] < REPAIR_WEAK_Q10 || state.repairBudget <= 0) {
+    state.repairSkipped = (state.repairSkipped + 1) | 0;
+    return 0;
+  }
+  state.repairBudget = (state.repairBudget - 1) | 0;
+  state.repairAttempted = (state.repairAttempted + 1) | 0;
+  const strict = (state.flags & FLAG_REQUIRE_PREFIX_STRICT) !== 0;
+  const last = (n - 1) | 0;
+
+  if (weak === 1) {
+    let sum = sym[0] | 0;
+    for (let i = 1; i < last; i++) sum = (sum + Math.imul(i, sym[i])) | 0;
+    sum = sum % 103;
+    let solved;
+    if (w0 === last) {
+      solved = sum;
+    } else {
+      let delta = ((sym[last] - sum) % 103);
+      if (delta < 0) delta += 103;
+      solved = (sym[w0] + Math.imul(delta, INV_MOD_103[w0])) % 103;
+    }
+    repairRankSymbol(state, w0);
+    const e = state.repairErrQ8;
+    let rank = 0;
+    for (let c = 0; c < 103; c++) if (e[c] < e[solved]) rank++;
+    if (rank >= REPAIR_SINGLE_RANK || e[solved] > REPAIR_MAX_ERR_Q8) {
+      state.repairRejected = (state.repairRejected + 1) | 0;
+      return 0;
+    }
+    const orig = sym[w0];
+    sym[w0] = solved;
+    if (verifyCode128Checksum(sym, n) !== 1 || (strict && !repairHasTsxCrib(sym))) {
+      sym[w0] = orig;
+      state.repairRejected = (state.repairRejected + 1) | 0;
+      return 0;
+    }
+    state.repairAccepted = (state.repairAccepted + 1) | 0;
+    state.repaired = 1;
+    state.repairErrSumQ8 = e[solved];
+    state.repairPos0 = w0;
+    state.repairPos1 = -1;
+    return 1;
+  }
+
+  // Two weak symbols: unique top-K list decode (tsX crib mandatory)
+  const candA = state.repairCandA;
+  const candB = state.repairCandB;
+  repairRankSymbol(state, w0);
+  const nA = repairTopK(state.repairErrQ8, candA, state.repairCandErrA, REPAIR_MAX_ERR_Q8);
+  repairRankSymbol(state, w1);
+  const nB = repairTopK(state.repairErrQ8, candB, state.repairCandErrB, REPAIR_MAX_ERR_Q8);
+  const o0 = sym[w0];
+  const o1 = sym[w1];
+  let passes = 0;
+  let f0 = 0;
+  let f1 = 0;
+  let fe = 0;
+  for (let a = 0; a < nA; a++) {
+    for (let b = 0; b < nB; b++) {
+      sym[w0] = candA[a];
+      sym[w1] = candB[b];
+      if (verifyCode128Checksum(sym, n) === 1 && repairHasTsxCrib(sym)) {
+        passes++;
+        f0 = candA[a];
+        f1 = candB[b];
+        fe = (state.repairCandErrA[a] + state.repairCandErrB[b]) | 0;
+      }
+    }
+  }
+  if (passes === 1) {
+    sym[w0] = f0;
+    sym[w1] = f1;
+    state.repairAccepted = (state.repairAccepted + 1) | 0;
+    state.repaired = 2;
+    state.repairErrSumQ8 = fe;
+    state.repairPos0 = f0 !== o0 ? w0 : -1;
+    state.repairPos1 = f1 !== o1 ? w1 : -1;
+    if (state.repairPos0 < 0) { state.repairPos0 = state.repairPos1; state.repairPos1 = -1; }
+    return 2;
+  }
+  sym[w0] = o0;
+  sym[w1] = o1;
+  if (passes > 1) state.repairAmbiguous = (state.repairAmbiguous + 1) | 0;
+  else state.repairRejected = (state.repairRejected + 1) | 0;
+  return 0;
+}
+
+/**
  * Pure 32-bit integer Code 128 decoder along `runWidthsQ8[0..runCount-1]` in direction `dir` (+1 or -1).
  * All scoring loops are inlined to guarantee zero V8 HeapNumber allocations.
  *
@@ -285,6 +491,8 @@ function tryDecodeDirection(runWidthsQ8, runIsBar, runCount, dir, state, multiHi
   if (rc < 25) return 0;
 
   const stopGuardOn = (state.flags & FLAG_STOP_GUARD) !== 0;
+  const repairOn = (state.flags & FLAG_CHECKSUM_REPAIR) !== 0;
+  const workNormQ8 = state.workNormQ8;
   const mfOn = (state.flags & FLAG_MATCH_FILTER) !== 0 && state.mfValid === 1;
   const mfStopCorr = mfOn ? state.mfStopCorr : null;
   const mfLineLen = mfOn ? (state.mfLineLen | 0) : 0;
@@ -843,6 +1051,11 @@ function tryDecodeDirection(runWidthsQ8, runIsBar, runCount, dir, state, multiHi
       if (conf < 48) conf = 48;
       workSymbols[symCount] = bestCode;
       workConfsQ10[symCount] = conf;
+      if (repairOn) {
+        const nb = Math.imul(symCount, 6);
+        workNormQ8[nb] = cn0; workNormQ8[nb + 1] = cn1; workNormQ8[nb + 2] = cn2;
+        workNormQ8[nb + 3] = cn3; workNormQ8[nb + 4] = cn4; workNormQ8[nb + 5] = cn5;
+      }
       confSum = (confSum + conf) | 0;
       symCount = (symCount + 1) | 0;
 
@@ -866,6 +1079,7 @@ function tryDecodeDirection(runWidthsQ8, runIsBar, runCount, dir, state, multiHi
       // fall through to the blur/low-PPM-resilient mid-crossing extractor (which decodes the true
       // label at `avgConfQ10 ~ 949`). Zero allocations, pure 32-bit integer arithmetic.
       let guardOk = 1;
+      let confGuardOnly = 0; // R3: guard failed only on the symbol-confidence tests (a repair candidate), not on span
       if (stopGuardOn) {
         const meanCharW = (dataSpanQ8 / symCount) | 0;
         const totalSpanQ8 = (dataSpanQ8 + stopSpanQ8) | 0;
@@ -887,6 +1101,7 @@ function tryDecodeDirection(runWidthsQ8, runIsBar, runCount, dir, state, multiHi
           const lastDataConf = workConfsQ10[(symCount - 2) | 0] | 0;
           if (avgConfQ10 < 480 || checkConf < 380 || ((lastDataConf + checkConf) | 0) < 820) {
             guardOk = 0;
+            confGuardOnly = 1;
           } else {
             // Mod-103 is prime: any aligned false decode requires >= 2 simultaneously misread symbols.
             // Track the 2nd-lowest symbol confidence and reject if >= 2 symbols are weak (< 360).
@@ -901,14 +1116,30 @@ function tryDecodeDirection(runWidthsQ8, runIsBar, runCount, dir, state, multiHi
                 min2 = ck;
               }
             }
-            if (min2 < 360) guardOk = 0;
+            if (min2 < 360) { guardOk = 0; confGuardOnly = 1; }
           }
         }
       }
 
-      if (guardOk === 0) continue;
+      if (guardOk === 0) {
+        // R3: a read the confidence guard would drop may still be a 1-2 weak-symbol repair candidate
+        if (!(repairOn && confGuardOnly === 1 && fastDecoded === 0)) continue;
+        if (verifyCode128Checksum(workSymbols, symCount) === 1) continue;
+      }
 
-      const modOk = verifyCode128Checksum(workSymbols, symCount);
+      let modOk = guardOk === 0 ? 0 : verifyCode128Checksum(workSymbols, symCount);
+      let repairTag = 0;
+      if (modOk === 0 && repairOn && fastDecoded === 0) {
+        state.repaired = 0;
+        repairTag = repairChecksumRead(state, symCount);
+        if (repairTag !== 0) modOk = 1;
+      }
+      if (modOk === 0 && guardOk === 0) continue;
+      let minConfQ10 = 1024;
+      if (modOk === 1 && repairOn) {
+        for (let k = 0; k < symCount; k++) if (workConfsQ10[k] < minConfQ10) minConfQ10 = workConfsQ10[k];
+        state.minConfQ10 = minConfQ10;
+      }
 
       if (modOk === 1) {
         const payloadLen = decodeCode128SymbolsToBytes(workSymbols, symCount, state.payloadBytes);
@@ -952,6 +1183,10 @@ function tryDecodeDirection(runWidthsQ8, runIsBar, runCount, dir, state, multiHi
             const sBase = Math.imul(hcNow, MAX_CODE128_SYMBOLS);
             for (let k = 0; k < symCount; k++) state.hitSymbols[(sBase + k) | 0] = workSymbols[k];
             state.hitSymbolCounts[hcNow] = symCount;
+            state.hitMinConf[hcNow] = minConfQ10;
+            state.hitRepaired[hcNow] = repairTag;
+            state.hitRepairPos0[hcNow] = repairTag !== 0 ? state.repairPos0 : -1;
+            state.hitRepairPos1[hcNow] = repairTag !== 0 ? state.repairPos1 : -1;
 
             const runA = i;
             const runB = (cursor + Math.imul(6, step)) | 0;
@@ -962,6 +1197,7 @@ function tryDecodeDirection(runWidthsQ8, runIsBar, runCount, dir, state, multiHi
             state.hitCount = (hcNow + 1) | 0;
           }
 
+          state.repaired = 0;
           // Jump past this barcode's Stop pattern and keep scanning this scanline
           i = (cursor + Math.imul(6, step)) | 0;
         }
@@ -985,6 +1221,9 @@ function tryDecodeDirection(runWidthsQ8, runIsBar, runCount, dir, state, multiHi
  * Strictly zero heap allocations and zero float boxing.
  */
 export function decodeCode128FromRuns(runWidthsQ8, runIsBar, runCount, state) {
+  state.repaired = 0;
+  state.repairPos0 = -1;
+  state.repairPos1 = -1;
   state.symbolCount = 0;
   state.checksumOk = 0;
   state.stopFound = 0;
@@ -1009,6 +1248,7 @@ export function decodeCode128FromRuns(runWidthsQ8, runIsBar, runCount, state) {
  * @returns {number} Number of distinct Mod-103-valid Code 128 barcodes found on this scanline
  */
 export function decodeAllCode128FromRuns(runWidthsQ8, runIsBar, runCount, state) {
+  state.repaired = 0;
   state.symbolCount = 0;
   state.checksumOk = 0;
   state.stopFound = 0;

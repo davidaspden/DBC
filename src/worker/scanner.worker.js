@@ -48,8 +48,10 @@ import {
   resetConsensusPartials,
   MIN_CONSENSUS_AGREEMENT,
   SYMBOLOGY_NONE,
+  slotEffectiveRepairTag,
+  slotLocked,
 } from './consensus.js';
-import { MAX_CODE128_PAYLOAD, MAX_CODE128_SYMBOLS } from './decoders/code128.js';
+import { MAX_CODE128_PAYLOAD, MAX_CODE128_SYMBOLS, REPAIR_MAX_PER_FRAME } from './decoders/code128.js';
 import { createFlowState, resetFlowState, computeOpticalFlow, selectTensorFlowTiles } from './flow.js';
 
 export const MAX_DETECTIONS = MAX_ROI_CLUSTERS;
@@ -128,6 +130,10 @@ export function createPipelineState(width = 1280, height = 720) {
     detThetaDeg: new Float32Array(MAX_DETECTIONS),
     detConfidence: new Float32Array(MAX_DETECTIONS),
     detAgreeCount: new Uint16Array(MAX_DETECTIONS),
+    // R3 (`checksumRepair`): repair tag per detection (0 plain, 1 single-erasure, 2 list decode) + changed symbol positions
+    detRepaired: new Uint8Array(MAX_DETECTIONS),
+    detRepairPos0: new Int8Array(MAX_DETECTIONS),
+    detRepairPos1: new Int8Array(MAX_DETECTIONS),
   };
 }
 
@@ -153,6 +159,10 @@ export function createPipelineResult() {
     roiPcaMinor: 0,
     roiPcaElong: 0,
     consensusCount: 0,
+    // R3 (`checksumRepair`): 0 = plain read, 1 = single-erasure solve, 2 = list decode; repaired symbol indices (-1 none)
+    repaired: 0,
+    repairPos0: -1,
+    repairPos1: -1,
     symbologyId: SYMBOLOGY_NONE,
     payloadLen: 0,
     payloadBytes: new Uint8Array(MAX_CODE128_PAYLOAD),
@@ -224,6 +234,9 @@ function storeUniqueFrameDetection(state, result) {
   state.detThetaDeg[count] = result.thetaDeg;
   state.detConfidence[count] = result.roiConfidence;
   state.detAgreeCount[count] = result.consensusCount;
+  state.detRepaired[count] = result.repaired | 0;
+  state.detRepairPos0[count] = result.repairPos0;
+  state.detRepairPos1[count] = result.repairPos1;
 
   state.detCount = (count + 1) | 0;
 }
@@ -434,6 +447,7 @@ export function processFlowOnlyFrame(luma, width, height, state, result, measure
  */
 export function processFrame(luma, width, height, state, result, measureStages = false) {
   const activeFlags = state.flags | 0;
+  state.consensus.c128.repairBudget = REPAIR_MAX_PER_FRAME;
   const roiRankOn = (activeFlags & FLAG_ROI_RANK) !== 0;
   const t0 = measureStages ? performance.now() : 0;
   state.scanline.flags = activeFlags;
@@ -560,7 +574,7 @@ function collectMultiConsensusSlots(state, result, width, height) {
   const sCount = cState.slotCount | 0;
   for (let s = 0; s < sCount; s++) {
     const votes = cState.slotVotes[s] | 0;
-    if (votes < MIN_CONSENSUS_AGREEMENT) continue;
+    if (!slotLocked(cState, s)) continue;
 
     const pLen = cState.slotLens[s] | 0;
     const pBase = Math.imul(s, MAX_CODE128_PAYLOAD);
@@ -587,6 +601,10 @@ function collectMultiConsensusSlots(state, result, width, height) {
     result.payloadLen = pLen;
     result.symbolCount = symLen;
     result.consensusCount = votes;
+    const repTag = slotEffectiveRepairTag(cState, s);
+    result.repaired = repTag;
+    result.repairPos0 = repTag !== 0 ? cState.slotRepairPos0[s] : -1;
+    result.repairPos1 = repTag !== 0 ? cState.slotRepairPos1[s] : -1;
     result.roiX = x0;
     result.roiY = y0;
     result.roiW = (x1 - x0) | 0;
@@ -803,6 +821,9 @@ function populatePrimaryResultFromDet0(state, result) {
   result.thetaDeg = state.detThetaDeg[0];
   result.roiConfidence = state.detConfidence[0];
   result.consensusCount = state.detAgreeCount[0];
+  result.repaired = state.detRepaired[0];
+  result.repairPos0 = state.detRepairPos0[0];
+  result.repairPos1 = state.detRepairPos1[0];
 }
 
 /**
@@ -867,6 +888,7 @@ function shearFailoverScan(luma, width, height, state, result) {
  */
 export function processFrameMulti(luma, width, height, state, result, measureStages = false) {
   const activeFlags = state.flags | 0;
+  state.consensus.c128.repairBudget = REPAIR_MAX_PER_FRAME;
   const roiRankOn = (activeFlags & FLAG_ROI_RANK) !== 0;
   const t0 = measureStages ? performance.now() : 0;
   state.detCount = 0;
@@ -931,6 +953,9 @@ export function processFrameMulti(luma, width, height, state, result, measureSta
         result.thetaDeg = 90;
         result.roiConfidence = state.detConfidence[0];
         result.consensusCount = state.detAgreeCount[0];
+        result.repaired = state.detRepaired[0];
+        result.repairPos0 = state.detRepairPos0[0];
+        result.repairPos1 = state.detRepairPos1[0];
         if (measureStages) {
           const tEnd = performance.now();
           result.tRoiMs = 0;
@@ -1150,6 +1175,15 @@ export function extractSymbolsHex(result) {
 }
 
 /**
+ * R3 (`checksumRepair`): cumulative decoder repair counters `[attempted, accepted, ambiguous, rejected, skipped]`
+ * (worker message / diagnostics only, never in the decode path).
+ */
+export function readRepairStats(state) {
+  const c = state.consensus.c128;
+  return [c.repairAttempted, c.repairAccepted, c.repairAmbiguous, c.repairRejected, c.repairSkipped];
+}
+
+/**
  * Extracts all validated detections from `state` after `processFrameMulti()`.
  */
 export function extractMultiDetections(state) {
@@ -1189,6 +1223,10 @@ export function extractMultiDetections(state) {
       thetaDeg,
       roiConfidence: state.detConfidence[d],
       consensusCount: state.detAgreeCount[d],
+      // R3 (`checksumRepair`): 0 plain, 1 single-erasure, 2 list decode (+ changed symbol indices, -1 none)
+      repaired: state.detRepaired[d],
+      repairPos0: state.detRepairPos0[d],
+      repairPos1: state.detRepairPos1[d],
     };
   }
   return out;
@@ -1426,6 +1464,9 @@ if (
 
       workerResult.detected = 0;
       workerResult.consensusCount = 0;
+      workerResult.repaired = 0;
+      workerResult.repairPos0 = -1;
+      workerResult.repairPos1 = -1;
       workerResult.symbologyId = SYMBOLOGY_NONE;
       workerResult.payloadLen = 0;
       workerResult.symbolCount = 0;
@@ -1522,6 +1563,11 @@ if (
           roiConfidence: workerResult.roiConfidence,
           thetaDeg: workerResult.thetaDeg,
           consensusCount: workerResult.consensusCount,
+          repaired: workerResult.repaired,
+          repairPos0: workerResult.repairPos0,
+          repairPos1: workerResult.repairPos1,
+          // R3 (`checksumRepair`): cumulative decoder counters since worker start [attempted, accepted, ambiguous, rejected, skipped]
+          repairStats: readRepairStats(workerState),
           clusterCount: workerResult.clusterCount,
           medianLabelLenPx: workerResult.medianLabelLenPx,
           tRoiMs: workerResult.tRoiMs,

@@ -83,6 +83,7 @@ export function createTapeRecorder(opts = {}) {
     luma,
     expectedPayloads = [],
     sensorSample = null,
+    repairs = null,
   }) {
     if (!active) return false;
     seen++;
@@ -104,6 +105,8 @@ export function createTapeRecorder(opts = {}) {
         codec: packed.codec,
         expectedPayloads: Array.isArray(expectedPayloads) ? expectedPayloads.slice() : [],
         sensorSample,
+        // R3 (`checksumRepair`): repaired live reads of this frame `{ payload, repaired, pos0, pos1 }`; omitted when none
+        ...(Array.isArray(repairs) && repairs.length > 0 ? { repairs: repairs.slice() } : null),
       },
       data: packed.data,
     });

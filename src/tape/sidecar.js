@@ -45,6 +45,8 @@ export function buildPlainTapeSidecar({
   orientation = 'ladder',
   notes = '',
   tapeFilename = '',
+  repairs = null,
+  repairStats = null,
 } = {}) {
   const uniquePayloads = normalizePayloads(payloads);
   let dist = null;
@@ -66,6 +68,14 @@ export function buildPlainTapeSidecar({
   if (tapeFilename && String(tapeFilename).trim()) {
     sidecar.tapeFilename = String(tapeFilename).trim();
   }
+  // R3 (`checksumRepair`): which labels were read via a repair (1 single-erasure / 2 list decode) and the live counters
+  if (repairs && repairs.size > 0) {
+    sidecar.repairedLabels = [];
+    for (const [payload, r] of repairs) {
+      sidecar.repairedLabels.push({ payload, repaired: r.repaired, pos: [r.pos0, r.pos1].filter((x) => x >= 0), frames: r.frames });
+    }
+  }
+  if (repairStats) sidecar.repairStats = { ...repairStats };
   return sidecar;
 }
 
