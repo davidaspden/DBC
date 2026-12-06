@@ -1,9 +1,9 @@
-import { startCamera, stopCamera, setTorch, listVideoDevices, getExposureInfo, setExposure, pickBackCameras, resPresetSize, cycleResPreset, formatGrantedRes, DEFAULT_RES_PRESET } from '../camera.js?v=9';
+import { startCamera, stopCamera, setTorch, listVideoDevices, getExposureInfo, setExposure, pickBackCameras, resPresetSize, describeGrant, formatGrantedRes, DEFAULT_RES_PRESET, RES_PRESETS } from '../camera.js?v=10';
 import { isOn, setFlag, describe, toWorkerMask, WORKER_FLAG_BITS, resetToDefaults, applyTransientDefaults } from '../flags.js?v=20';
-import { mountDebugPanel } from '../ui/debug-panel.js?v=20';
+import { mountDebugPanel } from '../ui/debug-panel.js?v=21';
 import { createRepairView, noteRepairMessage, drawRepairMarker } from '../util/repair-stats.js';
 import { buildDebugPipelineSlot, bindDebugPipeline, renderDebugPipeline } from '../ui/debug-pipeline.js?v=13';
-import { mountTapePanel } from '../ui/tape-panel.js';
+import { mountTapePanel } from '../ui/tape-panel.js?v=21';
 import { createOrientationTracker, extractPanTiltRollDeg } from './orient.js?v=16';
 import { createPanArrayMapper, CODE_SPAN_FRAC } from './pan-mapper.js?v=17';
 import { createAutoZeroStateMachine } from './autozero.js?v=15';
@@ -56,7 +56,12 @@ const btnZeroTR = document.getElementById('btn-zero-tr');
 const btnZeroCenter = document.getElementById('btn-zero-center');
 const btnCal2 = document.getElementById('btn-cal2');
 const btnSwitchCam = document.getElementById('btn-switch-cam');
-const btnRes = document.getElementById('btn-res');
+const segRes = document.getElementById('seg-res');
+const btnOrient = document.getElementById('btn-orient');
+const resGranted = document.getElementById('res-granted');
+const recSlot = document.getElementById('rec-slot');
+const moreControls = document.getElementById('more-controls');
+const debugSummary = document.getElementById('debug-summary');
 const btnTorch = document.getElementById('btn-torch');
 const btnShutter = document.getElementById('btn-shutter');
 const btnDim = document.getElementById('btn-dim');
@@ -219,6 +224,8 @@ if (flagGravityZero) {
   btnStandMode.textContent = 'Stand: In-Front';
 }
 if (flagFullBleed) btnFullBleed.hidden = false;
+// Flag-gated extras live under "More controls"; open it when any of them is switched on.
+if (moreControls && Array.from(moreControls.querySelectorAll('button')).some((b) => !b.hidden && b.id !== 'btn-cal2')) moreControls.open = true;
 let arrayOverlayLevel = 'normal'; // 'normal' | 'dim' | 'min' (B3)
 let fastShutterOn = false;
 if (flagCamAlign) {
@@ -237,6 +244,22 @@ if (flagGravityZero && typeof screen !== 'undefined' && screen.orientation) {
 // the main scanner. ?flags=-requirePrefixStrict and ?flags=none still win.
 applyTransientDefaults(['requirePrefixStrict']);
 
+// Saved capture choice (resolution + frame orientation), UI only.
+const CAM_PREF_KEY = 'dbc.cam';
+function loadCamPrefs() {
+  let res = DEFAULT_RES_PRESET;
+  let orient = (typeof matchMedia === 'function' && matchMedia('(orientation: landscape)').matches) ? 'landscape' : 'portrait';
+  try {
+    const raw = JSON.parse(localStorage.getItem(CAM_PREF_KEY) || 'null');
+    if (raw && RES_PRESETS[raw.res]) res = raw.res;
+    if (raw && (raw.orient === 'portrait' || raw.orient === 'landscape')) orient = raw.orient;
+  } catch {}
+  return { res, orient };
+}
+function saveCamPrefs() {
+  try { localStorage.setItem(CAM_PREF_KEY, JSON.stringify({ res: app.targetRes, orient: app.camOrient })); } catch {}
+}
+
 const worker = new Worker(new URL('../worker/scanner.worker.js', import.meta.url), { type: 'module' });
 
 
@@ -247,6 +270,7 @@ const app = {
   devices: [],
   deviceIndex: 0,
   targetRes: DEFAULT_RES_PRESET,
+  camOrient: 'portrait', // wanted frame orientation; saved with the resolution in localStorage 'dbc.cam'
   torchOn: false,
   zoom: 1,
   frameW: 1280,
@@ -306,6 +330,7 @@ const debugSnap = {
   },
 };
 let debugPanel = null;
+
 let debugPipelineView = null;
 const DEBUG_UI_INTERVAL_MS = 200;
 const pendingFrameTimes = new Map(); // frameId -> tFrameMs
@@ -1300,10 +1325,13 @@ async function openCameraStream(deviceId = null) {
     stopCamera(app.cam.stream);
     app.cam = null;
   }
+  // Ask for the long edge on the width first (what Android Chrome has always been given); the
+  // granted frame decides the real orientation, so if it is not the wanted one, ask once more swapped.
   const req = resPresetSize(app.targetRes);
-  const reqW = req.width;
-  const reqH = req.height;
+  let reqW = req.width;
+  let reqH = req.height;
   updateStreamHud(0, 0);
+  setGrantedText('requesting ' + app.targetRes + '\u2026', false);
 
   // Unlock PTZ zoom permission on Chrome Android if not already granted
   if (!deviceId) {
@@ -1316,14 +1344,39 @@ async function openCameraStream(deviceId = null) {
     } catch {}
   }
 
-  const cam = await startCamera(videoEl, {
+  const camOpts = () => ({
     deviceId,
     width: reqW,
     height: reqH,
     lock30fps: isOn('lock30fps'),
     fastShutter: flagFastShutter,
   });
+  let cam = await startCamera(videoEl, camOpts());
+  const wantsPortrait = app.camOrient === 'portrait';
+  if ((cam.height > cam.width) !== wantsPortrait) {
+    const firstW = reqW;
+    const firstH = reqH;
+    reqW = firstH;
+    reqH = firstW;
+    stopCamera(cam.stream);
+    let second = null;
+    try { second = await startCamera(videoEl, camOpts()); } catch { second = null; }
+    if (second && (second.height > second.width) === wantsPortrait) {
+      cam = second;
+    } else {
+      // The swapped ask did not give the wanted orientation either: keep the first, better-sized ask.
+      if (second) stopCamera(second.stream);
+      reqW = firstW;
+      reqH = firstH;
+      cam = await startCamera(videoEl, camOpts());
+    }
+  }
   app.cam = cam;
+  {
+    const g = describeGrant(app.targetRes, cam.width, cam.height);
+    const orientNote = (cam.height > cam.width) === (app.camOrient === 'portrait') ? '' : ' (device chose this orientation)';
+    setGrantedText(g.text + orientNote, !g.ok || orientNote !== '');
+  }
   app.torchOn = false;
   btnTorch.disabled = !cam.hasTorch;
   btnTorch.classList.remove('active');
@@ -1438,6 +1491,7 @@ async function handleStartStop() {
     app.running = false;
     orient.stop();
     if (app.cam) { stopCamera(app.cam.stream); app.cam = null; }
+    setGrantedText('will request ' + app.targetRes + ' ' + app.camOrient + ' on Start', false);
     videoEl.srcObject = null;
     btnStart.textContent = 'Start Camera & Gyro';
     btnStart.classList.add('primary');
@@ -1577,18 +1631,50 @@ btnSwitchCam.addEventListener('click', async () => {
   }
 });
 
-btnRes.addEventListener('click', async () => {
-  app.targetRes = cycleResPreset(app.targetRes);
-  btnRes.textContent = app.targetRes;
-  btnRes.classList.toggle('active', app.targetRes !== '720p');
+async function reopenCameraIfRunning() {
   updateStreamHud(app.running ? app.frameW : 0, app.running ? app.frameH : 0);
-  if (app.running) {
-    const dev = app.devices[app.deviceIndex];
-    const ok = await openCameraStream(dev ? dev.deviceId : null).then(() => true, () => false);
-    // keep the left banner in step with the new stream size (btnSwitchCam does the same)
-    if (ok && app.running) setBanner(`Active: ${dev?.label || 'rear lens'} (${app.frameW}×${app.frameH})`, 'active');
+  if (!app.running) {
+    setGrantedText('will request ' + app.targetRes + ' ' + app.camOrient + ' on Start', false);
+    return;
   }
-});
+  const dev = app.devices[app.deviceIndex];
+  const ok = await openCameraStream(dev ? dev.deviceId : null).then(() => true, () => false);
+  // keep the left banner in step with the new stream size (btnSwitchCam does the same)
+  if (ok && app.running) setBanner(`Active: ${dev?.label || 'rear lens'} (${app.frameW}\u00d7${app.frameH})`, 'active');
+  else if (!ok) setGrantedText('camera restart failed at ' + app.targetRes, true);
+}
+
+function syncCaptureControls() {
+  if (segRes) {
+    for (const b of segRes.querySelectorAll('button')) b.classList.toggle('active', b.dataset.res === app.targetRes);
+  }
+  if (btnOrient) btnOrient.textContent = app.camOrient === 'portrait' ? 'Portrait' : 'Landscape';
+}
+
+function setGrantedText(text, warn) {
+  if (!resGranted) return;
+  resGranted.textContent = 'Resolution: ' + text;
+  resGranted.classList.toggle('warn', !!warn);
+}
+
+if (segRes) {
+  segRes.addEventListener('click', (e) => {
+    const b = e.target.closest ? e.target.closest('button[data-res]') : null;
+    if (!b || b.dataset.res === app.targetRes) return;
+    app.targetRes = b.dataset.res;
+    saveCamPrefs();
+    syncCaptureControls();
+    reopenCameraIfRunning();
+  });
+}
+if (btnOrient) {
+  btnOrient.addEventListener('click', () => {
+    app.camOrient = app.camOrient === 'portrait' ? 'landscape' : 'portrait';
+    saveCamPrefs();
+    syncCaptureControls();
+    reopenCameraIfRunning();
+  });
+}
 
 btnTorch.addEventListener('click', async () => {
   if (!app.cam || !app.cam.hasTorch) return;
@@ -1887,6 +1973,13 @@ if (debugPanelRoot) {
     resetToDefaults,
     pipelineSlot,
     showWall: false,
+    presets: true,
+    summaryEl: debugSummary,
+    onPreset() {
+      applyTransientDefaults(['requirePrefixStrict']);
+      for (const f of describe()) applyArrayFlagLive(f.name, f.enabled);
+      showToast('Flag preset applied. Reload if it says a reload-marked flag changed.');
+    },
     onChange(name, enabled) {
       applyArrayFlagLive(name, enabled);
       showToast(`${name} = ${enabled ? 'ON' : 'OFF'}`);
@@ -1959,18 +2052,33 @@ tape = mountTapePanel(document.getElementById('tape-help-root'), {
   document,
   page: 'array',
   enabled: flagTapeRecord,
+  fabHost: recSlot,
   compactDefault: isOn('tapeCompact'),
   getMeta: () => ({ workerFlags: toWorkerMask(), userAgent: navigator.userAgent, layout: selLayout.value, distanceIn: Math.round(mapper.stance.d) }),
   getSidecarExtras: () => ({ repairStats: repairView, orientation: mapper.cfg.labelOrientation || 'ladder', distanceIn: Math.round(mapper.stance.d) }),
   onToast: showToast,
 });
+if (!flagTapeRecord && recSlot) {
+  const a = document.createElement('a');
+  a.textContent = '\u25CF Enable REC';
+  a.title = 'Reload with ?tape=1 to show the tape record button';
+  try {
+    const u = new URL(location.href);
+    u.searchParams.set('tape', '1');
+    a.href = u.pathname + u.search;
+  } catch { a.href = './array.html?tape=1'; }
+  recSlot.appendChild(a);
+}
 updateStartCornerButtons();
 applyZeroAtCorner('top-left');
 updateSummaryUi();
-if (btnRes) {
-  btnRes.textContent = app.targetRes;
-  btnRes.classList.toggle('active', app.targetRes !== '720p');
+{
+  const prefs = loadCamPrefs();
+  app.targetRes = prefs.res;
+  app.camOrient = prefs.orient;
 }
+syncCaptureControls();
+setGrantedText('will request ' + app.targetRes + ' ' + app.camOrient + ' on Start', false);
 updateStreamHud(0, 0);
 if (btnPipToggle && arrayPip) {
   btnPipToggle.addEventListener('click', (e) => {

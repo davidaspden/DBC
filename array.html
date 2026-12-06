@@ -445,18 +445,85 @@
       color: #86efac;
       min-height: 15px;
     }
+
+    /* ---- Phone-first layout (UI cleanup) ---- */
+    .page { gap: 8px; }
+    header { flex-wrap: nowrap; }
+    h1 { font-size: 15px; }
+    .page-menu { position: relative; flex: 0 0 auto; }
+    .page-menu > summary {
+      list-style: none; cursor: pointer; user-select: none;
+      color: var(--accent); font-size: 11px; font-weight: 700;
+      padding: 5px 10px; border-radius: 6px; white-space: nowrap;
+      border: 1px solid rgba(56, 189, 248, 0.35); background: rgba(14, 165, 233, 0.10);
+    }
+    .page-menu > summary::-webkit-details-marker { display: none; }
+    .page-menu .nav-links {
+      position: absolute; right: 0; top: calc(100% + 4px); z-index: 40;
+      flex-direction: column; gap: 4px; padding: 6px; min-width: 150px;
+      background: rgba(9, 13, 20, 0.97); border: 1px solid rgba(56, 189, 248, 0.45); border-radius: 8px;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.6);
+    }
+    .page-menu .nav-link { padding: 8px 10px; font-size: 12px; }
+    .cam-stage { max-height: 36dvh; }
+    .metrics { gap: 4px; }
+    .metric { padding: 3px 6px; border-radius: 7px; }
+    .metric-label { font-size: 8px; }
+    .metric-val { font-size: 11px; margin-top: 0; }
+    .card { padding: 8px 9px; gap: 6px; }
+    .ctl-row { display: flex; gap: 6px; align-items: stretch; }
+    .ctl-row > button, .ctl-row > .seg { min-height: 40px; }
+    .seg { display: flex; flex: 1 1 0; border: 1px solid rgba(148, 163, 184, 0.35); border-radius: 8px; overflow: hidden; min-width: 0; }
+    .seg > button { flex: 1 1 0; min-height: 40px; border: 0; border-radius: 0; padding: 0 4px; font-size: 12px; background: #1e293b; min-width: 0; }
+    .seg > button + button { border-left: 1px solid rgba(148, 163, 184, 0.25); }
+    .seg > button.active { background: var(--green-bg); color: #86efac; box-shadow: inset 0 -3px 0 var(--green); }
+    .card > .seg { flex: 0 0 auto; }
+    .seg.zero > button { min-height: 34px; font-size: 11px; }
+    #btn-orient { flex: 0 0 auto; min-width: 118px; }
+    .granted { margin: 0; font-size: 10px; color: var(--muted); line-height: 1.3; }
+    .granted.warn { color: #fbbf24; }
+    .fold { border: 1px solid var(--border); border-radius: 8px; background: rgba(15, 23, 42, 0.6); }
+    .fold > summary { cursor: pointer; list-style: none; padding: 8px 10px; font-size: 11px; font-weight: 800; letter-spacing: 0.04em; text-transform: uppercase; color: var(--accent); display: flex; justify-content: flex-start; gap: 0; user-select: none; }
+    .fold > summary::-webkit-details-marker { display: none; }
+    .fold > summary::before { content: '\25B8'; color: #64748b; margin-right: 6px; }
+    .fold[open] > summary::before { content: '\25BE'; }
+    .fold > summary .mono { color: #e2e8f0; text-transform: none; letter-spacing: 0; font-weight: 700; }
+    .fold-body { padding: 4px 10px 10px; display: flex; flex-direction: column; gap: 8px; }
+    .fold-body.btn-row { flex-direction: row; }
+    #zoom-row { flex-direction: row; align-items: center; gap: 8px; }
+    #zoom-row .field-top { flex: 0 0 auto; gap: 6px; }
+    #zoom-row input[type="range"] { flex: 1 1 auto; }
+    #zoom-row[hidden], #rec-slot:empty { display: none; }
+    .fold-card { padding: 0; gap: 0; }
+    .fold-card > summary { list-style: none; cursor: pointer; padding: 9px 11px; user-select: none; }
+    .fold-card > summary::-webkit-details-marker { display: none; }
+    .fold-card > summary::before { content: '\25B8'; color: #64748b; margin-right: 6px; }
+    .fold-card[open] > summary::before { content: '\25BE'; }
+    .fold-card > summary { justify-content: flex-start; gap: 0; }
+    .fold-card > summary .mono { margin-left: auto; }
+    .fold-card > #array-canvas { width: calc(100% - 22px); }
+    .fold-card[open] > summary { border-bottom: 1px solid var(--border); margin-bottom: 8px; }
+    .fold-card > :not(summary) { margin-left: 11px; margin-right: 11px; }
+    .fold-card > :last-child { margin-bottom: 10px; }
+    .fold-card > .fold-card-gap { margin-top: 0; }
+    .fold-card[open] { gap: 8px; }
+    #rec-slot { display: flex; flex: 1 1 0; min-width: 0; }
+    #rec-slot > a { flex: 1 1 0; display: flex; align-items: center; justify-content: center; text-decoration: none; color: #fecaca; font-size: 12px; font-weight: 800; border: 1px dashed #ef4444; border-radius: 8px; }
   </style>
 </head>
 <body>
   <main class="page">
     <header>
       <h1>Tilt &amp; Pan Array Scanner</h1>
-      <nav class="nav-links">
-        <a class="nav-link" href="./index.html">&larr; Scanner</a>
-        <a class="nav-link" href="./sim.html">3D Sim</a>
-        <a class="nav-link" href="./ar.html?sim=arWall">AR Wall</a>
-        <a class="nav-link" href="./diag.html">Device Check</a>
-      </nav>
+      <details class="page-menu" id="page-menu">
+        <summary>Pages &#9662;</summary>
+        <nav class="nav-links">
+          <a class="nav-link" href="./index.html">&larr; Scanner</a>
+          <a class="nav-link" href="./sim.html">3D Sim</a>
+          <a class="nav-link" href="./ar.html?sim=arWall">AR Wall</a>
+          <a class="nav-link" href="./diag.html">Device Check</a>
+        </nav>
+      </details>
     </header>
 
     <section id="cam-stage" class="cam-stage" title="On desktop without gyro, drag here to simulate tilt & pan">
@@ -510,44 +577,55 @@
       </div>
     </section>
 
-    <section class="card">
-      <div class="btn-row">
+    <section class="card" id="controls-card" aria-label="Camera controls">
+      <div class="ctl-row">
         <button id="btn-start" class="primary" type="button">Start Camera &amp; Gyro</button>
-        <button id="btn-cal2" type="button" disabled>2-Corner Cal</button>
+        <div id="rec-slot"></div>
       </div>
-      <div class="btn-row" aria-label="Set starting zero point">
+      <div class="ctl-row" aria-label="Capture resolution and orientation">
+        <div class="seg" id="seg-res" role="group" aria-label="Resolution">
+          <button type="button" data-res="720p">720</button>
+          <button type="button" data-res="1080p">1080</button>
+          <button type="button" data-res="4K">4K</button>
+        </div>
+        <button id="btn-orient" type="button" aria-label="Frame orientation" title="Portrait / landscape frames">Portrait</button>
+      </div>
+      <p id="res-granted" class="granted mono">Resolution: not started</p>
+      <div class="seg zero" role="group" aria-label="Set starting zero point">
         <button id="btn-zero-tl" class="active" type="button">Zero TL (R1C1)</button>
         <button id="btn-zero-tr" type="button">Zero TR (R1C4)</button>
         <button id="btn-zero-center" type="button">Zero Center</button>
       </div>
-      <div class="btn-row">
+      <div class="ctl-row">
         <button id="btn-switch-cam" type="button" hidden>Switch Lens</button>
-        <button id="btn-res" class="active" type="button">1080p</button>
         <button id="btn-torch" type="button" disabled>Torch</button>
-        <button id="btn-shutter" type="button" hidden>Fast 1/500s</button>
-        <button id="btn-dim" type="button" hidden>Dim</button>
-        <button id="btn-mode-slide" type="button" hidden>Mode: Pan</button>
-        <button id="btn-auto-zero" type="button" hidden>Auto Zero</button>
-        <button id="btn-undo-zero" type="button" hidden>Undo Zero</button>
-        <button id="btn-stand-mode" type="button" hidden>Stand: In-Front</button>
-        <button id="btn-fullbleed" type="button" hidden>Full-Bleed</button>
         <button id="btn-sound" class="active" type="button">Beep ON</button>
       </div>
-      <button id="btn-fullbleed-exit" type="button">Exit Full-Bleed</button>
       <div id="zoom-row" class="field" hidden>
         <div class="field-top">
-          <label for="rng-zoom">Camera Zoom</label>
+          <label for="rng-zoom">Zoom</label>
           <span id="lbl-zoom" class="mono">1.0×</span>
         </div>
         <input id="rng-zoom" type="range" min="1" max="5" step="0.1" value="1">
       </div>
+      <details class="fold" id="more-controls">
+        <summary><span>More controls</span></summary>
+        <div class="fold-body btn-row">
+          <button id="btn-cal2" type="button" disabled>2-Corner Cal</button>
+          <button id="btn-shutter" type="button" hidden>Fast 1/500s</button>
+          <button id="btn-dim" type="button" hidden>Dim</button>
+          <button id="btn-mode-slide" type="button" hidden>Mode: Pan</button>
+          <button id="btn-auto-zero" type="button" hidden>Auto Zero</button>
+          <button id="btn-undo-zero" type="button" hidden>Undo Zero</button>
+          <button id="btn-stand-mode" type="button" hidden>Stand: In-Front</button>
+          <button id="btn-fullbleed" type="button" hidden>Full-Bleed</button>
+        </div>
+      </details>
+      <button id="btn-fullbleed-exit" type="button">Exit Full-Bleed</button>
     </section>
 
-    <section class="card">
-      <div class="card-head">
-        <span>Live Tilt &amp; Pan Array Map</span>
-        <span id="aim-cell-label" class="mono">Aim: --</span>
-      </div>
+    <details class="card fold-card" id="map-card">
+      <summary class="card-head"><span>Live Tilt &amp; Pan Array Map</span><span id="aim-cell-label" class="mono">Aim: --</span></summary>
       <canvas id="array-canvas" width="680" height="630" aria-label="Interactive array scan grid"></canvas>
       <div id="unplaced-box" class="unplaced-list mono" hidden></div>
       <div class="btn-row">
@@ -558,10 +636,10 @@
       <p class="hint">
         Pick a start corner (<strong>Zero TL</strong> or <strong>Zero TR</strong>), aim at that top corner, and tap <strong>Start Camera &amp; Gyro</strong> (or tap either Zero button anytime while scanning). You can also tap any cell in the grid to re-anchor, or run <strong>2-Corner Cal</strong> from your chosen top corner to the opposite bottom corner.
       </p>
-    </section>
+    </details>
 
-    <section class="card">
-      <div class="card-head"><span>Array &amp; Sensor Settings</span></div>
+    <details class="card fold-card" id="settings-card">
+      <summary class="card-head"><span>Array &amp; sensor settings</span></summary>
       <div class="field-grid">
         <div class="field">
           <div class="field-top"><label for="sel-layout">Array preset</label></div>
@@ -614,17 +692,19 @@
         <label><input id="chk-inv-tilt" type="checkbox"> Invert Tilt (U/D)</label>
         <label><input id="chk-blur-gate" type="checkbox" checked> Pitch-shake blur guard</label>
       </div>
+    </details>
 
-      <details id="debug-panel-wrap" class="dbg-host">
-        <summary>
-          Debug — flags, tensor &amp; live readouts
-        </summary>
-        <div id="debug-panel-root"></div>
-      </details>
-      <div id="tape-help-root" style="margin-top: 6px;"></div>
-    </section>
+    <details id="debug-panel-wrap" class="card fold-card">
+      <summary class="card-head"><span id="debug-summary">Flags &amp; debug</span></summary>
+      <div id="debug-panel-root"></div>
+    </details>
+
+    <details class="fold" id="tape-help-wrap">
+      <summary><span>Tape help</span></summary>
+      <div id="tape-help-root" class="fold-body"></div>
+    </details>
   </main>
 
-  <script type="module" src="./src/array/app.js?v=20"></script>
+  <script type="module" src="./src/array/app.js?v=21"></script>
 </body>
 </html>

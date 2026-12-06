@@ -164,4 +164,15 @@ await test('helpers and page wiring: index + array mount the shared panel, old b
   }
 });
 
+await test('fabHost: REC button mounts inline in the given host, not on the body', async () => {
+  const doc = mockDoc();
+  const root = doc.createElement('div');
+  const host = doc.createElement('div');
+  mountTapePanel(root, { document: doc, page: 'array', enabled: true, fabHost: host, navigator: { userAgent: 'test' } });
+  const inHost = all(host, (n) => n.className.includes('dbc-tp-fab'));
+  assert.equal(inHost.length, 1);
+  assert.ok(inHost[0].className.includes('inline'));
+  assert.equal(all(doc.body, (n) => n.className.includes('dbc-tp-fab')).length, 0);
+});
+
 console.log(`ZIG-36 tape panel tests: ${passed} passed`);

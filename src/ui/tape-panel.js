@@ -183,6 +183,7 @@ const CSS = `
 .dbc-tp-row{display:flex;align-items:center;gap:10px;margin-top:4px;flex-wrap:wrap}
 .dbc-tp-row label{display:flex;align-items:center;gap:4px;font-size:12px;color:#cbd5e1}
 .dbc-tp-fab{position:fixed;right:14px;bottom:calc(env(safe-area-inset-bottom,0px) + 110px);z-index:2147483000;width:64px;height:64px;border-radius:50%;border:3px solid #fff;background:#dc2626;color:#fff;font:800 15px/1 system-ui,sans-serif;box-shadow:0 4px 16px rgba(0,0,0,.55);touch-action:manipulation}
+.dbc-tp-fab.inline{position:static;z-index:auto;width:auto;height:auto;min-height:44px;flex:1 1 0;padding:0 12px;border-width:2px;border-radius:8px;box-shadow:none;font-size:13px}
 .dbc-tp-fab.rec{border-radius:14px;background:#111827;border-color:#ef4444;color:#fecaca}
 .dbc-tp-banner{position:fixed;left:0;right:0;top:0;z-index:2147483001;display:flex;align-items:center;gap:10px;padding:calc(env(safe-area-inset-top,0px) + 8px) 12px 8px;background:#b91c1c;color:#fff;font:700 15px/1.2 system-ui,sans-serif;box-shadow:0 2px 12px rgba(0,0,0,.5)}
 .dbc-tp-banner .dot{width:14px;height:14px;border-radius:50%;background:#fff;animation:dbcTpBlink 1s steps(2) infinite;flex:0 0 auto}
@@ -255,6 +256,7 @@ export async function shareTapeFiles(nav, { bytes, json, stem }) {
  *   document?: Document, page: string, enabled: boolean, compactDefault?: boolean,
  *   getMeta?: () => object, getSidecarExtras?: () => object, onToast?: (msg: string) => void,
  *   navigator?: Navigator, location?: Location,
+ *   fabHost?: Element,   // mount the REC button inline here instead of floating bottom-right
  * }} opts
  */
 export function mountTapePanel(root, opts = {}) {
@@ -322,7 +324,12 @@ export function mountTapePanel(root, opts = {}) {
       if (session.isRecording()) finish('Stopped');
       else if (!pending) begin();
     });
-    doc.body.appendChild(fab);
+    if (opts.fabHost) {
+      fab.classList.add('inline');
+      opts.fabHost.appendChild(fab);
+    } else {
+      doc.body.appendChild(fab);
+    }
   }
 
   function begin() {

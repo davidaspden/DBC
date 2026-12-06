@@ -12,7 +12,9 @@
  * reused snapshot object.
  */
 
+import { FLAG_PRESETS, presetTargets, presetChanges, matchingPreset } from './flag-presets.js';
 import {
+  FLAG_DEFS,
   FLAG_GROUPS,
   STORAGE_KEY,
   buildFlagSectionModel,
@@ -55,6 +57,12 @@ export const DEBUG_PANEL_CSS = `
 .dbg-v.muted { color:#64748b; }
 .dbg-flag-toolbar { display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin:0 0 4px; }
 .dbg-flag-toolbar button { flex:0 0 auto; min-height:28px; padding:0 8px; font-size:10px; }
+.dbg-presets { display:flex; flex:1 1 100%; gap:0; border:1px solid rgba(148,163,184,0.35); border-radius:8px; overflow:hidden; }
+.dbg-presets[hidden] { display:none !important; }
+.dbg-presets button { flex:1 1 0; min-height:30px; padding:0 4px; font-size:10px; border:0; border-radius:0; background:rgba(30,41,59,0.92); color:#cbd5e1; }
+.dbg-presets button + button { border-left:1px solid rgba(148,163,184,0.25); }
+.dbg-presets button.on { background:rgba(14,165,233,0.35); color:#e0f2fe; }
+.dbg-flag.on .dbg-flag-name > span:first-child { color:#7dd3fc; font-weight:700; }
 .dbg-flag-note, .dbg-flag-hint { color:#94a3b8; font-size:10px; line-height:1.35; }
 .dbg-flag-note { color:#fbbf24; }
 .dbg-flag-group { border-top:1px solid rgba(148,163,184,0.14); }
@@ -89,7 +97,7 @@ export const DEBUG_PANEL_CSS = `
 @media (max-width:480px) {
   .dbg-host .dbg-flag-group > summary { padding:8px 0; font-size:11px; }
   .dbg-host .dbg-flag-list { gap:0; }
-  .dbg-host .dbg-flag { min-height:32px; font-size:12px; gap:2px 8px; }
+  .dbg-host .dbg-flag { min-height:30px; font-size:12px; gap:2px 8px; }
   .dbg-host .dbg-flag input { width:18px; height:18px; }
   .dbg-host .dbg-flag-toolbar button { min-height:34px; font-size:11px; }
 }
@@ -264,6 +272,9 @@ function kvRow(doc, key, id) {
  *   onReset?: () => void,
  *   pipelineSlot?: * | null,
  *   showWall?: boolean,
+ *   presets?: boolean,          // show the Baseline / Defaults / Monday-on preset row
+ *   onPreset?: (id: string, changes: Array<{name: string, enabled: boolean}>) => void,
+ *   summaryEl?: Element,        // optional host <summary> text: flags-on count + matching preset
  *   page?: string
  * }} deps
  */
@@ -293,7 +304,28 @@ export function mountDebugPanel(container, deps) {
   ui.reload = el(doc, 'button', { type: 'button', text: 'Reload to apply', hidden: true });
   ui.hint = el(doc, 'div', { className: 'dbg-flag-hint', text: 'Worker flags apply on the next frame. Flags marked reload need a page reload.' });
   ui.note = el(doc, 'div', { className: 'dbg-flag-note', hidden: true, text: '' });
-  flagsBody.appendChild(el(doc, 'div', { className: 'dbg-flag-toolbar' }, [ui.reset, ui.reload]));
+  ui.presets = el(doc, 'div', { className: 'dbg-presets', hidden: !deps.presets, attrs: { role: 'group', 'aria-label': 'Flag presets' } });
+  ui.presetBtns = {};
+  for (const pr of FLAG_PRESETS) {
+    const b = el(doc, 'button', { type: 'button', text: pr.label, title: pr.title });
+    ui.presetBtns[pr.id] = b;
+    ui.presets.appendChild(b);
+    b.addEventListener('click', () => {
+      const changes = presetChanges(presetTargets(pr.id, FLAG_DEFS), describeFlags());
+      let needsReload = false;
+      const reloadByName = new Map(describeFlags().map((f) => [f.name, Boolean(f.reload)]));
+      for (const c of changes) {
+        setFlagFn(c.name, c.enabled, true);
+        if (reloadByName.get(c.name)) needsReload = true;
+      }
+      ui.note.hidden = false;
+      setText(ui.note, `${pr.title}: ${changes.length} flag${changes.length === 1 ? '' : 's'} changed.${needsReload ? ' Reload to apply the page-level ones.' : ''} URL ?flags= still wins.`);
+      if (needsReload) ui.reload.hidden = false;
+      if (deps.onPreset) deps.onPreset(pr.id, changes);
+      renderFlags();
+    });
+  }
+  flagsBody.appendChild(el(doc, 'div', { className: 'dbg-flag-toolbar' }, [ui.presets, ui.reset, ui.reload]));
   flagsBody.appendChild(ui.hint);
   flagsBody.appendChild(ui.note);
   ui.groupMounts = el(doc, 'div');
@@ -453,7 +485,7 @@ export function mountDebugPanel(container, deps) {
           el(doc, 'em', { text: f.item || '' }),
           ...badgeFor(doc, f),
         ]);
-        const lbl = el(doc, 'label', { className: 'dbg-flag', title: `${f.item}: ${f.desc}` }, [cb, nameWrap]);
+        const lbl = el(doc, 'label', { className: f.enabled ? 'dbg-flag on' : 'dbg-flag', title: `${f.item}: ${f.desc}` }, [cb, nameWrap]);
         body.appendChild(lbl);
       }
       const grp = el(doc, 'details', { className: 'dbg-flag-group', open: onCount > 0 }, [
@@ -461,6 +493,20 @@ export function mountDebugPanel(container, deps) {
         body,
       ]);
       ui.groupMounts.appendChild(grp);
+    }
+    if (deps.presets) {
+      const flat = [];
+      for (const g of grouped) for (const f of g.flags) if (!f.sim) flat.push(f);
+      const cur = matchingPreset(FLAG_DEFS, flat);
+      for (const id of Object.keys(ui.presetBtns)) {
+        const on = id === cur;
+        if (ui.presetBtns[id].classList.contains('on') !== on) ui.presetBtns[id].classList.toggle('on', on);
+      }
+      if (deps.summaryEl) {
+        const nOn = flat.reduce((n, f) => n + (f.enabled ? 1 : 0), 0);
+        const pr = FLAG_PRESETS.find((x) => x.id === cur);
+        setText(deps.summaryEl, `Flags & debug \u00b7 ${nOn} on${pr ? ' \u00b7 ' + pr.label : ''}`);
+      }
     }
     return grouped;
   }
