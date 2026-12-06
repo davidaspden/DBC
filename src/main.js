@@ -31,19 +31,17 @@ import {
   DEFAULT_RES_PRESET,
 } from './camera.js';
 import { ROI_CONFIDENCE_THRESHOLD } from './worker/roi.js';
-import { isOn, setFlag, describe, toWorkerMask, resetToDefaults } from './flags.js?v=19';
+import { isOn, setFlag, describe, toWorkerMask, resetToDefaults } from './flags.js?v=20';
 import { describeSimFlags, setSimFlag } from './sim/simflags.js';
-import { mountDebugPanel } from './ui/debug-panel.js?v=19';
-import { createRepairView, noteRepairMessage, collectRepairTags, accumulateRepairTags, drawRepairMarker } from './util/repair-stats.js';
-import { bindDebugPipeline, ensureDebugPipelineStyles, renderDebugPipeline } from './ui/debug-pipeline.js?v=12';
-import { mountTapeHelp } from './ui/tape-help.js';
+import { mountDebugPanel } from './ui/debug-panel.js?v=20';
+import { createRepairView, noteRepairMessage, drawRepairMarker } from './util/repair-stats.js';
+import { bindDebugPipeline, ensureDebugPipelineStyles, renderDebugPipeline } from './ui/debug-pipeline.js?v=13';
+import { mountTapePanel } from './ui/tape-panel.js';
 import { formatExposureLabel } from './capture/exposure.js';
 import { computeEvenCropRect, offsetDetectionByCrop, computeTallGuideCropRect, createFollowCropController } from './capture/crop.js';
 import { runLensProbe } from './capture/lensprobe.js';
 import { initOverlayDim } from './ui/overlay-dim.js';
 import { createPauseController } from './ui/pause.js';
-import { createTapeRecorder } from './tape/record.js';
-import { buildPlainTapeSidecar, downloadPlainTapeSidecar } from './tape/sidecar.js';
 import {
   createFrameToScreenMapper,
   readRealFrameSize,
@@ -59,16 +57,6 @@ import { GYRO_MAP_W3C, GYRO_MAP_CYCLIC, GYRO_MAP_AUTO, createRotMapRecorder, rot
 const DEG_TO_RAD = Math.PI / 180;
 
 const YUV_Y_FIRST_FORMATS = new Set(['I420', 'I420A', 'NV12', 'I422', 'I444']);
-const PLAIN_TAPE_MAX_FRAMES = 450;
-
-function formatTapeTimestamp(d = new Date()) {
-  const pad2 = (n) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}${pad2(d.getMonth() + 1)}${pad2(d.getDate())}-${pad2(d.getHours())}${pad2(d.getMinutes())}${pad2(d.getSeconds())}`;
-}
-
-function makePlainTapeStem(page, d = new Date()) {
-  return `dbc-${page}-${formatTapeTimestamp(d)}`;
-}
 const RGB_PACKED_FORMATS = new Set(['RGBA', 'RGBX', 'BGRA', 'BGRX']);
 const MAX_HISTORY_ITEMS = 50;
 const LIVE_DEBOUNCE_MS = 1500;
@@ -84,12 +72,6 @@ const els = {
   btnFocusClose: document.getElementById('btn-focus-close'),
   btnPause: document.getElementById('btn-pause'),
   btnLensProbe: document.getElementById('btn-lens-probe'),
-  btnTape: document.getElementById('btn-tape'),
-  btnTapeSidecar: document.getElementById('btn-tape-sidecar'),
-  tapeSidecarBar: document.getElementById('tape-sidecar-bar'),
-  inpTapeLighting: document.getElementById('inp-tape-lighting'),
-  inpTapeDistance: document.getElementById('inp-tape-distance'),
-  inpTapeNotes: document.getElementById('inp-tape-notes'),
   zoomBar: document.getElementById('zoom-bar'),
   zoomSlider: document.getElementById('zoom-slider'),
   zoomVal: document.getElementById('zoom-val'),
@@ -218,12 +200,7 @@ const app = {
   fastShutterOn: false,
   closeFocusOn: false,
   pauseCtl: isOn('pauseCtl') ? createPauseController() : null,
-  tapeRecorder: isOn('tapeRecord') ? createTapeRecorder({ maxFrames: PLAIN_TAPE_MAX_FRAMES, everyNth: 1, meta: { page: 'index' } }) : null,
-  tapeRecording: false,
-  tapeInFlight: 0,
-  lastTapeStem: '',
-  tapePayloads: new Set(),
-  tapeRepairs: new Map(),
+  tape: null, // ZIG-36: shared tape panel (src/ui/tape-panel.js), mounted at boot
   repairView: createRepairView(),
   lastCropX: 0,
   lastCropY: 0,
@@ -855,6 +832,8 @@ function dispatchLiveFrame(cap, frameTsMs) {
     byteOffset: cap.byteOffset,
     tCaptureMs: cap.tCaptureMs,
     debug: app.debugOpen,
+    // ZIG-36 (`tapeCompact`): ask for Stage 1 cluster boxes only while a compact tape records
+    tapeRois: app.tape ? app.tape.wantsRois() : false,
     buffer: cap.buffer,
   };
 
@@ -902,44 +881,9 @@ function handleWorkerMessage(event) {
       app.pendingPgmCapture = false;
       downloadLumaAsPGM(returnedView, msg.frameW || app.frameWidth, msg.frameH || app.frameHeight);
     }
-    // GR3/AT4 (`tapeRecord`): capture raw Y-plane frame + golden payloads when recording
-    if (app.tapeRecorder && app.tapeRecording) {
-      const stBefore = app.tapeRecorder.getStats();
-      if (stBefore.frameCount + app.tapeInFlight >= stBefore.maxFrames) {
-        if (stBefore.frameCount >= stBefore.maxFrames) {
-          finishIndexTapeRecording({ capReached: true });
-        }
-      } else {
-        const detPayloads = Array.isArray(msg.detections) && msg.detections.length > 0
-          ? msg.detections.map((d) => d.payload).filter(Boolean)
-          : (msg.payload ? [msg.payload] : []);
-        for (let i = 0; i < detPayloads.length; i++) app.tapePayloads.add(detPayloads[i]);
-        const tapeRepairRows = collectRepairTags(msg.detections);
-        accumulateRepairTags(app.tapeRepairs, tapeRepairRows);
-        app.tapeInFlight++;
-        app.tapeRecorder.pushFrame({
-          frameId: msg.frameId || 0,
-          tFrameMs: msg.tFrameMs || performance.now(),
-          fps: Math.round(app.fpsValue * 10) / 10,
-          width: msg.frameW || app.frameWidth,
-          height: msg.frameH || app.frameHeight,
-          cropX: msg.cropX || 0,
-          cropY: msg.cropY || 0,
-          luma: returnedView,
-          expectedPayloads: detPayloads,
-          repairs: tapeRepairRows,
-        }).then(() => {
-          app.tapeInFlight = Math.max(0, app.tapeInFlight - 1);
-          if (!app.tapeRecorder) return;
-          const st = app.tapeRecorder.getStats();
-          if (app.tapeRecording) {
-            if (els.btnTape) els.btnTape.textContent = `Save .dbct (${st.frameCount}/${st.maxFrames})`;
-            if (st.frameCount >= st.maxFrames) {
-              finishIndexTapeRecording({ capReached: true });
-            }
-          }
-        });
-      }
+    // GR3/AT4 (`tapeRecord`) + ZIG-36: hand the returned Y-plane to the shared tape panel while recording
+    if (app.tape && app.tape.isRecording()) {
+      app.tape.offerFrame({ msg, luma: returnedView, fps: Math.round(app.fpsValue * 10) / 10 });
     }
     recycleFrameBuffer(returnedView, lastTransferredWasWebCodecs);
   }
@@ -2197,69 +2141,6 @@ if (app.lensProbeEnabled && els.btnLensProbe) {
   });
 }
 
-function finishIndexTapeRecording({ capReached = false } = {}) {
-  if (!app.tapeRecorder || !app.tapeRecording) return;
-  app.tapeRecording = false;
-  app.tapeRecorder.stop();
-  if (els.btnTape) {
-    els.btnTape.classList.remove('active');
-    els.btnTape.textContent = 'Rec Tape';
-  }
-  const st = app.tapeRecorder.getStats();
-  if (st.frameCount > 0) {
-    const stem = makePlainTapeStem('index');
-    app.lastTapeStem = stem;
-    const filename = `${stem}.dbct`;
-    app.tapeRecorder.triggerDownload(filename);
-    if (capReached) {
-      setStatus(app.state, `450-frame cap reached (${st.frameCount}/${st.maxFrames}) — saved ${filename}`);
-    } else {
-      setStatus(app.state, `Saved ${st.frameCount}/${st.maxFrames} frames to ${filename}`);
-    }
-  } else if (capReached) {
-    setStatus(app.state, `450-frame cap reached — tape stopped`);
-  }
-}
-
-if (app.tapeRecordEnabled && els.btnTape && app.tapeRecorder) {
-  els.btnTape.hidden = false;
-  if (els.btnTapeSidecar) els.btnTapeSidecar.hidden = false;
-  if (els.tapeSidecarBar) els.tapeSidecarBar.hidden = false;
-  els.btnTape.addEventListener('click', () => {
-    if (!app.tapeRecording) {
-      app.tapeRecorder.start();
-      app.tapePayloads.clear();
-      app.tapeRepairs.clear();
-      app.tapeInFlight = 0;
-      app.tapeRecording = true;
-      els.btnTape.classList.add('active');
-      els.btnTape.textContent = `Save .dbct (0/${PLAIN_TAPE_MAX_FRAMES})`;
-    } else {
-      finishIndexTapeRecording({ capReached: false });
-    }
-  });
-  if (els.btnTapeSidecar) {
-    els.btnTapeSidecar.addEventListener('click', () => {
-      const stem = app.lastTapeStem || makePlainTapeStem('index');
-      app.lastTapeStem = stem;
-      const sidecar = buildPlainTapeSidecar({
-        payloads: app.tapePayloads,
-        repairs: app.tapeRepairs,
-        repairStats: app.repairView,
-        device: (typeof navigator !== 'undefined' && navigator.userAgent) || '',
-        lighting: els.inpTapeLighting ? els.inpTapeLighting.value : '',
-        distanceIn: els.inpTapeDistance ? els.inpTapeDistance.value : '',
-        orientation: app.verticalMode ? 'ladder' : 'ladder',
-        notes: els.inpTapeNotes ? els.inpTapeNotes.value : '',
-        tapeFilename: `${stem}.dbct`,
-      });
-      const jsonName = `${stem}.json`;
-      downloadPlainTapeSidecar(sidecar, jsonName);
-      setStatus(app.state, `Saved sidecar ${jsonName} (${sidecar.labels.length} label${sidecar.labels.length === 1 ? '' : 's'})`);
-    });
-  }
-}
-
 els.btnSound.addEventListener('click', () => {
   app.soundEnabled = !app.soundEnabled;
   els.btnSound.textContent = app.soundEnabled ? 'Sound ON' : 'Muted';
@@ -2395,5 +2276,13 @@ if (app.flowSeedEnabled || app.overlayPredictEnabled) {
 }
 
 mountIndexDebugPanel();
-mountTapeHelp(document.getElementById('tape-help-root'), { document, page: 'index' });
+app.tape = mountTapePanel(document.getElementById('tape-help-root'), {
+  document,
+  page: 'index',
+  enabled: app.tapeRecordEnabled,
+  compactDefault: isOn('tapeCompact'),
+  getMeta: () => ({ workerFlags: toWorkerMask(), userAgent: navigator.userAgent }),
+  getSidecarExtras: () => ({ repairStats: app.repairView, orientation: 'ladder' }),
+  onToast: (m) => setStatus(app.state, m),
+});
 setStatus('IDLE', 'Ready — Start Camera, Random InventBar (Space), or Open Image');

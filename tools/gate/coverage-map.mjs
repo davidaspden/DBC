@@ -27,6 +27,13 @@ export const PRODUCT_FLAG_COVERAGE = Object.freeze({
     planned: 'S15/T4',
     reason: 'Browser MediaStream/CompressionStream tape recording; round-trip verified in Node tape test (T4 adds sim-to-tape).',
   },
+  tapeCompact: {
+    registry: 'product',
+    scenarios: [],
+    tests: [{ file: 'tests/tape-compact.test.js', testName: 'compact tape round-trips crops exactly and replays identical decodes' }],
+    planned: 'ZIG-36',
+    reason: 'Recording-only storage mode (4x context + RoI crops); round-trip and replay equality verified in Node.',
+  },
 
   // Stream W — Worker / Decoder (all non-exclusive worker flags exercised by S02 & FC scenarios + unit tests)
   vertFallback: {

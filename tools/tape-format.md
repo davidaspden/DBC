@@ -125,3 +125,33 @@ Each AR tape pairs with a JSON sidecar produced by `recorder.buildSidecar()` so 
 - **Budget ceiling:** Keep recorded tapes **under 400 MB** (`AR_TAPE_MAX_BYTES_CEILING = 400 MiB`) for a **60 s** session at `1080x1920` gzipped.
 - Uncropped `1080x1920` at 30 fps is ~3.56 GiB raw over 60 s; even with matte-wall gzip compression (~15–35%), high-ISO sensor noise can push full-frame 1080p above the 400 MB ceiling.
 - **For long sessions:** Crop to the guide band (`computeCentreBandCrop`), switch capture resolution to **720p (`1280x720`)**, or increase `everyNth` (e.g. `2` or `3`) to stay comfortably below 400 MB and avoid mobile browser memory pressure.
+
+## Compact frames (ZIG-36, `tapeCompact`)
+
+Compact tapes are still `.dbct` v1 (same container, same parser). The header sets
+`meta.compact = true`, `meta.compactScale = 4` and adds `offeredFrames`, `skippedFrames`,
+`keepReasons` (`first | decode | roi | gyro | motion | heartbeat`) and `capReason`
+(`frames | bytes | duration | null`).
+
+Each kept frame's decompressed payload is:
+
+1. **Context plane** `ctxW x ctxH` (`ceil(width/4) x ceil(height/4)`): 4x4 box mean with
+   `(sum + 8) >> 4` rounding — the same grid as `roi.js` Pass 1a, so a nearest-neighbour
+   re-expand gives Stage 1 the exact downsample it saw live.
+2. **Crops** in `meta.compact.crops` order, each `[x, y, w, h]` (x, y 4-aligned) stored row by row
+   at full resolution. Crops come from the decoded RoIs, the primary RoI and then the worker's
+   Stage 1 clusters in rank order until `cropBudgetFrac` (30%) of the frame is covered.
+
+`meta.compact = { v: 1, full: 0, scale: 4, ctxW, ctxH, crops, reason }`; when the decoded RoIs
+alone cover > 85% of the frame the whole luma plane is stored and `full: 1`.
+Optional `meta.live = { flags, ... }` records the live worker flags / estimates for the frame.
+
+Frames are kept only on change: first frame, decode-set change, RoI move (> 24 px), gyro
+> 15 deg/s, context mean-abs-diff >= 3, or every 10th offered frame (heartbeat).
+
+`tools/replay.mjs` expands compact frames to full `width x height` luma before replay, so every
+`--worker-flags=` combo runs unchanged. Pixels outside the crops are blocky 4x context, so a
+label that was not in any crop live can only be found by Stage 1, not decoded.
+
+Caps (`TAPE_CAPS` in `src/tape/record.js`): full 450 frames / 128 MiB / 30 s;
+compact 2700 frames / 192 MiB / 120 s.

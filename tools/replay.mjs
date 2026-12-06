@@ -8,6 +8,8 @@
  *
  * Usage:
  *   node tools/replay.mjs path/to/tape.dbct [--flags=vertFallback,cribMatch] [--vertical] [--per-frame] [--json out.json]
+ *   node tools/replay.mjs tape.dbct --worker-flags=live --worker-flags=0 --flags=checksumRepair   (ZIG-36: several combos, one run)
+ *   Compact (`tapeCompact`) tapes are re-expanded to full-size frames transparently.
  *   (flag-set scoring over tapes/*.dbct with the superset rule: tools/gate/tape-score.mjs)
  */
 
@@ -22,6 +24,7 @@ import {
 import { resolveFlags, flagsToWorkerMask } from '../src/flags.js';
 import { FLAG_FLOW_ON } from '../src/worker/flagbits.js';
 import { rotRateToArrayRates, resolveTapeGyroMap } from '../src/util/rotation-rate-map.js';
+import { expandCompactFrame } from '../src/tape/compact.js';
 
 /**
  * Parses a `.dbct` v1 Uint8Array into `{ header, frames }`.
@@ -50,7 +53,9 @@ export function parseTapeBytes(bytes) {
     const rawData = u8.subarray(off, off + dataLen);
     off += dataLen;
     const codec = meta.codec || header.codec || 'raw';
-    const luma = codec === 'gzip' ? new Uint8Array(gunzipSync(rawData)) : new Uint8Array(rawData);
+    const payload = codec === 'gzip' ? new Uint8Array(gunzipSync(rawData)) : new Uint8Array(rawData);
+    // ZIG-36 (`tapeCompact`): re-expand 4x context + full-res crops to a full-size plane
+    const luma = meta.compact ? expandCompactFrame(meta, payload) : payload;
     frames.push({ meta, luma });
   }
   return { header, frames };
@@ -275,20 +280,70 @@ export function describeTapeCamera(parsed) {
   };
 }
 
+/**
+ * ZIG-36: one-line tape summary (compact layout, offered/kept frames, size per second).
+ */
+export function describeTapeStorage(parsed, byteLength = 0) {
+  const hm = (parsed.header && parsed.header.meta) || {};
+  const fr = parsed.frames;
+  const t0 = fr.length ? Number(fr[0].meta.tFrameMs) : 0;
+  const t1 = fr.length ? Number(fr[fr.length - 1].meta.tFrameMs) : 0;
+  const durS = Number.isFinite(t1 - t0) && t1 > t0 ? (t1 - t0) / 1000 : 0;
+  let full = 0;
+  let crops = 0;
+  for (const f of fr) {
+    if (f.meta.compact) {
+      if (f.meta.compact.full) full++;
+      else crops += (f.meta.compact.crops || []).length;
+    }
+  }
+  return {
+    compact: Boolean(hm.compact),
+    frames: fr.length,
+    offeredFrames: Number.isFinite(hm.offeredFrames) ? hm.offeredFrames : fr.length,
+    skippedFrames: Number.isFinite(hm.skippedFrames) ? hm.skippedFrames : 0,
+    keepReasons: hm.keepReasons || null,
+    fullFrames: hm.compact ? full : fr.length,
+    meanCropsPerFrame: hm.compact && fr.length ? Math.round((crops / fr.length) * 100) / 100 : null,
+    durationS: Math.round(durS * 1000) / 1000,
+    bytes: byteLength,
+    mbPerS: durS > 0 && byteLength ? Math.round((byteLength / 1048576 / durS) * 100) / 100 : null,
+    capReason: hm.capReason || null,
+  };
+}
+
+/** ZIG-36: `--worker-flags=` value -> mask. Accepts decimal, 0x hex, or `live` (mask recorded in the tape). */
+export function parseWorkerFlagsArg(v, parsed) {
+  const s = String(v || '').trim();
+  if (s === 'live') {
+    const hm = (parsed && parsed.header && parsed.header.meta) || {};
+    if (Number.isFinite(hm.workerFlags)) return hm.workerFlags | 0;
+    const f0 = parsed && parsed.frames.find((f) => f.meta.live && Number.isFinite(f.meta.live.flags));
+    return f0 ? f0.meta.live.flags | 0 : 0;
+  }
+  const n = s.startsWith('0x') || s.startsWith('0X') ? Number.parseInt(s.slice(2), 16) : Number.parseInt(s, 10);
+  if (!Number.isFinite(n)) throw new Error(`Bad --worker-flags value: ${v}`);
+  return n | 0;
+}
+
 // CLI entrypoint
 if (typeof process !== 'undefined' && process.argv[1] && process.argv[1].endsWith('replay.mjs')) {
   const args = process.argv.slice(2);
   let tapePath = null;
-  let flagsStr = null;
+  const combos = []; // { label, kind: 'flags'|'mask', value }
   let vertical = false;
   let perFrame = false;
   let jsonPath = null;
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a.startsWith('--flags=')) {
-      flagsStr = a.slice('--flags='.length);
+      combos.push({ kind: 'flags', value: a.slice('--flags='.length) });
     } else if (a === '--flags' && i + 1 < args.length) {
-      flagsStr = args[++i];
+      combos.push({ kind: 'flags', value: args[++i] });
+    } else if (a.startsWith('--worker-flags=')) {
+      combos.push({ kind: 'mask', value: a.slice('--worker-flags='.length) });
+    } else if (a === '--worker-flags' && i + 1 < args.length) {
+      combos.push({ kind: 'mask', value: args[++i] });
     } else if (a === '--vertical') {
       vertical = true;
     } else if (a === '--per-frame') {
@@ -302,31 +357,59 @@ if (typeof process !== 'undefined' && process.argv[1] && process.argv[1].endsWit
     }
   }
   if (!tapePath) {
-    console.error('Usage: node tools/replay.mjs <file.dbct> [--flags=a,b] [--vertical] [--per-frame] [--json out.json]');
+    console.error('Usage: node tools/replay.mjs <file.dbct> [--flags=a,b]... [--worker-flags=<mask|0xHEX|live>]... [--vertical] [--per-frame] [--json out.json]');
+    console.error('  Repeat --flags / --worker-flags to replay the same tape across several flag combos (first combo sets the exit code).');
     process.exit(1);
   }
-  const mask = flagsStr
-    ? flagsToWorkerMask(resolveFlags({ search: `?flags=${flagsStr}` }))
-    : 0;
   const bytes = readFileSync(tapePath);
   const parsed = parseTapeBytes(bytes);
+  const storage = describeTapeStorage(parsed, bytes.byteLength);
+  if (storage.compact) {
+    console.log(
+      `Compact tape: kept ${storage.frames}/${storage.offeredFrames} frames (skipped ${storage.skippedFrames}), ` +
+      `full=${storage.fullFrames} crops/frame=${storage.meanCropsPerFrame} dur=${storage.durationS}s ` +
+      `${(storage.bytes / 1048576).toFixed(2)} MB (${storage.mbPerS ?? '-'} MB/s)` +
+      (storage.keepReasons ? ` keep=${JSON.stringify(storage.keepReasons)}` : '') +
+      (storage.capReason ? ` cap=${storage.capReason}` : '')
+    );
+  }
+  if (combos.length === 0) combos.push({ kind: 'mask', value: '0' });
   const opts = {};
   if (vertical) opts.vertical = true;
   if (perFrame) opts.perFrame = true;
-  const rep = replayTape(parsed, mask, opts);
-  console.log(
-    `Replay ${tapePath}: frames=${rep.frameCount} golden=${rep.goldenMatched}/${rep.goldenTotal} ` +
-    `extra=${rep.extraDecoded} p50=${rep.p50Ms}ms p95=${rep.p95Ms}ms -> ${rep.pass ? 'PASS' : 'FAIL'}`
-  );
-  console.log(formatRepairLine(rep.repair));
-  for (const [p, r] of Object.entries(rep.repair.repairedPayloads)) {
-    console.log(`  repaired ${p}: R${r.repaired} symbol(s) ${r.pos.join(',') || '-'} in ${r.frames} frame(s)`);
+  const reps = [];
+  for (const c of combos) {
+    const mask = c.kind === 'flags'
+      ? (c.value ? flagsToWorkerMask(resolveFlags({ search: `?flags=${c.value}` })) : 0)
+      : parseWorkerFlagsArg(c.value, parsed);
+    const label = c.kind === 'flags' ? `flags=${c.value || '(none)'}` : `worker-flags=0x${(mask >>> 0).toString(16)}`;
+    const rep = replayTape(parsed, mask, opts);
+    rep.combo = { label, mask };
+    reps.push(rep);
+    console.log(
+      `Replay ${tapePath} [${label}]: frames=${rep.frameCount} golden=${rep.goldenMatched}/${rep.goldenTotal} ` +
+      `extra=${rep.extraDecoded} p50=${rep.p50Ms}ms p95=${rep.p95Ms}ms -> ${rep.pass ? 'PASS' : 'FAIL'}`
+    );
+    console.log(formatRepairLine(rep.repair));
+    for (const [p, r] of Object.entries(rep.repair.repairedPayloads)) {
+      console.log(`  repaired ${p}: R${r.repaired} symbol(s) ${r.pos.join(',') || '-'} in ${r.frames} frame(s)`);
+    }
+    if (perFrame) {
+      console.log(formatPerFrameTable(rep));
+    }
   }
-  if (perFrame) {
-    console.log(formatPerFrameTable(rep));
+  if (reps.length > 1) {
+    const base = new Set(reps[0].decodedPayloads);
+    console.log(`Combo comparison vs [${reps[0].combo.label}] (${base.size} payloads):`);
+    for (let i = 1; i < reps.length; i++) {
+      const cur = new Set(reps[i].decodedPayloads);
+      const gained = [...cur].filter((p) => !base.has(p));
+      const lost = [...base].filter((p) => !cur.has(p));
+      console.log(`  [${reps[i].combo.label}] payloads=${cur.size} gained=${gained.join(',') || '-'} lost=${lost.join(',') || '-'}`);
+    }
   }
   if (jsonPath) {
-    writeFileSync(jsonPath, JSON.stringify(rep, null, 2));
+    writeFileSync(jsonPath, JSON.stringify(reps.length === 1 ? { ...reps[0], storage } : { storage, combos: reps }, null, 2));
   }
-  process.exit(rep.pass ? 0 : 1);
+  process.exit(reps[0].pass ? 0 : 1);
 }

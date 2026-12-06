@@ -1,9 +1,9 @@
 import { startCamera, stopCamera, setTorch, listVideoDevices, getExposureInfo, setExposure, pickBackCameras, resPresetSize, cycleResPreset, formatGrantedRes, DEFAULT_RES_PRESET } from '../camera.js?v=9';
-import { isOn, setFlag, describe, toWorkerMask, WORKER_FLAG_BITS, resetToDefaults, applyTransientDefaults } from '../flags.js?v=19';
-import { mountDebugPanel } from '../ui/debug-panel.js?v=19';
-import { createRepairView, noteRepairMessage, collectRepairTags, accumulateRepairTags, drawRepairMarker } from '../util/repair-stats.js';
-import { buildDebugPipelineSlot, bindDebugPipeline, renderDebugPipeline } from '../ui/debug-pipeline.js?v=12';
-import { mountTapeHelp } from '../ui/tape-help.js';
+import { isOn, setFlag, describe, toWorkerMask, WORKER_FLAG_BITS, resetToDefaults, applyTransientDefaults } from '../flags.js?v=20';
+import { mountDebugPanel } from '../ui/debug-panel.js?v=20';
+import { createRepairView, noteRepairMessage, drawRepairMarker } from '../util/repair-stats.js';
+import { buildDebugPipelineSlot, bindDebugPipeline, renderDebugPipeline } from '../ui/debug-pipeline.js?v=13';
+import { mountTapePanel } from '../ui/tape-panel.js';
 import { createOrientationTracker, extractPanTiltRollDeg } from './orient.js?v=16';
 import { createPanArrayMapper, CODE_SPAN_FRAC } from './pan-mapper.js?v=17';
 import { createAutoZeroStateMachine } from './autozero.js?v=15';
@@ -17,8 +17,6 @@ import { pxPerModule } from './optics.js?v=6';
 import { classifyHold, solveAxisRemap } from './setup.js?v=6';
 import { formatExposureLabel } from '../capture/exposure.js?v=6';
 import { computePredictedLabelCrop, offsetDetectionByCrop } from '../capture/crop.js?v=6';
-import { createTapeRecorder } from '../tape/record.js?v=6';
-import { buildPlainTapeSidecar, downloadPlainTapeSidecar } from '../tape/sidecar.js';
 import {
   createWorkerHints, projectCells, fillPredictedRois, fillLockedRects,
   createLockCarry, lockCarryMatches, resetLockCarry, recordLockObservation, fillCarriedRois,
@@ -26,16 +24,6 @@ import {
 import * as motionPredict from '../motion/predict.js';
 
 const YUV_Y_FIRST_FORMATS = new Set(['I420', 'I420A', 'NV12', 'I422', 'I444']);
-const PLAIN_TAPE_MAX_FRAMES = 450;
-
-function formatTapeTimestamp(d = new Date()) {
-  const pad2 = (n) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}${pad2(d.getMonth() + 1)}${pad2(d.getDate())}-${pad2(d.getHours())}${pad2(d.getMinutes())}${pad2(d.getSeconds())}`;
-}
-
-function makePlainTapeStem(page, d = new Date()) {
-  return `dbc-${page}-${formatTapeTimestamp(d)}`;
-}
 
 // DOM elements
 const camStage = document.getElementById('cam-stage');
@@ -78,12 +66,6 @@ const btnUndoZero = document.getElementById('btn-undo-zero');
 const btnStandMode = document.getElementById('btn-stand-mode');
 const btnFullBleed = document.getElementById('btn-fullbleed');
 const btnFullBleedExit = document.getElementById('btn-fullbleed-exit');
-const btnTape = document.getElementById('btn-tape');
-const btnTapeSidecar = document.getElementById('btn-tape-sidecar');
-const tapeSidecarBar = document.getElementById('tape-sidecar-bar');
-const inpTapeLighting = document.getElementById('inp-tape-lighting');
-const inpTapeDistance = document.getElementById('inp-tape-distance');
-const inpTapeNotes = document.getElementById('inp-tape-notes');
 const btnSound = document.getElementById('btn-sound');
 const zoomRow = document.getElementById('zoom-row');
 const rngZoom = document.getElementById('rng-zoom');
@@ -210,13 +192,8 @@ let zeroUndoSnap = null;
 let standMode = flagGravityZero ? 'in-front' : 'centre';
 const recentRemapObs = [];
 
-// GR3/AT4 (`tapeRecord`): live .dbct frame + sensor tape recorder (15 s @ 30 fps)
-const tapeRecorder = flagTapeRecord ? createTapeRecorder({ maxFrames: PLAIN_TAPE_MAX_FRAMES, everyNth: 1, meta: { page: 'array' } }) : null;
-let tapeRecording = false;
-let tapeInFlight = 0;
-let lastTapeStem = '';
-const tapePayloads = new Set();
-const tapeRepairs = new Map(); // R3 (`checksumRepair`): payload -> first repair tag seen while recording
+// GR3/AT4 (`tapeRecord`) + ZIG-36: shared tape panel (src/ui/tape-panel.js), mounted at boot
+let tape = null;
 const repairView = createRepairView();
 
 // Sync B6 config inputs with active mapper config
@@ -242,11 +219,6 @@ if (flagGravityZero) {
   btnStandMode.textContent = 'Stand: In-Front';
 }
 if (flagFullBleed) btnFullBleed.hidden = false;
-if (flagTapeRecord) {
-  btnTape.hidden = false;
-  if (btnTapeSidecar) btnTapeSidecar.hidden = false;
-  if (tapeSidecarBar) tapeSidecarBar.hidden = false;
-}
 let arrayOverlayLevel = 'normal'; // 'normal' | 'dim' | 'min' (B3)
 let fastShutterOn = false;
 if (flagCamAlign) {
@@ -456,51 +428,22 @@ worker.onmessage = (ev) => {
   app.workerBusy = false;
   if (msg.buffer) {
     const retView = new Uint8Array(msg.buffer);
-    // GR3/AT4 (`tapeRecord`): capture raw Y-plane + live quaternion/gyro snapshot
-    if (tapeRecorder && tapeRecording) {
-      const stBefore = tapeRecorder.getStats();
-      if (stBefore.frameCount + tapeInFlight >= stBefore.maxFrames) {
-        if (stBefore.frameCount >= stBefore.maxFrames) {
-          finishArrayTapeRecording({ capReached: true });
-        }
-      } else {
-        const stNow = orient.getStatus();
-        const qNow = orient.getRelativeQuaternion();
-        const detPayloads = Array.isArray(msg.detections) && msg.detections.length > 0
-          ? msg.detections.map((d) => d.payload).filter(Boolean)
-          : (msg.payload ? [msg.payload] : []);
-        for (let i = 0; i < detPayloads.length; i++) tapePayloads.add(detPayloads[i]);
-        const tapeRepairRows = collectRepairTags(msg.detections);
-        accumulateRepairTags(tapeRepairs, tapeRepairRows);
-        tapeInFlight++;
-        tapeRecorder.pushFrame({
-          frameId: msg.frameId || 0,
-          tFrameMs: msg.tFrameMs || performance.now(),
-          fps: Number.parseFloat(hudFps.textContent) || 0,
-          width: msg.frameW || app.frameW,
-          height: msg.frameH || app.frameH,
-          cropX: msg.cropX || 0,
-          cropY: msg.cropY || 0,
-          luma: retView,
-          expectedPayloads: detPayloads,
-          repairs: tapeRepairRows,
-          sensorSample: {
-            q: [qNow[0], qNow[1], qNow[2], qNow[3]],
-            wPanDps: stNow.wPanDps,
-            wPitchDps: stNow.wPitchDps,
-            source: stNow.source,
-          },
-        }).then(() => {
-          tapeInFlight = Math.max(0, tapeInFlight - 1);
-          const st = tapeRecorder.getStats();
-          if (tapeRecording) {
-            btnTape.textContent = `Save .dbct (${st.frameCount}/${st.maxFrames})`;
-            if (st.frameCount >= st.maxFrames) {
-              finishArrayTapeRecording({ capReached: true });
-            }
-          }
-        });
-      }
+    // GR3/AT4 (`tapeRecord`) + ZIG-36: raw Y-plane + live quaternion/gyro snapshot to the shared tape panel
+    if (tape && tape.isRecording()) {
+      const stNow = orient.getStatus();
+      const qNow = orient.getRelativeQuaternion();
+      tape.offerFrame({
+        msg,
+        luma: retView,
+        fps: Number.parseFloat(hudFps.textContent) || 0,
+        sensorSample: {
+          q: [qNow[0], qNow[1], qNow[2], qNow[3]],
+          wPanDps: stNow.wPanDps,
+          wPitchDps: stNow.wPitchDps,
+          source: stNow.source,
+        },
+        extra: { distanceIn: Math.round(mapper.stance.d * 10) / 10, labelLenIn: mapper.cfg.labelLenIn },
+      });
     }
     if (msg.buffer.byteLength === app.frameW * app.frameH) {
       app.recycledBuffer = msg.buffer;
@@ -1281,6 +1224,8 @@ async function extractAndSendFrame(tFrameMs) {
       tCaptureMs,
       multi: true,
       debug: !!(debugPanelWrap && debugPanelWrap.open),
+      // ZIG-36 (`tapeCompact`): ask for Stage 1 cluster boxes only while a compact tape records
+      tapeRois: tape ? tape.wantsRois() : false,
       buffer: buf,
     },
     [buf]
@@ -1735,66 +1680,6 @@ btnFullBleedExit.addEventListener('click', () => {
   btnFullBleed.classList.remove('active');
 });
 
-function finishArrayTapeRecording({ capReached = false } = {}) {
-  if (!tapeRecorder || !tapeRecording) return;
-  tapeRecording = false;
-  tapeRecorder.stop();
-  btnTape.classList.remove('active');
-  btnTape.textContent = 'Rec Tape';
-  const st = tapeRecorder.getStats();
-  if (st.frameCount > 0) {
-    const stem = makePlainTapeStem('array');
-    lastTapeStem = stem;
-    const filename = `${stem}.dbct`;
-    tapeRecorder.triggerDownload(filename);
-    if (capReached) {
-      showToast(`450-frame cap reached (${st.frameCount}/${st.maxFrames}) — saved ${filename}`);
-    } else {
-      showToast(`Saved ${st.frameCount}/${st.maxFrames} frames to ${filename}`);
-    }
-  } else if (capReached) {
-    showToast('450-frame cap reached — tape stopped');
-  }
-}
-
-btnTape.addEventListener('click', () => {
-  if (!tapeRecorder) return;
-  if (!tapeRecording) {
-    tapeRecorder.start();
-    tapePayloads.clear();
-    tapeRepairs.clear();
-    tapeInFlight = 0;
-    tapeRecording = true;
-    btnTape.classList.add('active');
-    btnTape.textContent = `Save .dbct (0/${PLAIN_TAPE_MAX_FRAMES})`;
-    showToast(`Recording .dbct frame+sensor tape (0/${PLAIN_TAPE_MAX_FRAMES})…`);
-  } else {
-    finishArrayTapeRecording({ capReached: false });
-  }
-});
-
-if (btnTapeSidecar) {
-  btnTapeSidecar.addEventListener('click', () => {
-    const stem = lastTapeStem || makePlainTapeStem('array');
-    lastTapeStem = stem;
-    const rawDist = inpTapeDistance && inpTapeDistance.value !== '' ? inpTapeDistance.value : Math.round(mapper.stance.d);
-    const sidecar = buildPlainTapeSidecar({
-      payloads: tapePayloads,
-      repairs: tapeRepairs,
-      repairStats: repairView,
-      device: (typeof navigator !== 'undefined' && navigator.userAgent) || '',
-      lighting: inpTapeLighting ? inpTapeLighting.value : '',
-      distanceIn: rawDist,
-      orientation: mapper.cfg.labelOrientation || 'ladder',
-      notes: inpTapeNotes ? inpTapeNotes.value : '',
-      tapeFilename: `${stem}.dbct`,
-    });
-    const jsonName = `${stem}.json`;
-    downloadPlainTapeSidecar(sidecar, jsonName);
-    showToast(`Saved sidecar ${jsonName} (${sidecar.labels.length} label${sidecar.labels.length === 1 ? '' : 's'})`);
-  });
-}
-
 let lastZoomApply = 0;
 rngZoom.addEventListener('input', () => {
   const z = Number(rngZoom.value);
@@ -2070,7 +1955,15 @@ if (flagOverlayAlign) {
   }
 }
 
-mountTapeHelp(document.getElementById('tape-help-root'), { document, page: 'array' });
+tape = mountTapePanel(document.getElementById('tape-help-root'), {
+  document,
+  page: 'array',
+  enabled: flagTapeRecord,
+  compactDefault: isOn('tapeCompact'),
+  getMeta: () => ({ workerFlags: toWorkerMask(), userAgent: navigator.userAgent, layout: selLayout.value, distanceIn: Math.round(mapper.stance.d) }),
+  getSidecarExtras: () => ({ repairStats: repairView, orientation: mapper.cfg.labelOrientation || 'ladder', distanceIn: Math.round(mapper.stance.d) }),
+  onToast: showToast,
+});
 updateStartCornerButtons();
 applyZeroAtCorner('top-left');
 updateSummaryUi();

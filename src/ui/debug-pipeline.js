@@ -8,6 +8,14 @@
  * height so a phone portrait layout does not overflow horizontally.
  */
 
+/** Tensor block colour: hue = 180 + 2·θ (θ = block orientation 0..180°), same formula as the canvas. */
+export function tensorHueForDeg(deg) {
+  return (180 + deg * 2) % 360;
+}
+
+const TENSOR_KEY_STOPS_CSS = [0, 22.5, 45, 67.5, 90, 112.5, 135, 157.5, 180]
+  .map((d) => `hsl(${tensorHueForDeg(d)}, 92%, 50%) ${((d / 180) * 100).toFixed(1)}%`)
+  .join(', ');
 export const DEBUG_PIPELINE_STYLE_ID = 'dbc-debug-pipeline-css';
 
 export const DEBUG_PIPELINE_CSS = `
@@ -21,6 +29,11 @@ export const DEBUG_PIPELINE_CSS = `
 .dbg-pipeline-wave { max-height:120px; }
 .dbg-pipeline-caption { font-size:9px; color:#94a3b8; display:flex; justify-content:space-between; gap:6px; min-width:0; }
 .dbg-pipeline-caption span { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.dbg-tensor-key { font-size:9px; line-height:1.35; color:#94a3b8; display:flex; flex-direction:column; gap:2px; min-width:0; }
+.dbg-tensor-key-strip { height:6px; border-radius:2px; background:linear-gradient(90deg, ${TENSOR_KEY_STOPS_CSS}); }
+.dbg-tensor-key-ticks { display:flex; justify-content:space-between; }
+.dbg-tensor-key-row { display:flex; flex-wrap:wrap; gap:2px 8px; }
+.dbg-tensor-key-row i { display:inline-block; width:9px; height:7px; margin-right:3px; vertical-align:middle; font-style:normal; }
 .dbg-pipeline-hex { font-size:10px; color:#cbd5e1; line-height:1.4; word-break:break-all; background:#020617; border-radius:4px; padding:6px; }
 `;
 
@@ -43,6 +56,43 @@ function el(doc, tag, attrs, kids) {
     for (let i = 0; i < kids.length; i++) node.appendChild(kids[i]);
   }
   return node;
+}
+
+/**
+ * Debug-only colour key for "1b. Tensor θ / Top-K": hue strip for 0..180°, bright vs dim
+ * blocks, and the three box styles. Static DOM, built once.
+ * @param {Document} doc
+ * @returns {HTMLElement}
+ */
+export function buildTensorKey(doc) {
+  const sw = (bg, border) => {
+    const i = doc.createElement('i');
+    if (bg) i.style.background = bg;
+    if (border) i.style.border = border;
+    return i;
+  };
+  const item = (swatch, text) => {
+    const span = doc.createElement('span');
+    span.appendChild(swatch);
+    span.appendChild(doc.createTextNode(text));
+    return span;
+  };
+  const ticks = el(doc, 'div', { className: 'dbg-tensor-key-ticks' }, ['0°', '45°', '90°', '135°', '180°'].map((t) => el(doc, 'span', { text: t })));
+  const rowA = el(doc, 'div', { className: 'dbg-tensor-key-row' }, [
+    item(sw('hsl(270, 92%, 55%)'), 'bright = active block'),
+    item(sw('hsl(270, 35%, 18%)'), 'dim = inactive'),
+  ]);
+  const rowB = el(doc, 'div', { className: 'dbg-tensor-key-row' }, [
+    item(sw('', '1px solid #f59e0b'), 'candidate RoI'),
+    item(sw('', '1px solid #4ade80'), 'cluster #0'),
+    item(sw('', '2px solid #4ade80'), 'decoded hit'),
+  ]);
+  return el(doc, 'div', { id: 'dbg-tensor-key', className: 'dbg-tensor-key' }, [
+    el(doc, 'div', { className: 'dbg-tensor-key-strip' }),
+    ticks,
+    rowA,
+    rowB,
+  ]);
 }
 
 /**
@@ -86,6 +136,7 @@ export function buildDebugPipelineSlot(doc) {
           clusterInfo,
         ]),
         tensor,
+        buildTensorKey(doc),
       ]),
     ]),
     el(doc, 'div', { className: 'dbg-pipeline-card' }, [
@@ -120,6 +171,12 @@ export function bindDebugPipeline(root) {
   const tensorCtx = tensorCanvas.getContext('2d');
   const waveCtx = waveCanvas.getContext('2d');
   if (!lumaCtx || !tensorCtx || !waveCtx) return null;
+  // Tensor colour key under the tensor canvas (index.html has static markup without it)
+  const doc = root.ownerDocument;
+  if (doc && !root.querySelector('#dbg-tensor-key') && tensorCanvas.parentNode) {
+    ensureDebugPipelineStyles(doc);
+    tensorCanvas.parentNode.insertBefore(buildTensorKey(doc), tensorCanvas.nextSibling);
+  }
   lumaCanvas.classList.add('dbg-pipeline-luma');
   tensorCanvas.classList.add('dbg-pipeline-tensor');
   waveCanvas.classList.add('dbg-pipeline-wave');
@@ -169,7 +226,8 @@ export function renderDebugPipeline(view, msg, frameW, frameH) {
   setText(view.dims, `${fullW}×${fullH} (÷${dsScale})`);
   setText(view.dsInfo, `${dbg.dsW}×${dbg.dsH}`);
   setText(view.clusterInfo, `${dbg.clusters.length} RoI`);
-  setText(view.runInfo, `L${dbg.waveLineIdx} · ${dbg.runCount} runs`);
+  const waveSrc = Array.isArray(msg.detections) && msg.detections.length > 0 ? 'hit #1 centre' : `RoI #0 line L${dbg.waveLineIdx}`;
+  setText(view.runInfo, `wave: ${waveSrc} · ${dbg.runCount} runs`);
 
   const lumaCanvas = view.lumaCanvas;
   const lumaCtx = view.lumaCtx;
@@ -224,7 +282,7 @@ export function renderDebugPipeline(view, msg, frameW, frameH) {
       const angRad = 0.5 * Math.atan2(dbg.blockDirSin2[idx], dbg.blockDirCos2[idx]);
       let deg = (angRad * 180) / Math.PI;
       if (deg < 0) deg += 180;
-      const hue = (180 + deg * 2) % 360;
+      const hue = tensorHueForDeg(deg);
       const light = active ? Math.min(62, 18 + coh * 45) : Math.min(26, coh * 22);
       const sat = active ? 92 : 35;
       tensorCtx.fillStyle = 'hsl(' + hue.toFixed(0) + ', ' + sat + '%, ' + light.toFixed(0) + '%)';

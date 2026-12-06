@@ -6,8 +6,16 @@
  * payloads into a compact downloadable `.dbct` binary tape.
  */
 
+import { COMPACT_DEFAULTS, createCompactState, resetCompactState, compactFrame } from './compact.js';
+
 const MAGIC = new Uint8Array([0x44, 0x42, 0x43, 0x54]); // "DBCT"
 const FORMAT_VERSION = 1;
+
+/** ZIG-36 floor-tape caps used by the pages (full frames vs `tapeCompact`). */
+export const TAPE_CAPS = Object.freeze({
+  full: Object.freeze({ maxFrames: 450, maxBytes: 128 * 1024 * 1024, maxDurationMs: 30000 }),
+  compact: Object.freeze({ maxFrames: 2700, maxBytes: 192 * 1024 * 1024, maxDurationMs: 120000 }),
+});
 
 async function gzipBytes(bytes) {
   if (typeof CompressionStream === 'function') {
@@ -43,25 +51,52 @@ async function gzipBytes(bytes) {
  *   maxBytes?: number,
  *   everyNth?: number,
  *   compress?: boolean,
- *   meta?: object
+ *   meta?: object,
+ *   compact?: boolean,
+ *   compactOpts?: object,
+ *   maxDurationMs?: number
  * }} [opts]
+ *
+ * ZIG-36 (`tapeCompact`): with `compact: true` each kept frame stores a 4x context plane plus
+ * full-res RoI crops (see `src/tape/compact.js`) and unchanged frames are skipped. Header
+ * `meta.compact = true`; per-frame `meta.compact` describes the layout. `tools/replay.mjs`
+ * re-expands compact frames to full size, so replay across flag combos works unchanged.
  */
 export function createTapeRecorder(opts = {}) {
   const maxFrames = opts.maxFrames || 180;
   const maxBytes = opts.maxBytes || 64 * 1024 * 1024; // 64 MiB default cap
   const everyNth = Math.max(1, opts.everyNth | 0);
   const compress = opts.compress !== false;
-  const meta = opts.meta || {};
+  const compact = opts.compact === true;
+  const meta = compact ? { ...(opts.meta || {}), compact: true, compactScale: 4 } : (opts.meta || {});
+  const compactOpts = { ...COMPACT_DEFAULTS, ...(opts.compactOpts || {}) };
+  const maxDurationMs = Number(opts.maxDurationMs) > 0 ? Number(opts.maxDurationMs) : 0;
+  const compactState = compact ? createCompactState() : null;
 
   const frames = [];
   let seen = 0;
   let storedBytes = 0;
+  let rawBytes = 0;   // bytes a full-frame tape would have needed (uncompressed luma of offered frames)
+  let skipped = 0;
+  let offered = 0;   // frames that passed the caps/everyNth and were considered for storage
+  let firstTMs = null;
+  let lastTMs = null;
+  let capReason = '';
   let active = false;
+  const keepReasons = {};
 
   function start() {
     frames.length = 0;
     seen = 0;
     storedBytes = 0;
+    rawBytes = 0;
+    skipped = 0;
+    offered = 0;
+    firstTMs = null;
+    lastTMs = null;
+    capReason = '';
+    for (const k of Object.keys(keepReasons)) delete keepReasons[k];
+    if (compactState) resetCompactState(compactState);
     active = true;
   }
 
@@ -84,13 +119,35 @@ export function createTapeRecorder(opts = {}) {
     expectedPayloads = [],
     sensorSample = null,
     repairs = null,
+    rois = null,
+    extra = null,
   }) {
     if (!active) return false;
     seen++;
     if ((seen - 1) % everyNth !== 0) return false;
-    if (frames.length >= maxFrames || storedBytes >= maxBytes) return false;
+    if (frames.length >= maxFrames) { capReason = capReason || 'frames'; return false; }
+    if (storedBytes >= maxBytes) { capReason = capReason || 'bytes'; return false; }
+    if (maxDurationMs > 0 && firstTMs !== null && tFrameMs - firstTMs >= maxDurationMs) { capReason = capReason || 'duration'; return false; }
+    offered++;
+    if (firstTMs === null) firstTMs = tFrameMs;
+    lastTMs = tFrameMs;
+    rawBytes += width * height;
 
-    const rawCopy = new Uint8Array(luma.buffer, luma.byteOffset, width * height).slice();
+    // Copy synchronously (callers recycle `luma` right after this call returns its promise)
+    let rawCopy;
+    let compactMeta = null;
+    if (compactState) {
+      const payloadKey = Array.isArray(expectedPayloads) ? expectedPayloads.slice().sort().join('|') : '';
+      const res = compactFrame(compactState, {
+        luma, width, height, boxes: Array.isArray(rois) ? rois : [], payloadKey, sensorSample,
+      }, compactOpts);
+      if (!res) { skipped++; return false; }
+      rawCopy = res.bytes;
+      compactMeta = res.compact;
+      keepReasons[res.reason] = (keepReasons[res.reason] || 0) + 1;
+    } else {
+      rawCopy = new Uint8Array(luma.buffer, luma.byteOffset, width * height).slice();
+    }
     const packed = compress ? await gzipBytes(rawCopy) : { codec: 'raw', data: rawCopy };
     storedBytes += packed.data.byteLength;
     frames.push({
@@ -107,6 +164,10 @@ export function createTapeRecorder(opts = {}) {
         sensorSample,
         // R3 (`checksumRepair`): repaired live reads of this frame `{ payload, repaired, pos0, pos1 }`; omitted when none
         ...(Array.isArray(repairs) && repairs.length > 0 ? { repairs: repairs.slice() } : null),
+        // ZIG-36 (`tapeCompact`): context + crop layout of this frame's payload
+        ...(compactMeta ? { compact: compactMeta } : null),
+        // ZIG-36: optional replay context (flags mask, D / module estimates, live decode summary)
+        ...(extra && typeof extra === 'object' ? { live: extra } : null),
       },
       data: packed.data,
     });
@@ -123,7 +184,9 @@ export function createTapeRecorder(opts = {}) {
       createdUtc: new Date().toISOString(),
       frameCount: frames.length,
       codec: frames.length > 0 ? frames[0].meta.codec : (compress ? 'gzip' : 'raw'),
-      meta,
+      meta: compact
+        ? { ...meta, offeredFrames: offered, skippedFrames: skipped, keepReasons: { ...keepReasons }, capReason: capReason || null }
+        : meta,
     };
     const headerBytes = encoder.encode(JSON.stringify(headerObj));
 
@@ -182,6 +245,15 @@ export function createTapeRecorder(opts = {}) {
       storedBytes,
       maxFrames,
       maxBytes,
+      // ZIG-36 additions
+      compact,
+      offeredFrames: offered,
+      skippedFrames: skipped,
+      rawBytes,
+      durationMs: firstTMs === null ? 0 : Math.max(0, lastTMs - firstTMs),
+      maxDurationMs,
+      capReason,
+      capReached: capReason !== '',
     }),
   };
 }
