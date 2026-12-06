@@ -223,6 +223,7 @@ export function recordStandbackRun(o = {}) {
   const hfovDeg = o.hfovDeg ?? (native ? preset.hfovDeg : STANDBACK_RIG.hfovDeg);
   const speed = o.speedInPerSec ?? preset.speedInPerSec;
   const jitter = o.jitter ?? preset.jitter;
+  const shake = o.shake ?? preset.shake ?? 'off';
   const seed = o.seed ?? 1;
   const dwellSec = o.dwellSec ?? 1.5;
   const rollOffsetDeg = o.rollOffsetDeg || 0;
@@ -235,8 +236,9 @@ export function recordStandbackRun(o = {}) {
   const sx = stanceKind === 'in-front' ? c00.cx : 0;
   const sy = o.stanceYIn ?? (stanceKind === 'in-front' ? c00.cy - D * Math.tan(20 * DEG) : 0);
   const aim = buildAimPath(scene, speed, dwellSec);
-  const jitCfg = { distanceIn: D, speedInPerSec: speed, jitter, loop: false };
-  const noJitCfg = { distanceIn: D, speedInPerSec: speed, jitter: 0, loop: false };
+  const jitCfg = { distanceIn: D, speedInPerSec: speed, jitter, shake, seed, loop: false };
+  const noJitCfg = { distanceIn: D, speedInPerSec: speed, jitter: 0, shake: 'off', seed, loop: false };
+  const shakeOn = shake !== 'off';
 
   function poseAt(tSec) {
     const t = Math.max(0, tSec);
@@ -245,8 +247,8 @@ export function recordStandbackRun(o = {}) {
     const basePitch = Math.atan2(tg.y - sy, Math.hypot(tg.x - sx, D)) * RAD;
     // Hand-shake deltas come from the shared sim jitter model (same function the presets use)
     const tj = Math.max(0, t - dwellSec);
-    const jp = jitter > 0 ? sampleCameraPose('pan-snake', tj, jitCfg) : null;
-    const bp = jitter > 0 ? sampleCameraPose('pan-snake', tj, noJitCfg) : null;
+    const jp = (jitter > 0 || shakeOn) ? sampleCameraPose('pan-snake', tj, jitCfg) : null;
+    const bp = (jitter > 0 || shakeOn) ? sampleCameraPose('pan-snake', tj, noJitCfg) : null;
     return {
       x: sx,
       y: sy,
@@ -810,6 +812,8 @@ export function recordSlideRun(o = {}) {
     distanceIn: preset.distanceIn,
     speedInPerSec: o.speedInPerSec ?? preset.speedInPerSec,
     jitter: o.jitter ?? preset.jitter,
+    shake: o.shake ?? preset.shake ?? 'off',
+    seed,
     loop: false,
   };
   const pathDef = PATH_DEFINITIONS.find((p) => p.id === preset.pathId);

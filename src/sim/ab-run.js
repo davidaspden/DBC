@@ -61,6 +61,8 @@ export async function runSpecSeed(spec, seed, workerMask, opts = {}) {
     distanceIn: spec.distanceIn,
     speedInPerSec: spec.speed,
     jitter: spec.jitter,
+    shake: spec.shake || 'off',
+    seed: spec.seed ?? (spec.seeds && spec.seeds[0]) ?? 1,
     loop: spec.loop !== false,
     manualPose: spec.manualPose || undefined,
   };

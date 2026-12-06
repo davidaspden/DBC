@@ -191,6 +191,7 @@ export function createScenarioFromPreset(presetId, opts = {}) {
     fpsCap: preset.fpsCap,
     shutterMs: preset.shutterMs,
     jitter: preset.jitter,
+    shake: preset.shake || 'off',
     loop: preset.loop,
     loops,
     loopDurationSec: Number(loopDurationSec.toFixed(4)),

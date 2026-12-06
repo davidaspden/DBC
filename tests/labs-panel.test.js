@@ -225,7 +225,7 @@ await test('R3 scenario file: invalid files and missing --scenario fail loudly',
 await test('R3 sim.html hosts the Labs container and mounts it; flags-off page behaviour is unchanged', () => {
   const html = readFileSync(join(ROOT, 'sim.html'), 'utf8');
   assert.ok(html.includes('id="labs-panel"'));
-  assert.ok(html.includes("from './src/sim/labs-panel.js?v=2'"));
+  assert.ok(html.includes("from './src/sim/labs-panel.js?v=3'"));
   assert.ok(html.includes('mountLabsPanel('));
   // the page still posts the worker mask exactly as before
   assert.ok(html.includes('flags: toWorkerMask()'));

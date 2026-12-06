@@ -7,7 +7,7 @@
  *   {
  *     format: 'dbc-scenario', version: 1,
  *     presetId, params: { pathId, distanceIn, hfovDeg, speedInPerSec, fpsCap, shutterMs, jitter,
- *                         width, height, loop, manualPose? },
+ *                         shake, seed, width, height, loop, manualPose? },
  *     sceneOverrides: { shadowStrength, noiseStrength, glareStrength, fcMode?, label: { widthIn?, heightIn? } },
  *     camera?: { profile }          // K9 camera profile id; absent or 'ideal' = no camera model
  *     flags: { worker: [names], sim: [names] },
@@ -68,6 +68,8 @@ export function buildScenarioJson(o) {
       fpsCap: st.fpsCap ?? preset.fpsCap,
       shutterMs: st.shutterMs ?? preset.shutterMs,
       jitter: st.jitter ?? preset.jitter,
+      shake: st.shake ?? preset.shake ?? 'off',
+      seed: Number.isFinite(st.seed) ? st.seed : ((o.seeds && o.seeds[0]) || 1),
       width: st.width ?? preset.width,
       height: st.height ?? preset.height,
       loop: false,
@@ -150,6 +152,8 @@ export function specFromScenarioJson(obj) {
     fpsCap: p.fpsCap,
     shutterMs: p.shutterMs || 0,
     jitter: p.jitter || 0,
+    shake: p.shake || 'off',
+    seed: Number.isFinite(p.seed) ? p.seed : (obj.run.seeds[0] || 1),
     width: p.width | 0,
     height: p.height | 0,
     loop: false,

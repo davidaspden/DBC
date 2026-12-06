@@ -27,6 +27,8 @@ export function scenarioFromSpec(spec, flagSet) {
   sc.fpsCap = spec.fpsCap;
   sc.shutterMs = spec.shutterMs;
   sc.jitter = spec.jitter;
+  sc.shake = spec.shake || 'off';
+  sc.seed = spec.seed ?? (spec.seeds && spec.seeds[0]) ?? 1;
   sc.loop = spec.loop;
   sc.manualPose = spec.manualPose;
   sc.expectedPayloads = spec.scene.cells.map((c) => c.payload);

@@ -77,6 +77,8 @@ export function runScenarioSeed(scenario, seed, opts = {}) {
     distanceIn: scenario.distanceIn,
     speedInPerSec: scenario.speed,
     jitter: scenario.jitter,
+    shake: scenario.shake || 'off',
+    seed: scenario.seed ?? 1,
     loop: scenario.loop !== false,
     manualPose: scenario.manualPose || undefined,
   };

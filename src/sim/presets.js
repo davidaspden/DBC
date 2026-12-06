@@ -34,6 +34,10 @@ export const BOTTOM_ROW_PRESET_IDS = Object.freeze([
   'fc-bottom-dip-tele-2p0',
 ]);
 
+export const SHAKE_PRESET_IDS = Object.freeze([
+  'rough-hand',
+]);
+
 function freezePreset(obj) {
   if (obj.manualPose) Object.freeze(obj.manualPose);
   return Object.freeze(obj);
@@ -381,6 +385,28 @@ export const SIM_PRESETS = Object.freeze({
     fpsCap: 30,
     shutterMs: 4,
     jitter: 0.20,
+    shadowStrength: 0.35,
+    noiseStrength: 0.015,
+    glareStrength: 0.16,
+    width: 1920,
+    height: 1080,
+    loop: true,
+    multi: true,
+  }),
+  'rough-hand': freezePreset({
+    id: 'rough-hand',
+    group: 'shake',
+    fcMode: true,
+    labelWidthIn: 2,
+    labelHeightIn: 3.5,
+    pathId: 'pan-snake',
+    distanceIn: 70,
+    hfovDeg: 26,
+    speedInPerSec: 200,
+    fpsCap: 30,
+    shutterMs: 2,
+    jitter: 0.15,
+    shake: 'rough',
     shadowStrength: 0.35,
     noiseStrength: 0.015,
     glareStrength: 0.16,
