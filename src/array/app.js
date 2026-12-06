@@ -2,7 +2,7 @@ import { startCamera, stopCamera, setTorch, listVideoDevices, getExposureInfo, s
 import { isOn, setFlag, describe, toWorkerMask, WORKER_FLAG_BITS, resetToDefaults, applyTransientDefaults } from '../flags.js?v=20';
 import { mountDebugPanel } from '../ui/debug-panel.js?v=20';
 import { createRepairView, noteRepairMessage, drawRepairMarker } from '../util/repair-stats.js';
-import { buildDebugPipelineSlot, bindDebugPipeline, renderDebugPipeline } from '../ui/debug-pipeline.js?v=12';
+import { buildDebugPipelineSlot, bindDebugPipeline, renderDebugPipeline } from '../ui/debug-pipeline.js?v=13';
 import { mountTapePanel } from '../ui/tape-panel.js';
 import { createOrientationTracker, extractPanTiltRollDeg } from './orient.js?v=16';
 import { createPanArrayMapper, CODE_SPAN_FRAC } from './pan-mapper.js?v=17';

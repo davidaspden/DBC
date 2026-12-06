@@ -35,7 +35,7 @@ import { isOn, setFlag, describe, toWorkerMask, resetToDefaults } from './flags.
 import { describeSimFlags, setSimFlag } from './sim/simflags.js';
 import { mountDebugPanel } from './ui/debug-panel.js?v=20';
 import { createRepairView, noteRepairMessage, drawRepairMarker } from './util/repair-stats.js';
-import { bindDebugPipeline, ensureDebugPipelineStyles, renderDebugPipeline } from './ui/debug-pipeline.js?v=12';
+import { bindDebugPipeline, ensureDebugPipelineStyles, renderDebugPipeline } from './ui/debug-pipeline.js?v=13';
 import { mountTapePanel } from './ui/tape-panel.js';
 import { formatExposureLabel } from './capture/exposure.js';
 import { computeEvenCropRect, offsetDetectionByCrop, computeTallGuideCropRect, createFollowCropController } from './capture/crop.js';
