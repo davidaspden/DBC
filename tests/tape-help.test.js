@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { mountTapeHelp, TAPE_WORKFLOW_DOC_URL } from '../src/ui/tape-help.js';
+import { mountTapeHelp, TAPE_WORKFLOW_DOC_URL, TAPE_HELP_SUMMARY } from '../src/ui/tape-help.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -65,7 +65,7 @@ test('mountTapeHelp renders a collapsed <details> with required commands and Git
 
   const summaries = findNodes(details, (n) => n.tagName === 'SUMMARY');
   assert.equal(summaries.length, 1);
-  assert.equal(summaries[0].textContent, 'Tapes & AR — how to');
+  assert.equal(summaries[0].textContent, TAPE_HELP_SUMMARY);
 
   const text = collectText(details);
   for (const token of ['?tape=1', 'replay.mjs', 'tape-score.mjs', 'ar-replay.mjs', 'ar-markers.mjs', 'simTapePose']) {

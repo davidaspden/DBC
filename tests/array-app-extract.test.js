@@ -50,7 +50,7 @@ test('H8 extracted src/array/app.js preserves core array page entrypoints and ho
     'createOrientationTracker',
     'createPanArrayMapper',
     'createSlideWallMapper',
-    'createTapeRecorder',
+    'mountTapePanel',
     'applyZeroAtCorner',
     'uiLoop',
   ]) {

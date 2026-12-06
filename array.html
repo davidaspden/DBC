@@ -440,22 +440,6 @@
       padding: 6px 8px;
     }
     .unplaced-list[hidden] { display: none; }
-    .tape-sidecar-bar {
-      display: flex;
-      gap: 6px;
-      flex-wrap: wrap;
-    }
-    .tape-sidecar-bar[hidden] { display: none; }
-    .tape-sidecar-bar input {
-      background: #020617;
-      color: var(--text);
-      border: 1px solid var(--border);
-      border-radius: 7px;
-      padding: 6px 8px;
-      font-size: 12px;
-      font-family: inherit;
-      min-width: 0;
-    }
     .toast {
       font-size: 11px;
       color: #86efac;
@@ -547,14 +531,7 @@
         <button id="btn-undo-zero" type="button" hidden>Undo Zero</button>
         <button id="btn-stand-mode" type="button" hidden>Stand: In-Front</button>
         <button id="btn-fullbleed" type="button" hidden>Full-Bleed</button>
-        <button id="btn-tape" type="button" hidden>Rec Tape</button>
-        <button id="btn-tape-sidecar" type="button" hidden>Save sidecar</button>
         <button id="btn-sound" class="active" type="button">Beep ON</button>
-      </div>
-      <div id="tape-sidecar-bar" class="tape-sidecar-bar" hidden>
-        <input id="inp-tape-lighting" type="text" placeholder="Lighting (normal/dim/torch)" style="flex: 1.2 1 130px;">
-        <input id="inp-tape-distance" type="number" min="1" max="240" step="1" placeholder="Dist (in)" style="flex: 0 1 82px;">
-        <input id="inp-tape-notes" type="text" placeholder="Tape notes" style="flex: 1.6 1 150px;">
       </div>
       <button id="btn-fullbleed-exit" type="button">Exit Full-Bleed</button>
       <div id="zoom-row" class="field" hidden>
@@ -648,6 +625,6 @@
     </section>
   </main>
 
-  <script type="module" src="./src/array/app.js?v=19"></script>
+  <script type="module" src="./src/array/app.js?v=20"></script>
 </body>
 </html>

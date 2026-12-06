@@ -1,0 +1,453 @@
+/**
+ * ZIG-36 — Shared floor-tape panel (`src/ui/tape-panel.js`) for index.html and array.html.
+ *
+ * One obvious Record button, an unmissable recording state (top banner + red frame glow) with a
+ * live seconds / frames / MB counter, auto-stop at the caps, then a Save step (Web Share API where
+ * the browser allows it, download fallback) with lighting / distance / notes for the sidecar.
+ * The older detailed guide (`tape-help.js`) stays underneath, collapsed.
+ *
+ * Gated by the `tapeRecord` flag (`?tape=1`); when it is off only the short how-to and a
+ * "Turn on tape mode" link are shown. `tapeCompact` sets the default of the Compact toggle.
+ * Nothing here runs per frame unless a tape is recording.
+ */
+
+import { createTapeRecorder, TAPE_CAPS } from '../tape/record.js?v=7';
+import { collectRoiBoxes } from '../tape/compact.js';
+import { buildPlainTapeSidecar } from '../tape/sidecar.js';
+import { collectRepairTags, accumulateRepairTags } from '../util/repair-stats.js';
+import { mountTapeHelp } from './tape-help.js';
+
+export const TAPE_QUICK_HOWTO = [
+  'Tap ● REC, sweep the wall slowly for about a second, tap ■ Stop.',
+  'Add lighting / distance, then Share or Download the .dbct + .json pair.',
+  'At home: node tools/replay.mjs <tape>.dbct --worker-flags=0 --worker-flags=live',
+];
+
+function pad2(n) { return String(n).padStart(2, '0'); }
+
+/** `dbc-<page>-YYYYMMDD-HHMMSS` */
+export function makeTapeStem(page, d = new Date()) {
+  return `dbc-${page}-${d.getFullYear()}${pad2(d.getMonth() + 1)}${pad2(d.getDate())}-${pad2(d.getHours())}${pad2(d.getMinutes())}${pad2(d.getSeconds())}`;
+}
+
+/** Current URL with `tape=1` added (keeps any other query parameters). */
+export function tapeModeHref(loc) {
+  if (!loc || !loc.href) return '?tape=1';
+  try {
+    const u = new URL(loc.href);
+    u.searchParams.set('tape', '1');
+    return u.toString();
+  } catch {
+    return '?tape=1';
+  }
+}
+
+/** "3.2 s · 96 fr · 14.1/192 MB" (fits one line at 360 CSS px) */
+export function formatTapeCounter(st) {
+  const s = (st.durationMs || 0) / 1000;
+  const mb = (st.storedBytes || 0) / 1048576;
+  const capMb = (st.maxBytes || 0) / 1048576;
+  return `${s.toFixed(1)} s · ${st.frameCount} fr · ${mb.toFixed(1)}/${Math.round(capMb)} MB`;
+}
+
+const CAP_TEXT = { frames: 'frame cap', bytes: 'size cap', duration: 'time cap' };
+
+/**
+ * DOM-free recording session: owns the recorder, the payload / repair tallies and the cap
+ * auto-stop. `offerFrame` copies what it needs synchronously, so callers can recycle `luma`.
+ */
+export function createTapeSession({ page = 'index', caps = TAPE_CAPS, onUpdate = null, onCap = null, now = () => Date.now() } = {}) {
+  let rec = null;
+  let recording = false;
+  let compact = false;
+  let inFlight = 0;
+  let startedAt = 0;
+  let lastUpdate = 0;
+  const payloads = new Set();
+  const repairs = new Map();
+  const pendingPushes = new Set(); // in-flight gzip pushes, awaited before export
+
+  function start({ compact: wantCompact = false, meta = {} } = {}) {
+    compact = wantCompact === true;
+    const c = compact ? caps.compact : caps.full;
+    rec = createTapeRecorder({
+      maxFrames: c.maxFrames, maxBytes: c.maxBytes, maxDurationMs: c.maxDurationMs,
+      everyNth: 1, compact, meta: { page, ...meta },
+    });
+    rec.start();
+    payloads.clear();
+    repairs.clear();
+    inFlight = 0;
+    startedAt = now();
+    recording = true;
+  }
+
+  function stats() {
+    if (!rec) return null;
+    const st = rec.getStats();
+    return { ...st, wallMs: recording ? now() - startedAt : st.durationMs };
+  }
+
+  function finishIfCapped() {
+    if (!recording || !rec) return false;
+    const st = rec.getStats();
+    if (st.capReached || st.frameCount >= st.maxFrames || st.storedBytes >= st.maxBytes) {
+      recording = false;
+      rec.stop();
+      if (onCap) onCap(st.capReason || (st.frameCount >= st.maxFrames ? 'frames' : 'bytes'), stats());
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * @param {{ msg: object, luma: Uint8Array, fps?: number, sensorSample?: object|null, extra?: object|null }} f
+   */
+  function offerFrame({ msg, luma, fps = null, sensorSample = null, extra = null }) {
+    if (!recording || !rec || !msg || !luma) return false;
+    if (finishIfCapped()) return false;
+    const st = rec.getStats();
+    if (st.frameCount + inFlight >= st.maxFrames) return false;
+    const dets = Array.isArray(msg.detections) ? msg.detections : [];
+    const det = dets.length > 0 ? dets.map((d) => d.payload).filter(Boolean) : (msg.payload ? [msg.payload] : []);
+    for (let i = 0; i < det.length; i++) payloads.add(det[i]);
+    const repairRows = collectRepairTags(dets);
+    accumulateRepairTags(repairs, repairRows);
+    const live = {
+      flags: msg.flags | 0,
+      clusterCount: msg.clusterCount | 0,
+      medianLabelLenPx: Number.isFinite(msg.medianLabelLenPx) ? Math.round(msg.medianLabelLenPx * 10) / 10 : null,
+      decodes: dets.map((d) => ({
+        payload: d.payload, repaired: d.repaired | 0,
+        cx: Math.round(d.roiCenterX), cy: Math.round(d.roiCenterY), len: Math.round(d.roiMajorLen),
+        theta: Math.round((d.thetaDeg || 0) * 10) / 10, conf: Math.round((d.roiConfidence || 0) * 100) / 100,
+      })),
+      ...(extra && typeof extra === 'object' ? extra : null),
+    };
+    inFlight++;
+    const pr = rec.pushFrame({
+      frameId: msg.frameId || 0,
+      tFrameMs: msg.tFrameMs || (typeof performance !== 'undefined' ? performance.now() : now()),
+      fps,
+      width: msg.frameW,
+      height: msg.frameH,
+      cropX: msg.cropX || 0,
+      cropY: msg.cropY || 0,
+      luma,
+      expectedPayloads: det,
+      repairs: repairRows,
+      sensorSample,
+      rois: compact ? collectRoiBoxes(msg) : null,
+      extra: live,
+    }).then(() => {
+      pendingPushes.delete(pr);
+      inFlight = Math.max(0, inFlight - 1);
+      if (!finishIfCapped() && recording && onUpdate) {
+        const t = now();
+        if (t - lastUpdate >= 200) { lastUpdate = t; onUpdate(stats()); }
+      }
+    });
+    pendingPushes.add(pr);
+    return true;
+  }
+
+  function stop() {
+    if (!rec) return null;
+    recording = false;
+    rec.stop();
+    return stats();
+  }
+
+  return {
+    start,
+    stop,
+    offerFrame,
+    stats,
+    isRecording: () => recording,
+    isCompact: () => compact,
+    wantsRois: () => recording && compact,
+    payloads,
+    repairs,
+    exportBytes: () => (rec ? rec.exportBytes() : null),
+    /** Resolves once every frame offered before now is stored (call before exportBytes). */
+    whenIdle: () => Promise.all([...pendingPushes]).then(() => undefined),
+    discard: () => { rec = null; recording = false; payloads.clear(); repairs.clear(); },
+  };
+}
+
+const STYLE_ID = 'dbc-tape-panel-style';
+const CSS = `
+.dbc-tp-howto{font-size:12px;line-height:1.45;color:#e2e8f0;background:rgba(15,23,42,.86);border:1px solid rgba(148,163,184,.3);border-radius:8px;padding:6px 8px;margin-bottom:6px}
+.dbc-tp-howto b{color:#fca5a5}
+.dbc-tp-howto a{color:#7dd3fc}
+.dbc-tp-row{display:flex;align-items:center;gap:10px;margin-top:4px;flex-wrap:wrap}
+.dbc-tp-row label{display:flex;align-items:center;gap:4px;font-size:12px;color:#cbd5e1}
+.dbc-tp-fab{position:fixed;right:14px;bottom:calc(env(safe-area-inset-bottom,0px) + 110px);z-index:2147483000;width:64px;height:64px;border-radius:50%;border:3px solid #fff;background:#dc2626;color:#fff;font:800 15px/1 system-ui,sans-serif;box-shadow:0 4px 16px rgba(0,0,0,.55);touch-action:manipulation}
+.dbc-tp-fab.rec{border-radius:14px;background:#111827;border-color:#ef4444;color:#fecaca}
+.dbc-tp-banner{position:fixed;left:0;right:0;top:0;z-index:2147483001;display:flex;align-items:center;gap:10px;padding:calc(env(safe-area-inset-top,0px) + 8px) 12px 8px;background:#b91c1c;color:#fff;font:700 15px/1.2 system-ui,sans-serif;box-shadow:0 2px 12px rgba(0,0,0,.5)}
+.dbc-tp-banner .dot{width:14px;height:14px;border-radius:50%;background:#fff;animation:dbcTpBlink 1s steps(2) infinite;flex:0 0 auto}
+.dbc-tp-banner .txt{flex:1 1 auto;min-width:0;font-variant-numeric:tabular-nums}
+.dbc-tp-banner button{flex:0 0 auto;min-height:44px;padding:0 18px;border-radius:10px;border:2px solid #fff;background:#fff;color:#b91c1c;font:800 16px system-ui,sans-serif}
+.dbc-tp-glow{position:fixed;inset:0;z-index:2147482999;pointer-events:none;box-shadow:inset 0 0 0 6px #ef4444,inset 0 0 40px rgba(239,68,68,.55);animation:dbcTpPulse 1.2s ease-in-out infinite}
+.dbc-tp-sheet{position:fixed;left:0;right:0;bottom:0;z-index:2147483002;background:#0f172a;color:#e2e8f0;border-top:2px solid #38bdf8;border-radius:14px 14px 0 0;padding:12px 14px calc(env(safe-area-inset-bottom,0px) + 12px);font:14px/1.35 system-ui,sans-serif;box-shadow:0 -6px 24px rgba(0,0,0,.6)}
+.dbc-tp-sheet h3{margin:0 0 4px;font-size:16px}
+.dbc-tp-sheet .sub{font-size:12px;color:#94a3b8;margin-bottom:8px}
+.dbc-tp-sheet input{width:100%;box-sizing:border-box;min-height:40px;margin:3px 0;padding:6px 8px;border-radius:8px;border:1px solid #334155;background:#1e293b;color:#f8fafc;font-size:15px}
+.dbc-tp-sheet .two{display:flex;gap:8px}
+.dbc-tp-sheet .two input:first-child{flex:1 1 60%}
+.dbc-tp-sheet .two input:last-child{flex:1 1 40%}
+.dbc-tp-sheet .btns{display:flex;gap:8px;margin-top:8px}
+.dbc-tp-sheet .btns button{flex:1 1 0;min-height:48px;border-radius:10px;border:0;font:800 15px system-ui,sans-serif}
+.dbc-tp-share{background:#0ea5e9;color:#fff}
+.dbc-tp-dl{background:#22c55e;color:#04210f}
+.dbc-tp-discard{background:#334155;color:#e2e8f0;flex:0 0 28%!important}
+@keyframes dbcTpBlink{50%{opacity:0}}
+@keyframes dbcTpPulse{50%{box-shadow:inset 0 0 0 6px #f87171,inset 0 0 70px rgba(239,68,68,.75)}}
+`;
+
+function el(doc, tag, cls, text) {
+  const n = doc.createElement(tag);
+  if (cls) n.className = cls;
+  if (text !== undefined) n.textContent = text;
+  return n;
+}
+
+function downloadBlob(doc, blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const a = doc.createElement('a');
+  a.href = url;
+  a.download = filename;
+  doc.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+
+/**
+ * Tries the Web Share API with the native file names first, then (Android Chrome only shares
+ * known file types) as `.dbct.txt` / `.json.txt` text files. Returns 'shared' | 'shared-txt' |
+ * 'cancelled' | 'unsupported'.
+ */
+export async function shareTapeFiles(nav, { bytes, json, stem }) {
+  if (!nav || typeof nav.share !== 'function' || typeof File === 'undefined') return 'unsupported';
+  const attempts = [
+    [new File([bytes], `${stem}.dbct`, { type: 'application/octet-stream' }), new File([json], `${stem}.json`, { type: 'application/json' })],
+    [new File([bytes], `${stem}.dbct.txt`, { type: 'text/plain' }), new File([json], `${stem}.json.txt`, { type: 'text/plain' })],
+  ];
+  for (let i = 0; i < attempts.length; i++) {
+    const files = attempts[i];
+    if (typeof nav.canShare === 'function' && !nav.canShare({ files })) continue;
+    try {
+      await nav.share({ files, title: stem, text: `DBC tape ${stem}` });
+      return i === 0 ? 'shared' : 'shared-txt';
+    } catch (err) {
+      if (err && err.name === 'AbortError') return 'cancelled';
+    }
+  }
+  return 'unsupported';
+}
+
+/**
+ * Mounts the tape panel into `root` (the page's `#tape-help-root`).
+ *
+ * @param {Element|null} root
+ * @param {{
+ *   document?: Document, page: string, enabled: boolean, compactDefault?: boolean,
+ *   getMeta?: () => object, getSidecarExtras?: () => object, onToast?: (msg: string) => void,
+ *   navigator?: Navigator, location?: Location,
+ * }} opts
+ */
+export function mountTapePanel(root, opts = {}) {
+  const doc = opts.document || (typeof document !== 'undefined' ? document : null);
+  const page = opts.page || 'index';
+  const toast = typeof opts.onToast === 'function' ? opts.onToast : () => {};
+  const nav = opts.navigator || (typeof navigator !== 'undefined' ? navigator : null);
+  const loc = opts.location || (typeof location !== 'undefined' ? location : null);
+  const enabled = opts.enabled === true;
+  let compactWanted = opts.compactDefault === true;
+  let fab = null;
+  let banner = null;
+  let bannerTxt = null;
+  let glow = null;
+  let sheet = null;
+  let pending = null; // { bytes, stem, stats } after stop
+
+  const session = createTapeSession({
+    page,
+    onUpdate: (st) => { if (bannerTxt) bannerTxt.textContent = `REC ${st.compact ? 'compact ' : ''}${formatTapeCounter(st)}`; },
+    onCap: (reason, st) => finish(`Auto-stopped at the ${CAP_TEXT[reason] || 'cap'}`, st),
+  });
+
+  if (!root || !doc) return api();
+
+  if (!doc.getElementById || !doc.getElementById(STYLE_ID)) {
+    const style = el(doc, 'style');
+    style.id = STYLE_ID;
+    style.textContent = CSS;
+    (doc.head || doc.body || root).appendChild(style);
+  }
+
+  const howto = el(doc, 'div', 'dbc-tp-howto');
+  howto.setAttribute('data-page', page);
+  const title = el(doc, 'b', '', 'Floor tape: ');
+  howto.appendChild(title);
+  for (let i = 0; i < TAPE_QUICK_HOWTO.length; i++) {
+    howto.appendChild(el(doc, 'div', '', `${i + 1}. ${TAPE_QUICK_HOWTO[i]}`));
+  }
+  const row = el(doc, 'div', 'dbc-tp-row');
+  if (enabled) {
+    const lab = el(doc, 'label');
+    const cb = el(doc, 'input');
+    cb.type = 'checkbox';
+    cb.checked = compactWanted;
+    cb.addEventListener('change', () => { compactWanted = cb.checked === true; });
+    lab.appendChild(cb);
+    lab.appendChild(el(doc, 'span', '', 'Compact (about 3x smaller: RoI crops + 4x context)'));
+    row.appendChild(lab);
+  } else {
+    const a = el(doc, 'a', '', 'Turn on tape mode');
+    a.href = tapeModeHref(loc);
+    row.appendChild(a);
+    row.appendChild(el(doc, 'span', '', '(adds ?tape=1 and shows ● REC)'));
+  }
+  howto.appendChild(row);
+  root.appendChild(howto);
+  mountTapeHelp(root, { document: doc, page });
+
+  if (enabled) {
+    fab = el(doc, 'button', 'dbc-tp-fab', '● REC');
+    fab.type = 'button';
+    fab.setAttribute('aria-label', 'Record floor tape');
+    fab.addEventListener('click', () => {
+      if (session.isRecording()) finish('Stopped');
+      else if (!pending) begin();
+    });
+    doc.body.appendChild(fab);
+  }
+
+  function begin() {
+    const meta = typeof opts.getMeta === 'function' ? (opts.getMeta() || {}) : {};
+    session.start({ compact: compactWanted, meta });
+    fab.classList.add('rec');
+    fab.textContent = '■ STOP';
+    glow = el(doc, 'div', 'dbc-tp-glow');
+    banner = el(doc, 'div', 'dbc-tp-banner');
+    banner.appendChild(el(doc, 'span', 'dot'));
+    bannerTxt = el(doc, 'span', 'txt', `REC ${compactWanted ? 'compact ' : ''}0.0 s · 0 fr · 0.0 MB`);
+    banner.appendChild(bannerTxt);
+    const stopBtn = el(doc, 'button', '', '■ Stop');
+    stopBtn.type = 'button';
+    stopBtn.addEventListener('click', () => finish('Stopped'));
+    banner.appendChild(stopBtn);
+    doc.body.appendChild(glow);
+    doc.body.appendChild(banner);
+  }
+
+  function clearRecUi() {
+    if (banner) banner.remove();
+    if (glow) glow.remove();
+    banner = null; bannerTxt = null; glow = null;
+    if (fab) { fab.classList.remove('rec'); fab.textContent = '● REC'; }
+  }
+
+  function finish(why, stIn) {
+    const st = stIn || session.stop();
+    clearRecUi();
+    if (!st || st.frameCount === 0) {
+      session.discard();
+      toast(`${why}: no frames recorded`);
+      return;
+    }
+    pending = { stem: makeTapeStem(page), stats: st };
+    showSheet(why, st);
+  }
+
+  function showSheet(why, st) {
+    sheet = el(doc, 'div', 'dbc-tp-sheet');
+    sheet.appendChild(el(doc, 'h3', '', `${why} — tape ready`));
+    const kind = st.compact ? `compact, ${st.skippedFrames} unchanged frames skipped` : 'full frames';
+    sheet.appendChild(el(doc, 'div', 'sub', `${formatTapeCounter(st)} (${kind}) · ${session.payloads.size} labels read`));
+    const inLight = el(doc, 'input');
+    inLight.placeholder = 'Lighting (normal / dim / torch / glare)';
+    const two = el(doc, 'div', 'two');
+    const inNotes = el(doc, 'input');
+    inNotes.placeholder = 'Notes (wall, flags, anything odd)';
+    const inDist = el(doc, 'input');
+    inDist.type = 'number';
+    inDist.inputMode = 'numeric';
+    inDist.placeholder = 'Distance (in)';
+    const extras0 = typeof opts.getSidecarExtras === 'function' ? (opts.getSidecarExtras() || {}) : {};
+    if (extras0.distanceIn) inDist.value = String(extras0.distanceIn);
+    two.appendChild(inNotes);
+    two.appendChild(inDist);
+    sheet.appendChild(inLight);
+    sheet.appendChild(two);
+    const btns = el(doc, 'div', 'btns');
+    const bShare = el(doc, 'button', 'dbc-tp-share', 'Share');
+    const bDl = el(doc, 'button', 'dbc-tp-dl', 'Download');
+    const bDiscard = el(doc, 'button', 'dbc-tp-discard', 'Discard');
+    for (const b of [bShare, bDl, bDiscard]) { b.type = 'button'; btns.appendChild(b); }
+    sheet.appendChild(btns);
+    doc.body.appendChild(sheet);
+
+    const build = async () => {
+      await session.whenIdle();
+      const extras = typeof opts.getSidecarExtras === 'function' ? (opts.getSidecarExtras() || {}) : {};
+      const sidecar = buildPlainTapeSidecar({
+        payloads: session.payloads,
+        repairs: session.repairs,
+        repairStats: extras.repairStats || null,
+        device: (nav && nav.userAgent) || '',
+        lighting: inLight.value,
+        distanceIn: inDist.value,
+        orientation: extras.orientation || 'ladder',
+        notes: inNotes.value,
+        tapeFilename: `${pending.stem}.dbct`,
+      });
+      sidecar.tapeStats = {
+        compact: pending.stats.compact, frames: pending.stats.frameCount, offeredFrames: pending.stats.offeredFrames,
+        skippedFrames: pending.stats.skippedFrames, bytes: pending.stats.storedBytes, durationMs: pending.stats.durationMs,
+        capReason: pending.stats.capReason || null,
+      };
+      if (!pending.bytes) pending.bytes = session.exportBytes();
+      return { bytes: pending.bytes, json: `${JSON.stringify(sidecar, null, 2)}\n`, stem: pending.stem };
+    };
+    const download = (f) => {
+      downloadBlob(doc, new Blob([f.bytes], { type: 'application/octet-stream' }), `${f.stem}.dbct`);
+      setTimeout(() => downloadBlob(doc, new Blob([f.json], { type: 'application/json' }), `${f.stem}.json`), 400);
+      toast(`Downloaded ${f.stem}.dbct + .json`);
+    };
+    bShare.addEventListener('click', async () => {
+      const f = await build();
+      const r = await shareTapeFiles(nav, f);
+      if (r === 'shared') { toast(`Shared ${f.stem}`); close(); }
+      else if (r === 'shared-txt') { toast(`Shared as ${f.stem}.dbct.txt — replay.mjs reads it as-is`); close(); }
+      else if (r === 'unsupported') { download(f); close(); }
+    });
+    bDl.addEventListener('click', async () => { download(await build()); close(); });
+    bDiscard.addEventListener('click', () => {
+      if (typeof confirm === 'function' && !confirm('Discard this tape?')) return;
+      toast('Tape discarded');
+      close();
+    });
+  }
+
+  function close() {
+    if (sheet) sheet.remove();
+    sheet = null;
+    pending = null;
+    session.discard();
+  }
+
+  function api() {
+    return {
+      isRecording: () => session.isRecording(),
+      wantsRois: () => session.wantsRois(),
+      offerFrame: (f) => session.offerFrame(f),
+      stop: () => { if (session.isRecording()) finish('Stopped'); },
+      session,
+      enabled,
+    };
+  }
+  return api();
+}

@@ -8,12 +8,12 @@ Concise reference for recording `.dbct` frame/sensor tapes across the three capt
 
 Use plain tapes to capture real camera frames (plus gyro/quaternion samples on `array.html`) on the floor or at a desk.
 
-1. Open `index.html?tape=1` or `array.html?tape=1` (enables the `tapeRecord` flag).
-2. Start the camera and optionally fill in the compact **Lighting**, **Dist (in)**, and **Notes** fields.
-3. Tap **Rec Tape** — the button shows `Save .dbct (n/450)` (450 frames = 15 s at 30 fps).
-   - Tap again to stop early, or let it auto-stop at `450/450` frames.
-   - Downloads `dbc-<page>-<YYYYMMDD-HHMMSS>.dbct`.
-4. Tap **Save sidecar** to download `<same-tape-stem>.json` containing the payloads decoded during the clip plus your device, lighting, distance, orientation, and notes metadata.
+1. Open `index.html?tape=1` or `array.html?tape=1` (enables the `tapeRecord` flag), or tap **Turn on tape mode** under the tape how-to.
+2. Start the camera. Tick **Compact** for long or repeated sweeps (default from the `tapeCompact` flag).
+3. Tap the red **● REC** button. A red banner across the top shows `REC s · frames · MB/cap` and the screen edge glows red.
+   - Tap **■ Stop** (banner or button), or it auto-stops at the cap: full 450 frames / 128 MB / 30 s, compact 2700 frames / 192 MB / 120 s.
+4. A sheet slides up: fill **Lighting**, **Notes** and **Distance (in)** (pre-filled on `array.html`), then
+   **Share** (Web Share; Android Chrome only shares known file types, so it may send `<stem>.dbct.txt` + `.json.txt`, which `replay.mjs` reads as-is) or **Download** (`dbc-<page>-<YYYYMMDD-HHMMSS>.dbct` plus the `.json` sidecar). **Discard** drops it.
 5. Place both files in `tapes/` and replay/score offline:
    ```sh
    node tools/replay.mjs tapes/dbc-index-20261129-170000.dbct --vertical
