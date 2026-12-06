@@ -232,9 +232,9 @@ test('cache-busters: every importer of a changed module uses the same ?v= so the
   assert.deepEqual([...new Set([...ver(files.app, 'flags.js'), ...ver(files.main, 'flags.js'), ...ver(files.dbg, 'flags.js')])], ['20']);
   assert.deepEqual(ver(files.app, 'pan-mapper.js'), ['17']);
   assert.deepEqual(ver(files.app, 'autozero.js'), ['15']);
-  assert.deepEqual([...ver(files.app, 'debug-panel.js'), ...ver(files.main, 'debug-panel.js')], ['20', '20']);
-  assert.match(rd('array.html'), /src\/array\/app\.js\?v=20/);
-  assert.match(rd('index.html'), /src\/main\.js\?v=20/);
+  assert.deepEqual([...ver(files.app, 'debug-panel.js'), ...ver(files.main, 'debug-panel.js')], ['21', '21']);
+  assert.match(rd('array.html'), /src\/array\/app\.js\?v=21/);
+  assert.match(rd('index.html'), /src\/main\.js\?v=21/);
 });
 
 test('Auto Zero uses the code span (not 12% low) and is not vetoed by a stale start D when auto-D is trusted', () => {

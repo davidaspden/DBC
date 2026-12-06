@@ -25,12 +25,37 @@ export const RES_PRESETS = {
 export const RES_PRESET_ORDER = ['720p', '1080p', '4K'];
 export const DEFAULT_RES_PRESET = '1080p';
 
+export const CAM_ORIENTS = ['portrait', 'landscape'];
+
 /**
  * @param {string} [preset]
+ * @param {string} [orientation] 'landscape' (default, long edge = width) or 'portrait' (long edge = height)
  * @returns {{ width: number, height: number }}
  */
-export function resPresetSize(preset) {
-  return RES_PRESETS[preset] || RES_PRESETS[DEFAULT_RES_PRESET];
+export function resPresetSize(preset, orientation) {
+  const base = RES_PRESETS[preset] || RES_PRESETS[DEFAULT_RES_PRESET];
+  return orientation === 'portrait' ? { width: base.height, height: base.width } : { width: base.width, height: base.height };
+}
+
+/**
+ * Describes what getUserMedia granted against what was asked, for the on-screen readout.
+ * `ok` is false when the granted long edge is below the requested preset's (a fallback happened).
+ * @param {string} preset
+ * @param {number} gotW
+ * @param {number} gotH
+ * @returns {{ text: string, ok: boolean, portrait: boolean }}
+ */
+export function describeGrant(preset, gotW, gotH) {
+  const w = gotW | 0;
+  const h = gotH | 0;
+  if (w <= 0 || h <= 0) return { text: 'not started', ok: true, portrait: false };
+  const want = RES_PRESETS[preset];
+  const wantLong = want ? Math.max(want.width, want.height) : 0;
+  const gotLong = Math.max(w, h);
+  const portrait = h > w;
+  const dims = w + '\u00d7' + h + (portrait ? ' portrait' : ' landscape');
+  const ok = !want || gotLong >= wantLong;
+  return { text: ok ? 'got ' + dims : 'asked ' + preset + ', got ' + dims + ' (fallback)', ok, portrait };
 }
 
 /**
@@ -73,8 +98,10 @@ export function resFallbackLadder(reqW, reqH) {
     ladder.push([nw, nh]);
   };
   const longEdge = w > h ? w : h;
-  if (longEdge >= 3840) add(1920, 1080);
-  if (longEdge > 1280) add(1280, 720);
+  const portrait = h > w;
+  const addStep = (long, short) => (portrait ? add(short, long) : add(long, short));
+  if (longEdge >= 3840) addStep(1920, 1080);
+  if (longEdge > 1280) addStep(1280, 720);
   return ladder;
 }
 
