@@ -51,7 +51,7 @@ import {
   slotEffectiveRepairTag,
   slotLocked,
 } from './consensus.js';
-import { MAX_CODE128_PAYLOAD, MAX_CODE128_SYMBOLS, REPAIR_MAX_PER_FRAME } from './decoders/code128.js';
+import { MAX_CODE128_PAYLOAD, MAX_CODE128_SYMBOLS, REPAIR_MAX_PER_FRAME, GAP_MAX_PER_FRAME } from './decoders/code128.js';
 import { createFlowState, resetFlowState, computeOpticalFlow, selectTensorFlowTiles } from './flow.js';
 
 export const MAX_DETECTIONS = MAX_ROI_CLUSTERS;
@@ -448,6 +448,7 @@ export function processFlowOnlyFrame(luma, width, height, state, result, measure
 export function processFrame(luma, width, height, state, result, measureStages = false) {
   const activeFlags = state.flags | 0;
   state.consensus.c128.repairBudget = REPAIR_MAX_PER_FRAME;
+  state.consensus.c128.gapBudget = GAP_MAX_PER_FRAME; // GR (`gapRepair`)
   const roiRankOn = (activeFlags & FLAG_ROI_RANK) !== 0;
   const t0 = measureStages ? performance.now() : 0;
   state.scanline.flags = activeFlags;
@@ -889,6 +890,7 @@ function shearFailoverScan(luma, width, height, state, result) {
 export function processFrameMulti(luma, width, height, state, result, measureStages = false) {
   const activeFlags = state.flags | 0;
   state.consensus.c128.repairBudget = REPAIR_MAX_PER_FRAME;
+  state.consensus.c128.gapBudget = GAP_MAX_PER_FRAME; // GR (`gapRepair`)
   const roiRankOn = (activeFlags & FLAG_ROI_RANK) !== 0;
   const t0 = measureStages ? performance.now() : 0;
   state.detCount = 0;
@@ -1184,6 +1186,15 @@ export function readRepairStats(state) {
 }
 
 /**
+ * GR (`gapRepair`): cumulative gap-repair counters `[attempted, accepted, ambiguous, rejected, skipped, candidates]`
+ * (diagnostics / offline tools only, never in the decode path).
+ */
+export function readGapRepairStats(state) {
+  const c = state.consensus.c128;
+  return [c.gapAttempted, c.gapAccepted, c.gapAmbiguous, c.gapRejected, c.gapSkipped, c.gapCandsTotal];
+}
+
+/**
  * Extracts all validated detections from `state` after `processFrameMulti()`.
  */
 export function extractMultiDetections(state) {
@@ -1223,7 +1234,7 @@ export function extractMultiDetections(state) {
       thetaDeg,
       roiConfidence: state.detConfidence[d],
       consensusCount: state.detAgreeCount[d],
-      // R3 (`checksumRepair`): 0 plain, 1 single-erasure, 2 list decode (+ changed symbol indices, -1 none)
+      // R3 (`checksumRepair`): 0 plain, 1 single-erasure, 2 list decode, 3 gap repair (`gapRepair`) (+ changed symbol indices, -1 none)
       repaired: state.detRepaired[d],
       repairPos0: state.detRepairPos0[d],
       repairPos1: state.detRepairPos1[d],

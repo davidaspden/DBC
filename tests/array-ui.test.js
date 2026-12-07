@@ -57,8 +57,8 @@ test('array.html: old cycle button gone, ids the app wires still exist, nav link
 test('app.js wires the segmented resolution, orientation toggle, presets and inline REC; cache-busters bumped', () => {
   for (const t of ['seg-res', 'btn-orient', 'describeGrant(', 'presets: true', 'fabHost: recSlot', "'dbc.cam'"]) assert.ok(app.includes(t), t);
   assert.ok(!app.includes('cycleResPreset'));
-  assert.match(html, /app\.js\?v=21"/);
-  assert.ok(app.includes("camera.js?v=10") && app.includes("debug-panel.js?v=21") && app.includes("tape-panel.js?v=21"));
+  assert.match(html, /app\.js\?v=22"/);
+  assert.ok(app.includes("camera.js?v=10") && app.includes("debug-panel.js?v=22") && app.includes("tape-panel.js?v=21"));
 });
 
 console.log(`array-ui tests: ${passed} passed`);
