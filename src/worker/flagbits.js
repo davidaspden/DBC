@@ -36,6 +36,7 @@ export const FLAG_BAR_BLOOM = 1 << 26;              // R1  - shallow 1-mod bar m
 export const FLAG_SHEAR_FAILOVER = 1 << 27;         // R2  - sheared-label failover: rescan along the cluster PCA major axis
 export const FLAG_CHECKSUM_REPAIR = 1 << 28;        // R3  - Mod-103 single-erasure solve + unique top-k list decode of weak symbols
 export const FLAG_GAP_REPAIR = 1 << 29;             // GR  - bidirectional gap re-segmentation of split / merged runs
+export const FLAG_TWO_BANKS = 1 << 30;              // TB  - cross-scanline stitch of a trusted prefix + trusted suffix
 
 export const WORKER_FLAG_BITS = Object.freeze({
   vertFallback:        FLAG_VERT_FALLBACK,
@@ -68,4 +69,5 @@ export const WORKER_FLAG_BITS = Object.freeze({
   shearFailover:       FLAG_SHEAR_FAILOVER,
   checksumRepair:      FLAG_CHECKSUM_REPAIR,
   gapRepair:           FLAG_GAP_REPAIR,
+  twoBanks:            FLAG_TWO_BANKS,
 });

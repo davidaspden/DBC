@@ -174,6 +174,61 @@ export function createCode128State() {
     gapSkipped: 0,      // a fault was found but the per-frame budget was spent
     gapCandsTotal: 0,   // edited-gap evaluations since start (cost telemetry)
 
+    // TB (`twoBanks`): best trusted prefix / suffix of the current scanline (logical Start-first order) and the
+    // per-detection banks they are moved into, the stitch scratch and cumulative counters (all pre-allocated)
+    tbLPreLen: 0, tbLPreErr: 0, tbLPrePosQ8: 0, tbLPreDir: 0, tbLPreModQ8: 0, tbLPreN3: 0,
+    tbLPreSym: new Uint8Array(TB_MAX_SYMS),
+    tbLPreTop3: new Uint8Array(REPAIR_LIST_K),
+    tbLSufLen: 0, tbLSufErr: 0, tbLSufPosQ8: 0, tbLSufDir: 0, tbLSufModQ8: 0, tbLSufN3: 0,
+    tbLSufSym: new Uint8Array(TB_MAX_SYMS),
+    tbLSufTop3: new Uint8Array(REPAIR_LIST_K),
+    tbCandErr: new Int32Array(REPAIR_LIST_K),
+    tbPreCount: 0,
+    tbPreLine: new Int8Array(TB_MAX_BANKS),
+    tbPreLen: new Uint8Array(TB_MAX_BANKS),
+    tbPreSym: new Uint8Array(TB_MAX_BANKS * TB_MAX_SYMS),
+    tbPreN3: new Uint8Array(TB_MAX_BANKS),
+    tbPreTop3: new Uint8Array(TB_MAX_BANKS * REPAIR_LIST_K),
+    tbPreX: new Float32Array(TB_MAX_BANKS), tbPreY: new Float32Array(TB_MAX_BANKS),
+    tbPreUX: new Float32Array(TB_MAX_BANKS), tbPreUY: new Float32Array(TB_MAX_BANKS),
+    tbPreMod: new Float32Array(TB_MAX_BANKS),
+    tbPreBad: new Uint8Array(TB_MAX_BANKS),
+    tbSufCount: 0,
+    tbSufLine: new Int8Array(TB_MAX_BANKS),
+    tbSufLen: new Uint8Array(TB_MAX_BANKS),
+    tbSufSym: new Uint8Array(TB_MAX_BANKS * TB_MAX_SYMS), // [k] = symbol k places before Stop (k = 0 is the check)
+    tbSufN3: new Uint8Array(TB_MAX_BANKS),
+    tbSufTop3: new Uint8Array(TB_MAX_BANKS * REPAIR_LIST_K),
+    tbSufX: new Float32Array(TB_MAX_BANKS), tbSufY: new Float32Array(TB_MAX_BANKS),
+    tbSufUX: new Float32Array(TB_MAX_BANKS), tbSufUY: new Float32Array(TB_MAX_BANKS),
+    tbSufMod: new Float32Array(TB_MAX_BANKS),
+    tbSufBad: new Uint8Array(TB_MAX_BANKS),
+    tbSeq: new Uint8Array(MAX_CODE128_SYMBOLS),
+    tbPassCount: 0,
+    tbPassPre: new Uint8Array(TB_MAX_PASSES),
+    tbPassSuf: new Uint8Array(TB_MAX_PASSES),
+    tbPassN: new Uint8Array(TB_MAX_PASSES),
+    tbPassSeam: new Int8Array(TB_MAX_PASSES),
+    tbPassErase: new Int8Array(TB_MAX_PASSES),
+    tbPassSym: new Uint8Array(TB_MAX_PASSES * TB_MAX_SYMS),
+    tbOutCount: 0,       // accepted stitch: passing pairs kept in tbOutPre/tbOutSuf (bank indices), symbols in `symbols`
+    tbOutPre: new Uint8Array(TB_MAX_PASSES),
+    tbOutSuf: new Uint8Array(TB_MAX_PASSES),
+    tbOutSeam: new Int8Array(TB_MAX_PASSES),
+    tbOutErase: new Int8Array(TB_MAX_PASSES),
+    tbBudget: TB_MAX_PER_FRAME,
+    tbHarvestBudget: TB_MAX_HARVEST_PER_FRAME,
+    tbHarvested: 0,      // scanline run sets scanned for trusted prefix / suffix
+    tbPreBanked: 0,      // prefix banks stored (Start B + tsX crib + trusted symbols)
+    tbSufBanked: 0,      // suffix banks stored (Stop + trusted symbols incl. check)
+    tbAttempted: 0,      // a detection with >= 1 prefix and >= 1 suffix bank on different lines reached pairing
+    tbAccepted: 0,       // exactly one distinct stitched payload passed every guard
+    tbAmbiguous: 0,      // two or more distinct stitched payloads passed (all rejected)
+    tbRejected: 0,       // no pairing passed (no coverage, overlap disagreement, geometry, Mod-103 or crib)
+    tbSkipped: 0,        // the per-frame stitch budget was spent
+    tbConflicts: 0,      // geometrically consistent pairs whose overlap disagreed (vetoes both banks)
+    tbPairsTried: 0,     // prefix x suffix pairings evaluated (cost telemetry)
+
     symbols: new Uint8Array(MAX_CODE128_SYMBOLS),
     symbolConfsQ10: new Int32Array(MAX_CODE128_SYMBOLS),
     symbolCount: 0,
@@ -898,6 +953,427 @@ export function gapRepairRuns(runWidthsQ8, runIsBar, runCount, state) {
     state.gapSpanHi = pass === 0 ? (b - 1) | 0 : (rc - 1 - a) | 0;
     return 1;
   }
+  return 0;
+}
+
+// TB (`twoBanks`): cross-scanline stitching ("a bridge built from both banks").
+// When glare, the frame edge or damage eats the back half of a label on one scanline and the front half on another,
+// each line fails alone. Every failed scanline of a detection banks its trusted prefix (Start B + tsX crib + symbols
+// that keep the width and match a template within GAP_TRUST_ERR_Q8) and/or its trusted suffix (Stop + symbols read
+// backward incl. the check). Reversed lines are normalised to the logical Start-first order. A prefix bank and a suffix
+// bank from DIFFERENT lines are paired when the lines are parallel with the same logical direction, the across-axis gap
+// is small and the Start..Stop distance fixes the symbol count N (11N + 13 modules within TB_LEN_TOL_MODS). Every
+// overlapping position must agree exactly (a disagreement vetoes both banks); abutting coverage is allowed; exactly one
+// missing symbol may be solved by Mod-103 only if the solution is a top-3 template of a line that saw that position.
+// Mod-103 + tsX crib + alphanumeric data + exactly one distinct passing payload decide. Result tag 4; never earns the
+// 1-line fast lock and locks only with independent support (plain / R1 / R2 / GR vote, or a 2nd stitch from a disjoint
+// pair of scanlines). Same frame, same detection only (no cross-frame carry). Zero per-frame allocations.
+export const TB_MAX_SYMS = 16;
+export const TB_MAX_BANKS = 16;               // >= MAX_SCANLINES (15)
+export const TB_MAX_PASSES = 16;              // passing pairings kept per stitch attempt (later ones must match the first)
+export const TB_MAX_PER_FRAME = 6;            // stitch attempts (detections paired) per frame
+export const TB_MAX_HARVEST_PER_FRAME = 192;  // failed scanline run sets scanned for banks per frame (cost cap)
+export const TB_MIN_PREFIX = 4;               // Start B + 't' 's' 'X'
+export const TB_MIN_SUFFIX = 2;               // check + >= 1 data symbol
+export const TB_LEN_TOL_MODS = 4.5;           // Start..Stop distance must sit within 4.5 modules of 11N + 13 (unique N)
+export const TB_ACROSS_MAX_MODS = 48;         // the two lines' anchors may sit at most ~bar height apart across the axis
+const TB_PARALLEL_DOT = 0.97;                 // logical directions within ~14 deg
+const TB_STOP_ERR_Q8 = 560;                   // standalone Stop (no Start on the line vouches for its scale): tighter than GR
+const TB_PRE_GAP_MIN_MOD_Q8 = 820;            // quiet zone before Start B: >= ~3.2 modules (same as GR's 74/256 of 11)
+
+/** True for '0'-'9', 'A'-'Z', 'a'-'z' in Code Set B (FC tote ids are alphanumeric). */
+function tbIsAlnum(sym) {
+  return (sym >= 16 && sym <= 25) || (sym >= 33 && sym <= 58) || (sym >= 65 && sym <= 90);
+}
+
+/** Template error of every code 0..102 against the 6 logical runs at `off` (same metric as gapScoreGroup) -> repairErrQ8. */
+function tbRankGroup(state, R, off) {
+  const patQ8 = CODE128_PATTERNS_Q8;
+  const eQ8 = CODE128_E_SUMS_Q8;
+  const errOut = state.repairErrQ8;
+  const c0 = R[off] | 0, c1 = R[off + 1] | 0, c2 = R[off + 2] | 0;
+  const c3 = R[off + 3] | 0, c4 = R[off + 4] | 0, c5 = R[off + 5] | 0;
+  const s = (c0 + c1 + c2 + c3 + c4 + c5) | 0;
+  if (s <= 0) { for (let c = 0; c < 103; c++) errOut[c] = 999999; return; }
+  const h = s >> 1;
+  const n0 = ((Math.imul(c0, 2816) + h) / s) | 0, n1 = ((Math.imul(c1, 2816) + h) / s) | 0;
+  const n2 = ((Math.imul(c2, 2816) + h) / s) | 0, n3 = ((Math.imul(c3, 2816) + h) / s) | 0;
+  const n4 = ((Math.imul(c4, 2816) + h) / s) | 0, n5 = ((Math.imul(c5, 2816) + h) / s) | 0;
+  const e0 = (n0 + n1) | 0, e1 = (n1 + n2) | 0, e2 = (n2 + n3) | 0, e3 = (n3 + n4) | 0;
+  for (let code = 0; code < 103; code++) {
+    const p = Math.imul(code, 6);
+    const ep = code << 2;
+    let d = (e0 - eQ8[ep]) | 0;
+    let err = d < 0 ? -d : d;
+    d = (e1 - eQ8[ep + 1]) | 0; err = (err + (d < 0 ? -d : d)) | 0;
+    d = (e2 - eQ8[ep + 2]) | 0; err = (err + (d < 0 ? -d : d)) | 0;
+    d = (e3 - eQ8[ep + 3]) | 0; err = (err + (d < 0 ? -d : d)) | 0;
+    let ind = 0;
+    d = (n0 - patQ8[p]) | 0; ind = (ind + (d < 0 ? -d : d)) | 0;
+    d = (n1 - patQ8[p + 1]) | 0; ind = (ind + (d < 0 ? -d : d)) | 0;
+    d = (n2 - patQ8[p + 2]) | 0; ind = (ind + (d < 0 ? -d : d)) | 0;
+    d = (n3 - patQ8[p + 3]) | 0; ind = (ind + (d < 0 ? -d : d)) | 0;
+    d = (n4 - patQ8[p + 4]) | 0; ind = (ind + (d < 0 ? -d : d)) | 0;
+    d = (n5 - patQ8[p + 5]) | 0; ind = (ind + (d < 0 ? -d : d)) | 0;
+    errOut[code] = (err + ((Math.imul(ind, 115) >> 8) | 0)) | 0;
+  }
+}
+
+/**
+ * One logical orientation of the bank harvest on state.gapRunsQ8[0..rc) (Start-first). Keeps the longest trusted
+ * prefix / suffix of this scanline in state.tbLPre* / tbLSuf* with its anchor (logical Start leading edge / Stop
+ * trailing edge) as a physical sample position (Q8) and the logical direction (+1 / -1).
+ */
+function tbHarvestLogical(state, rc, pass, originQ8, totalQ8) {
+  const R = state.gapRunsQ8;
+  const bar = state.gapBar;
+  const fSym = state.gapFSym;
+  // (1) trusted prefix: Start B (quiet zone before it) then symbols while each keeps the width and matches well
+  let cum = 0;
+  for (let i = 0; i + Math.imul(6, TB_MIN_PREFIX) <= rc; i++) {
+    if (i > 0 && bar[i] === 1) {
+      const startSum = (R[i] + R[i + 1] + R[i + 2] + R[i + 3] + R[i + 4] + R[i + 5]) | 0;
+      if (startSum >= (11 << 8) && R[i - 1] >= ((Math.imul(startSum, 74) >> 8) | 0) &&
+          gapStartErrB(R, i, startSum) <= GAP_START_ERR_Q8) {
+        fSym[0] = CODE128_START_B;
+        let F = 1;
+        let cw = startSum;
+        let cur = (i + 6) | 0;
+        let errSum = 0;
+        while (F < TB_MAX_SYMS && cur + 6 <= rc) {
+          const cs = (R[cur] + R[cur + 1] + R[cur + 2] + R[cur + 3] + R[cur + 4] + R[cur + 5]) | 0;
+          if (cs < ((Math.imul(cw, 205) >> 8) | 0) || cs > ((Math.imul(cw, 320) >> 8) | 0)) break;
+          gapScoreGroup(state, R, cur, 0, 102);
+          if (state.gapErr > GAP_TRUST_ERR_Q8) break;
+          fSym[F] = state.gapCode;
+          errSum = (errSum + state.gapErr) | 0;
+          cw = ((Math.imul(cw, 166) + Math.imul(cs, 90)) >> 8) | 0;
+          F++;
+          cur = (cur + 6) | 0;
+        }
+        if (F >= TB_MIN_PREFIX && fSym[1] === 84 && fSym[2] === 83 && fSym[3] === 56 &&
+            (F > state.tbLPreLen || (F === state.tbLPreLen && errSum < state.tbLPreErr))) {
+          for (let k = 0; k < F; k++) state.tbLPreSym[k] = fSym[k];
+          state.tbLPreLen = F;
+          state.tbLPreErr = errSum;
+          state.tbLPrePosQ8 = pass === 0 ? (originQ8 + cum) | 0 : (originQ8 + totalQ8 - cum) | 0;
+          state.tbLPreDir = pass === 0 ? 1 : -1;
+          state.tbLPreModQ8 = ((startSum + cw + 11) / 22) | 0;
+          state.tbLPreN3 = 0;
+          if (cur + 6 <= rc) {
+            const cs = (R[cur] + R[cur + 1] + R[cur + 2] + R[cur + 3] + R[cur + 4] + R[cur + 5]) | 0;
+            if (cs >= ((Math.imul(cw, 205) >> 8) | 0) && cs <= ((Math.imul(cw, 320) >> 8) | 0)) {
+              tbRankGroup(state, R, cur);
+              state.tbLPreN3 = repairTopK(state.repairErrQ8, state.tbLPreTop3, state.tbCandErr, REPAIR_MAX_ERR_Q8);
+            }
+          }
+        }
+      }
+    }
+    cum = (cum + R[i]) | 0;
+  }
+
+  // (2) trusted suffix: Stop (trailing quiet zone after it) then symbols backward (check first)
+  const bSym = state.gapBSym;
+  cum = 0;
+  for (let s = 0; s + 7 < rc; s++) {
+    if (s >= Math.imul(6, TB_MIN_SUFFIX) && bar[s] === 1) {
+      const ss = (R[s] + R[s + 1] + R[s + 2] + R[s + 3] + R[s + 4] + R[s + 5] + R[s + 6]) | 0;
+      if (ss >= (13 << 8) && R[s + 7] >= ((Math.imul(ss, 70) >> 8) | 0) && gapStopErr(R, s, ss) <= TB_STOP_ERR_Q8) {
+        let B = 0;
+        let bcw = ((Math.imul(ss, 11) + 6) / 13) | 0;
+        const stopCw = bcw;
+        let bcur = s;
+        let errSum = 0;
+        while (B < TB_MAX_SYMS && bcur - 6 >= 1) {
+          const o = (bcur - 6) | 0;
+          const cs = (R[o] + R[o + 1] + R[o + 2] + R[o + 3] + R[o + 4] + R[o + 5]) | 0;
+          if (cs < ((Math.imul(bcw, 205) >> 8) | 0) || cs > ((Math.imul(bcw, 320) >> 8) | 0)) break;
+          gapScoreGroup(state, R, o, 0, 102);
+          if (state.gapErr > GAP_TRUST_ERR_Q8) break;
+          bSym[B] = state.gapCode;
+          errSum = (errSum + state.gapErr) | 0;
+          bcw = ((Math.imul(bcw, 166) + Math.imul(cs, 90)) >> 8) | 0;
+          B++;
+          bcur = o;
+        }
+        if (B >= TB_MIN_SUFFIX && (B > state.tbLSufLen || (B === state.tbLSufLen && errSum < state.tbLSufErr))) {
+          for (let k = 0; k < B; k++) state.tbLSufSym[k] = bSym[k];
+          state.tbLSufLen = B;
+          state.tbLSufErr = errSum;
+          const endQ8 = (cum + ss) | 0; // logical position of the Stop's trailing edge
+          state.tbLSufPosQ8 = pass === 0 ? (originQ8 + endQ8) | 0 : (originQ8 + totalQ8 - endQ8) | 0;
+          state.tbLSufDir = pass === 0 ? 1 : -1;
+          state.tbLSufModQ8 = ((stopCw + bcw + 11) / 22) | 0;
+          state.tbLSufN3 = 0;
+          if (bcur - 6 >= 1) {
+            const o = (bcur - 6) | 0;
+            const cs = (R[o] + R[o + 1] + R[o + 2] + R[o + 3] + R[o + 4] + R[o + 5]) | 0;
+            if (cs >= ((Math.imul(bcw, 205) >> 8) | 0) && cs <= ((Math.imul(bcw, 320) >> 8) | 0)) {
+              tbRankGroup(state, R, o);
+              state.tbLSufN3 = repairTopK(state.repairErrQ8, state.tbLSufTop3, state.tbCandErr, REPAIR_MAX_ERR_Q8);
+            }
+          }
+        }
+      }
+    }
+    cum = (cum + R[s]) | 0;
+  }
+}
+
+/** TB: forget the current scanline's best prefix / suffix (call at the start of every scanline). */
+export function twoBanksLineReset(state) {
+  state.tbLPreLen = 0;
+  state.tbLPreErr = 0x7fffffff;
+  state.tbLSufLen = 0;
+  state.tbLSufErr = 0x7fffffff;
+}
+
+/** TB: empty the per-detection banks (call at the start of every consensus run). */
+export function twoBanksResetBanks(state) {
+  state.tbPreCount = 0;
+  state.tbSufCount = 0;
+  state.tbOutCount = 0;
+}
+
+/**
+ * TB (`twoBanks`): scans one failed run set (physical order, `originQ8` = sample position of run 0) for a trusted
+ * prefix and suffix in both orientations, keeping the best of this scanline. Budget-capped per frame.
+ * @returns {number} 1 scanned, 0 skipped
+ */
+export function twoBanksHarvestRuns(runWidthsQ8, runIsBar, runCount, state, originQ8) {
+  const rc = runCount | 0;
+  if (rc < Math.imul(6, TB_MIN_SUFFIX) + 9 || rc > GAP_MAX_RUNS) return 0; // shortest bank: quiet + 2 symbols + Stop + quiet
+  if (state.tbHarvestBudget <= 0) return 0;
+  state.tbHarvestBudget = (state.tbHarvestBudget - 1) | 0;
+  state.tbHarvested = (state.tbHarvested + 1) | 0;
+  const R = state.gapRunsQ8;
+  const bar = state.gapBar;
+  let total = 0;
+  for (let k = 0; k < rc; k++) total = (total + runWidthsQ8[k]) | 0;
+  for (let pass = 0; pass < 2; pass++) {
+    if (pass === 0) {
+      for (let k = 0; k < rc; k++) { R[k] = runWidthsQ8[k]; bar[k] = runIsBar[k]; }
+    } else {
+      for (let k = 0; k < rc; k++) { R[k] = runWidthsQ8[rc - 1 - k]; bar[k] = runIsBar[rc - 1 - k]; }
+    }
+    tbHarvestLogical(state, rc, pass, originQ8 | 0, total);
+  }
+  return 1;
+}
+
+/**
+ * TB: moves the current scanline's best prefix / suffix into the detection banks with full-frame geometry
+ * (scanline start (sx0, sy0) and per-sample step (stepX, stepY)). Call once per scanline that produced no read.
+ */
+export function twoBanksStoreLine(state, lineIdx, sx0, sy0, stepX, stepY) {
+  const stepLen = Math.sqrt(stepX * stepX + stepY * stepY);
+  if (!(stepLen > 0)) return;
+  const nx = stepX / stepLen;
+  const ny = stepY / stepLen;
+  if (state.tbLPreLen >= TB_MIN_PREFIX && state.tbPreCount < TB_MAX_BANKS) {
+    const b = state.tbPreCount | 0;
+    const L = state.tbLPreLen | 0;
+    const base = Math.imul(b, TB_MAX_SYMS);
+    for (let k = 0; k < L; k++) state.tbPreSym[base + k] = state.tbLPreSym[k];
+    state.tbPreLen[b] = L;
+    state.tbPreLine[b] = lineIdx;
+    const n3 = state.tbLPreN3 | 0;
+    state.tbPreN3[b] = n3;
+    for (let k = 0; k < n3; k++) state.tbPreTop3[Math.imul(b, REPAIR_LIST_K) + k] = state.tbLPreTop3[k];
+    const pos = state.tbLPrePosQ8 / 256;
+    state.tbPreX[b] = sx0 + stepX * pos;
+    state.tbPreY[b] = sy0 + stepY * pos;
+    state.tbPreUX[b] = state.tbLPreDir > 0 ? nx : -nx;
+    state.tbPreUY[b] = state.tbLPreDir > 0 ? ny : -ny;
+    state.tbPreMod[b] = (state.tbLPreModQ8 / 256) * stepLen;
+    state.tbPreCount = (b + 1) | 0;
+    state.tbPreBanked = (state.tbPreBanked + 1) | 0;
+  }
+  if (state.tbLSufLen >= TB_MIN_SUFFIX && state.tbSufCount < TB_MAX_BANKS) {
+    const b = state.tbSufCount | 0;
+    const L = state.tbLSufLen | 0;
+    const base = Math.imul(b, TB_MAX_SYMS);
+    for (let k = 0; k < L; k++) state.tbSufSym[base + k] = state.tbLSufSym[k];
+    state.tbSufLen[b] = L;
+    state.tbSufLine[b] = lineIdx;
+    const n3 = state.tbLSufN3 | 0;
+    state.tbSufN3[b] = n3;
+    for (let k = 0; k < n3; k++) state.tbSufTop3[Math.imul(b, REPAIR_LIST_K) + k] = state.tbLSufTop3[k];
+    const pos = state.tbLSufPosQ8 / 256;
+    state.tbSufX[b] = sx0 + stepX * pos;
+    state.tbSufY[b] = sy0 + stepY * pos;
+    state.tbSufUX[b] = state.tbLSufDir > 0 ? nx : -nx;
+    state.tbSufUY[b] = state.tbLSufDir > 0 ? ny : -ny;
+    state.tbSufMod[b] = (state.tbLSufModQ8 / 256) * stepLen;
+    state.tbSufCount = (b + 1) | 0;
+    state.tbSufBanked = (state.tbSufBanked + 1) | 0;
+  }
+}
+
+/** Index of `v` in the first `n` entries of `arr` from `off`, or -1. */
+function tbInTop(arr, off, n, v) {
+  for (let k = 0; k < n; k++) if (arr[off + k] === v) return k;
+  return -1;
+}
+
+/**
+ * TB (`twoBanks`): pairs every prefix bank with every suffix bank of the current detection (different scanlines).
+ * On success: state.symbols / symbolCount / payloadBytes / payloadLen hold the stitched read, state.repaired = 4,
+ * repairPos0 = seam (first position only the suffix line read), repairPos1 = solved erasure (-1 none), and
+ * state.tbOut* list every passing pair (bank indices) of that payload. Zero allocations.
+ * @returns {number} 1 stitched, 0 not
+ */
+export function twoBanksStitch(state) {
+  state.tbOutCount = 0;
+  const nP = state.tbPreCount | 0;
+  const nS = state.tbSufCount | 0;
+  if (nP === 0 || nS === 0) return 0;
+  let anyPair = 0;
+  for (let p = 0; p < nP && anyPair === 0; p++) {
+    for (let q = 0; q < nS; q++) if (state.tbPreLine[p] !== state.tbSufLine[q]) { anyPair = 1; break; }
+  }
+  if (anyPair === 0) return 0;
+  if (state.tbBudget <= 0) { state.tbSkipped = (state.tbSkipped + 1) | 0; return 0; }
+  state.tbBudget = (state.tbBudget - 1) | 0;
+  state.tbAttempted = (state.tbAttempted + 1) | 0;
+  for (let p = 0; p < nP; p++) state.tbPreBad[p] = 0;
+  for (let q = 0; q < nS; q++) state.tbSufBad[q] = 0;
+  const seq = state.tbSeq;
+  let passCount = 0;
+  let capped = 0;
+  for (let p = 0; p < nP; p++) {
+    const pBase = Math.imul(p, TB_MAX_SYMS);
+    const ux = state.tbPreUX[p];
+    const uy = state.tbPreUY[p];
+    for (let q = 0; q < nS; q++) {
+      if (state.tbPreLine[p] === state.tbSufLine[q]) continue;
+      state.tbPairsTried = (state.tbPairsTried + 1) | 0;
+      // geometry: parallel lines read in the same logical direction, close across the axis, length fixes N
+      if (ux * state.tbSufUX[q] + uy * state.tbSufUY[q] < TB_PARALLEL_DOT) continue;
+      const mp = state.tbPreMod[p];
+      const mq = state.tbSufMod[q];
+      if (mp * 1.25 < mq || mq * 1.25 < mp) continue;
+      const mod = (mp + mq) * 0.5;
+      const dx = state.tbSufX[q] - state.tbPreX[p];
+      const dy = state.tbSufY[q] - state.tbPreY[p];
+      const along = (dx * ux + dy * uy) / mod;
+      let across = (dx * uy - dy * ux) / mod;
+      if (across < 0) across = -across;
+      if (across > TB_ACROSS_MAX_MODS) continue;
+      const N = Math.round((along - 13) / 11) | 0;
+      if (N < GAP_MIN_SYMS || N > GAP_MAX_SYMS) continue;
+      let lenErr = along - (11 * N + 13);
+      if (lenErr < 0) lenErr = -lenErr;
+      if (lenErr > TB_LEN_TOL_MODS) continue;
+      let P = state.tbPreLen[p] | 0;
+      if (P > N) P = N;
+      let S = state.tbSufLen[q] | 0;
+      if (S > N - 1) S = N - 1;
+      const sBase = Math.imul(q, TB_MAX_SYMS);
+      let erase = -1;
+      if (P + S >= N) {
+        // overlap (or exact abutment): every position both lines read must agree
+        let agree = 1;
+        for (let pos = N - S; pos < P; pos++) {
+          if (state.tbPreSym[pBase + pos] !== state.tbSufSym[sBase + (N - 1 - pos)]) { agree = 0; break; }
+        }
+        if (agree === 0) {
+          state.tbConflicts = (state.tbConflicts + 1) | 0;
+          state.tbPreBad[p] = 1;
+          state.tbSufBad[q] = 1;
+          continue;
+        }
+        for (let pos = 0; pos < P; pos++) seq[pos] = state.tbPreSym[pBase + pos];
+        for (let pos = P; pos < N; pos++) seq[pos] = state.tbSufSym[sBase + (N - 1 - pos)];
+      } else if (P + S === N - 1) {
+        // exactly one missing symbol at position P: Mod-103 solve, must be a top-3 template of a line that saw it
+        erase = P;
+        for (let pos = 0; pos < P; pos++) seq[pos] = state.tbPreSym[pBase + pos];
+        for (let pos = P + 1; pos < N; pos++) seq[pos] = state.tbSufSym[sBase + (N - 1 - pos)];
+        let sum = seq[0] | 0;
+        for (let pos = 1; pos < N - 1; pos++) if (pos !== erase) sum = (sum + Math.imul(pos, seq[pos])) | 0;
+        let delta = ((seq[N - 1] - sum) % 103) | 0;
+        if (delta < 0) delta = (delta + 103) | 0;
+        const v = Math.imul(delta, INV_MOD_103[erase]) % 103;
+        const n3p = state.tbPreN3[p] | 0;
+        const n3q = state.tbSufN3[q] | 0;
+        if (n3p === 0 && n3q === 0) continue; // nobody saw the missing symbol: never fill it blind
+        if (tbInTop(state.tbPreTop3, Math.imul(p, REPAIR_LIST_K), n3p, v) < 0 &&
+            tbInTop(state.tbSufTop3, Math.imul(q, REPAIR_LIST_K), n3q, v) < 0) continue;
+        seq[erase] = v;
+      } else {
+        continue; // no coverage: never fill unknown symbols
+      }
+      if (verifyCode128Checksum(seq, N) !== 1 || !repairHasTsxCrib(seq)) continue;
+      let alnum = 1;
+      for (let pos = 1; pos < N - 1; pos++) if (!tbIsAlnum(seq[pos])) { alnum = 0; break; }
+      if (alnum === 0) continue;
+      if (passCount >= TB_MAX_PASSES) {
+        // list full: further passes only matter if they disagree with the first kept one (then nothing is accepted)
+        const n0 = state.tbPassN[0] | 0;
+        let same = n0 === N ? 1 : 0;
+        for (let pos = 0; pos < N && same === 1; pos++) if (state.tbPassSym[pos] !== seq[pos]) same = 0;
+        if (same === 0) capped = 1;
+        continue;
+      }
+      const kBase = Math.imul(passCount, TB_MAX_SYMS);
+      for (let pos = 0; pos < N; pos++) state.tbPassSym[kBase + pos] = seq[pos];
+      state.tbPassPre[passCount] = p;
+      state.tbPassSuf[passCount] = q;
+      state.tbPassN[passCount] = N;
+      state.tbPassSeam[passCount] = erase >= 0 ? erase : (N - S) | 0;
+      state.tbPassErase[passCount] = erase;
+      passCount++;
+    }
+  }
+  state.tbPassCount = passCount;
+
+  // drop pairs that use a vetoed bank, then demand exactly one distinct payload among the rest
+  let first = -1;
+  let distinct = 0;
+  for (let k = 0; k < passCount; k++) {
+    if (state.tbPreBad[state.tbPassPre[k]] !== 0 || state.tbSufBad[state.tbPassSuf[k]] !== 0) continue;
+    if (first < 0) { first = k; distinct = 1; continue; }
+    const n = state.tbPassN[k] | 0;
+    let same = n === (state.tbPassN[first] | 0) ? 1 : 0;
+    if (same === 1) {
+      const a = Math.imul(first, TB_MAX_SYMS);
+      const b = Math.imul(k, TB_MAX_SYMS);
+      for (let pos = 0; pos < n; pos++) if (state.tbPassSym[a + pos] !== state.tbPassSym[b + pos]) { same = 0; break; }
+    }
+    if (same === 0) distinct = 2;
+  }
+  if (distinct === 1 && capped === 0) {
+    const n = state.tbPassN[first] | 0;
+    const a = Math.imul(first, TB_MAX_SYMS);
+    for (let pos = 0; pos < n; pos++) { state.symbols[pos] = state.tbPassSym[a + pos]; state.symbolConfsQ10[pos] = 512; }
+    const payloadLen = decodeCode128SymbolsToBytes(state.symbols, n, state.payloadBytes);
+    if (payloadLen <= 0) { state.tbRejected = (state.tbRejected + 1) | 0; return 0; }
+    let out = 0;
+    for (let k = first; k < passCount; k++) {
+      if (state.tbPreBad[state.tbPassPre[k]] !== 0 || state.tbSufBad[state.tbPassSuf[k]] !== 0) continue;
+      state.tbOutPre[out] = state.tbPassPre[k];
+      state.tbOutSuf[out] = state.tbPassSuf[k];
+      state.tbOutSeam[out] = state.tbPassSeam[k];
+      state.tbOutErase[out] = state.tbPassErase[k];
+      out++;
+    }
+    state.tbOutCount = out;
+    state.symbolCount = n;
+    state.payloadLen = payloadLen;
+    state.checksumOk = 1;
+    state.stopFound = 1;
+    state.avgConfidenceQ10 = 512;
+    state.minConfQ10 = 512;
+    state.repaired = 4;
+    state.repairPos0 = state.tbPassSeam[first];
+    state.repairPos1 = state.tbPassErase[first];
+    state.tbAccepted = (state.tbAccepted + 1) | 0;
+    return 1;
+  }
+  if (distinct > 1 || capped === 1) state.tbAmbiguous = (state.tbAmbiguous + 1) | 0;
+  else state.tbRejected = (state.tbRejected + 1) | 0;
   return 0;
 }
 

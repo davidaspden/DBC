@@ -1,6 +1,6 @@
 import { startCamera, stopCamera, setTorch, listVideoDevices, getExposureInfo, setExposure, pickBackCameras, resPresetSize, describeGrant, formatGrantedRes, DEFAULT_RES_PRESET, RES_PRESETS } from '../camera.js?v=10';
-import { isOn, setFlag, describe, toWorkerMask, WORKER_FLAG_BITS, resetToDefaults, applyTransientDefaults, FLAG_DEFS } from '../flags.js?v=22';
-import { mountDebugPanel } from '../ui/debug-panel.js?v=23';
+import { isOn, setFlag, describe, toWorkerMask, WORKER_FLAG_BITS, resetToDefaults, applyTransientDefaults, FLAG_DEFS } from '../flags.js?v=24';
+import { mountDebugPanel } from '../ui/debug-panel.js?v=25';
 import { createRepairView, noteRepairMessage, drawRepairMarker } from '../util/repair-stats.js';
 import { buildDebugPipelineSlot, bindDebugPipeline, renderDebugPipeline } from '../ui/debug-pipeline.js?v=13';
 import { mountTapePanel } from '../ui/tape-panel.js?v=23';

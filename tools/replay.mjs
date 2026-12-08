@@ -22,7 +22,7 @@ import {
   extractMultiDetections,
 } from '../src/worker/scanner.worker.js';
 import { resolveFlags, flagsToWorkerMask } from '../src/flags.js';
-import { FLAG_FLOW_ON, FLAG_GAP_REPAIR } from '../src/worker/flagbits.js';
+import { FLAG_FLOW_ON, FLAG_GAP_REPAIR, FLAG_TWO_BANKS } from '../src/worker/flagbits.js';
 import { rotRateToArrayRates, resolveTapeGyroMap } from '../src/util/rotation-rate-map.js';
 import { expandCompactFrame } from '../src/tape/compact.js';
 
@@ -106,6 +106,10 @@ export function replayTape(parsed, workerFlagsMask = 0, opts = {}) {
   // R3 (`checksumRepair`): decoder counters summed over frames + final reads repaired vs plain + per-payload repair tag
   const repair = { attempted: 0, accepted: 0, ambiguous: 0, rejected: 0, skipped: 0, readsRepaired: 0, readsPlain: 0, readsList: 0, repairedPayloads: {} };
   const gapRep = { attempted: 0, accepted: 0, ambiguous: 0, rejected: 0, skipped: 0, cands: 0, readsGap: 0 };
+  // TB (`twoBanks`): stitch counters + final reads tagged TB
+  const tbRep = { harvested: 0, preBanks: 0, sufBanks: 0, attempted: 0, accepted: 0, ambiguous: 0, rejected: 0, skipped: 0, conflicts: 0, pairs: 0, readsTb: 0 };
+  const TB_KEYS = ['tbHarvested', 'tbPreBanked', 'tbSufBanked', 'tbAttempted', 'tbAccepted', 'tbAmbiguous', 'tbRejected', 'tbSkipped', 'tbConflicts', 'tbPairsTried'];
+  const TB_OUT = ['harvested', 'preBanks', 'sufBanks', 'attempted', 'accepted', 'ambiguous', 'rejected', 'skipped', 'conflicts', 'pairs'];
 
   for (const frame of parsed.frames) {
     const w = frame.meta.width | 0;
@@ -117,6 +121,7 @@ export function replayTape(parsed, workerFlagsMask = 0, opts = {}) {
     if (vertical !== undefined) state.scanline.mode = vertical ? 1 : 0;
     const c128 = state.consensus.c128;
     const rb = [c128.repairAttempted, c128.repairAccepted, c128.repairAmbiguous, c128.repairRejected, c128.repairSkipped];
+    const tbBefore = TB_KEYS.map((k) => c128[k]);
     const gb = [c128.gapAttempted, c128.gapAccepted, c128.gapAmbiguous, c128.gapRejected, c128.gapSkipped, c128.gapCandsTotal];
     const t0 = performance.now();
     processFrameMulti(frame.luma, w, h, state, result, true);
@@ -133,6 +138,7 @@ export function replayTape(parsed, workerFlagsMask = 0, opts = {}) {
     gapRep.rejected += c128.gapRejected - gb[3];
     gapRep.skipped += c128.gapSkipped - gb[4];
     gapRep.cands += c128.gapCandsTotal - gb[5];
+    for (let k = 0; k < TB_KEYS.length; k++) tbRep[TB_OUT[k]] += c128[TB_KEYS[k]] - tbBefore[k];
 
     const dets = extractMultiDetections(state);
     totalReads += dets.length;
@@ -142,6 +148,7 @@ export function replayTape(parsed, workerFlagsMask = 0, opts = {}) {
       repair.readsRepaired++;
       if (d.repaired === 2) repair.readsList++;
       if (d.repaired === 3) gapRep.readsGap++;
+      if (d.repaired === 4) tbRep.readsTb++;
       frameRepairs.push({ payload: d.payload, repaired: d.repaired, pos: [d.repairPos0, d.repairPos1].filter((x) => x >= 0) });
       const rp = repair.repairedPayloads[d.payload] || (repair.repairedPayloads[d.payload] = { repaired: d.repaired, pos: [d.repairPos0, d.repairPos1].filter((x) => x >= 0), frames: 0 });
       rp.frames++;
@@ -215,6 +222,7 @@ export function replayTape(parsed, workerFlagsMask = 0, opts = {}) {
     // R3 additions: decoder repair counters, repaired vs plain final reads, repaired payload tags
     repair,
     gapRepair: gapRep,
+    twoBanks: tbRep,
   };
   if (perFrameRows) out.perFrame = perFrameRows;
   return out;
@@ -228,6 +236,11 @@ export function formatRepairLine(r) {
 /** GR (`gapRepair`): one-line gap-repair summary (decoder counters + final reads tagged GR). */
 export function formatGapRepairLine(g) {
   return `gapRepair: attempted=${g.attempted} accepted=${g.accepted} ambiguous=${g.ambiguous} rejected=${g.rejected} skipped=${g.skipped} candidates=${g.cands} | reads gap-repaired=${g.readsGap}`;
+}
+
+/** TB (`twoBanks`): one-line stitch summary (decoder counters + final reads tagged TB). */
+export function formatTwoBanksLine(t) {
+  return `twoBanks: harvested=${t.harvested} banks=${t.preBanks}/${t.sufBanks} attempted=${t.attempted} accepted=${t.accepted} ambiguous=${t.ambiguous} rejected=${t.rejected} skipped=${t.skipped} conflicts=${t.conflicts} pairs=${t.pairs} | reads stitched=${t.readsTb}`;
 }
 
 /**
@@ -250,7 +263,7 @@ export function formatPerFrameTable(rep) {
       ? `${r.gyro.wPanDps ?? '-'}/${r.gyro.wPitchDps ?? '-'}/${r.gyro.wRollDps ?? '-'}`
       : '-';
     const rmap = new Map((r.repairs || []).map((x) => [x.payload, x.repaired]));
-    const payloads = r.payloads.length ? r.payloads.map((p) => (rmap.has(p) ? `${p}[${rmap.get(p) === 3 ? 'GR' : `R${rmap.get(p)}`}]` : p)).join(',') : '-';
+    const payloads = r.payloads.length ? r.payloads.map((p) => (rmap.has(p) ? `${p}[${rmap.get(p) === 3 ? 'GR' : rmap.get(p) === 4 ? 'TB' : `R${rmap.get(p)}`}]` : p)).join(',') : '-';
     if (hasFlow) {
       const fdx = Number.isFinite(r.flowDx) ? r.flowDx.toFixed(2).padStart(7) : '-'.padStart(7);
       const fdy = Number.isFinite(r.flowDy) ? r.flowDy.toFixed(2).padStart(7) : '-'.padStart(7);
@@ -408,8 +421,9 @@ if (typeof process !== 'undefined' && process.argv[1] && process.argv[1].endsWit
     );
     console.log(formatRepairLine(rep.repair));
     if (((mask | 0) & FLAG_GAP_REPAIR) !== 0) console.log(formatGapRepairLine(rep.gapRepair));
+    if (((mask | 0) & FLAG_TWO_BANKS) !== 0) console.log(formatTwoBanksLine(rep.twoBanks));
     for (const [p, r] of Object.entries(rep.repair.repairedPayloads)) {
-      console.log(`  repaired ${p}: ${r.repaired === 3 ? 'GR' : `R${r.repaired}`} symbol(s) ${r.pos.join(',') || '-'} in ${r.frames} frame(s)`);
+      console.log(`  repaired ${p}: ${r.repaired === 3 ? 'GR' : r.repaired === 4 ? 'TB' : `R${r.repaired}`} symbol(s) ${r.pos.join(',') || '-'} in ${r.frames} frame(s)`);
     }
     if (perFrame) {
       console.log(formatPerFrameTable(rep));

@@ -51,7 +51,7 @@ import {
   slotEffectiveRepairTag,
   slotLocked,
 } from './consensus.js';
-import { MAX_CODE128_PAYLOAD, MAX_CODE128_SYMBOLS, REPAIR_MAX_PER_FRAME, GAP_MAX_PER_FRAME } from './decoders/code128.js';
+import { MAX_CODE128_PAYLOAD, MAX_CODE128_SYMBOLS, REPAIR_MAX_PER_FRAME, GAP_MAX_PER_FRAME, TB_MAX_PER_FRAME, TB_MAX_HARVEST_PER_FRAME } from './decoders/code128.js';
 import { createFlowState, resetFlowState, computeOpticalFlow, selectTensorFlowTiles } from './flow.js';
 
 export const MAX_DETECTIONS = MAX_ROI_CLUSTERS;
@@ -449,6 +449,8 @@ export function processFrame(luma, width, height, state, result, measureStages =
   const activeFlags = state.flags | 0;
   state.consensus.c128.repairBudget = REPAIR_MAX_PER_FRAME;
   state.consensus.c128.gapBudget = GAP_MAX_PER_FRAME; // GR (`gapRepair`)
+  state.consensus.c128.tbBudget = TB_MAX_PER_FRAME; // TB (`twoBanks`)
+  state.consensus.c128.tbHarvestBudget = TB_MAX_HARVEST_PER_FRAME;
   const roiRankOn = (activeFlags & FLAG_ROI_RANK) !== 0;
   const t0 = measureStages ? performance.now() : 0;
   state.scanline.flags = activeFlags;
@@ -891,6 +893,8 @@ export function processFrameMulti(luma, width, height, state, result, measureSta
   const activeFlags = state.flags | 0;
   state.consensus.c128.repairBudget = REPAIR_MAX_PER_FRAME;
   state.consensus.c128.gapBudget = GAP_MAX_PER_FRAME; // GR (`gapRepair`)
+  state.consensus.c128.tbBudget = TB_MAX_PER_FRAME; // TB (`twoBanks`)
+  state.consensus.c128.tbHarvestBudget = TB_MAX_HARVEST_PER_FRAME;
   const roiRankOn = (activeFlags & FLAG_ROI_RANK) !== 0;
   const t0 = measureStages ? performance.now() : 0;
   state.detCount = 0;
@@ -1195,6 +1199,16 @@ export function readGapRepairStats(state) {
 }
 
 /**
+ * TB (`twoBanks`): cumulative counters `[harvested, prefixBanks, suffixBanks, attempted, accepted, ambiguous, rejected,
+ * skipped, conflicts, pairsTried]` (diagnostics / offline tools only, never in the decode path).
+ */
+export function readTwoBanksStats(state) {
+  const c = state.consensus.c128;
+  return [c.tbHarvested, c.tbPreBanked, c.tbSufBanked, c.tbAttempted, c.tbAccepted, c.tbAmbiguous, c.tbRejected,
+    c.tbSkipped, c.tbConflicts, c.tbPairsTried];
+}
+
+/**
  * Extracts all validated detections from `state` after `processFrameMulti()`.
  */
 export function extractMultiDetections(state) {
@@ -1234,7 +1248,7 @@ export function extractMultiDetections(state) {
       thetaDeg,
       roiConfidence: state.detConfidence[d],
       consensusCount: state.detAgreeCount[d],
-      // R3 (`checksumRepair`): 0 plain, 1 single-erasure, 2 list decode, 3 gap repair (`gapRepair`) (+ changed symbol indices, -1 none)
+      // R3 (`checksumRepair`): 0 plain, 1 single-erasure, 2 list decode, 3 gap repair (`gapRepair`), 4 two-banks stitch (`twoBanks`) (+ changed symbol indices, -1 none)
       repaired: state.detRepaired[d],
       repairPos0: state.detRepairPos0[d],
       repairPos1: state.detRepairPos1[d],
