@@ -216,9 +216,30 @@ export function createCode128State() {
     tbOutSuf: new Uint8Array(TB_MAX_PASSES),
     tbOutSeam: new Int8Array(TB_MAX_PASSES),
     tbOutErase: new Int8Array(TB_MAX_PASSES),
+    // TB lazy banking: failed run sets are only copied here; the half-decode runs when the detection ends with no read
+    tbDefCount: 0,       // sets copied (incl. the current scanline's, not yet committed)
+    tbDefCommitted: 0,   // sets of scanlines that read nothing (the only ones a flush looks at)
+    tbDefPool: 0,        // pool runs used / used by committed sets
+    tbDefPoolCommitted: 0,
+    tbDefLine: new Int8Array(TB_DEFER_MAX_SETS),
+    tbDefOff: new Int32Array(TB_DEFER_MAX_SETS),
+    tbDefRc: new Int16Array(TB_DEFER_MAX_SETS),
+    tbDefOrigin: new Int32Array(TB_DEFER_MAX_SETS),
+    tbWin: new Int32Array(26),
+    tbDefRuns: new Int32Array(TB_DEFER_POOL_RUNS),
+    tbDefBar: new Uint8Array(TB_DEFER_POOL_RUNS),
+    tbLineSx: new Float64Array(TB_MAX_BANKS), tbLineSy: new Float64Array(TB_MAX_BANKS),
+    tbLineStX: new Float64Array(TB_MAX_BANKS), tbLineStY: new Float64Array(TB_MAX_BANKS),
     tbBudget: TB_MAX_PER_FRAME,
     tbHarvestBudget: TB_MAX_HARVEST_PER_FRAME,
-    tbHarvested: 0,      // scanline run sets scanned for trusted prefix / suffix
+    tbScanBudget: TB_MAX_SCAN_PER_FRAME,
+    tbScanCapped: 0,     // deferred sets left unexamined because the per-frame pre-check budget was spent
+    tbDeferred: 0,       // failed run sets copied for a possible later half-decode (cheap)
+    tbDeferDropped: 0,   // ... that did not fit the per-detection set / pool caps
+    tbDiscarded: 0,      // deferred sets never decoded because the detection read (or the stitch did not run)
+    tbPrechecked: 0,     // deferred sets scanned for a Start B + tsX / Stop anchor at flush time
+    tbNoAnchor: 0,       // ... that had neither (no half-decode, no bank)
+    tbHarvested: 0,      // run sets half-decoded for a trusted prefix / suffix (<= TB_MAX_HARVEST_PER_FRAME per frame)
     tbPreBanked: 0,      // prefix banks stored (Start B + tsX crib + trusted symbols)
     tbSufBanked: 0,      // suffix banks stored (Stop + trusted symbols incl. check)
     tbAttempted: 0,      // a detection with >= 1 prefix and >= 1 suffix bank on different lines reached pairing
@@ -972,11 +993,14 @@ export const TB_MAX_SYMS = 16;
 export const TB_MAX_BANKS = 16;               // >= MAX_SCANLINES (15)
 export const TB_MAX_PASSES = 16;              // passing pairings kept per stitch attempt (later ones must match the first)
 export const TB_MAX_PER_FRAME = 6;            // stitch attempts (detections paired) per frame
-export const TB_MAX_HARVEST_PER_FRAME = 192;  // failed scanline run sets scanned for banks per frame (cost cap)
+export const TB_MAX_HARVEST_PER_FRAME = 96;   // run sets half-decoded for banks per frame (cost cap; measured max 67 on the tapes)
+export const TB_MAX_SCAN_PER_FRAME = 512;     // deferred run sets pre-checked per frame (cost cap; measured max 421 on the tapes)
 export const TB_MIN_PREFIX = 4;               // Start B + 't' 's' 'X'
 export const TB_MIN_SUFFIX = 2;               // check + >= 1 data symbol
 export const TB_LEN_TOL_MODS = 4.5;           // Start..Stop distance must sit within 4.5 modules of 11N + 13 (unique N)
 export const TB_ACROSS_MAX_MODS = 48;         // the two lines' anchors may sit at most ~bar height apart across the axis
+export const TB_DEFER_MAX_SETS = 96;          // failed run sets kept (copied) per detection until the detection is known to have no read
+export const TB_DEFER_POOL_RUNS = 16384;       // pooled run storage shared by those sets (a set that does not fit is dropped)
 const TB_PARALLEL_DOT = 0.97;                 // logical directions within ~14 deg
 const TB_STOP_ERR_Q8 = 560;                   // standalone Stop (no Start on the line vouches for its scale): tighter than GR
 const TB_PRE_GAP_MIN_MOD_Q8 = 820;            // quiet zone before Start B: >= ~3.2 modules (same as GR's 74/256 of 11)
@@ -1024,13 +1048,13 @@ function tbRankGroup(state, R, off) {
  * prefix / suffix of this scanline in state.tbLPre* / tbLSuf* with its anchor (logical Start leading edge / Stop
  * trailing edge) as a physical sample position (Q8) and the logical direction (+1 / -1).
  */
-function tbHarvestLogical(state, rc, pass, originQ8, totalQ8) {
+function tbHarvestLogical(state, rc, pass, originQ8, totalQ8, anchorMask) {
   const R = state.gapRunsQ8;
   const bar = state.gapBar;
   const fSym = state.gapFSym;
   // (1) trusted prefix: Start B (quiet zone before it) then symbols while each keeps the width and matches well
   let cum = 0;
-  for (let i = 0; i + Math.imul(6, TB_MIN_PREFIX) <= rc; i++) {
+  for (let i = 0; (anchorMask & 1) !== 0 && i + Math.imul(6, TB_MIN_PREFIX) <= rc; i++) {
     if (i > 0 && bar[i] === 1) {
       const startSum = (R[i] + R[i + 1] + R[i + 2] + R[i + 3] + R[i + 4] + R[i + 5]) | 0;
       if (startSum >= (11 << 8) && R[i - 1] >= ((Math.imul(startSum, 74) >> 8) | 0) &&
@@ -1076,7 +1100,7 @@ function tbHarvestLogical(state, rc, pass, originQ8, totalQ8) {
   // (2) trusted suffix: Stop (trailing quiet zone after it) then symbols backward (check first)
   const bSym = state.gapBSym;
   cum = 0;
-  for (let s = 0; s + 7 < rc; s++) {
+  for (let s = 0; (anchorMask & 2) !== 0 && s + 7 < rc; s++) {
     if (s >= Math.imul(6, TB_MIN_SUFFIX) && bar[s] === 1) {
       const ss = (R[s] + R[s + 1] + R[s + 2] + R[s + 3] + R[s + 4] + R[s + 5] + R[s + 6]) | 0;
       if (ss >= (13 << 8) && R[s + 7] >= ((Math.imul(ss, 70) >> 8) | 0) && gapStopErr(R, s, ss) <= TB_STOP_ERR_Q8) {
@@ -1121,54 +1145,247 @@ function tbHarvestLogical(state, rc, pass, originQ8, totalQ8) {
   }
 }
 
-/** TB: forget the current scanline's best prefix / suffix (call at the start of every scanline). */
-export function twoBanksLineReset(state) {
-  state.tbLPreLen = 0;
-  state.tbLPreErr = 0x7fffffff;
-  state.tbLSufLen = 0;
-  state.tbLSufErr = 0x7fffffff;
+/** Error of one specific template `code` against the 6 runs at `off` (exactly gapScoreGroup's metric for that code). */
+function tbCodeErr(R, off, code) {
+  const c0 = R[off] | 0, c1 = R[off + 1] | 0, c2 = R[off + 2] | 0, c3 = R[off + 3] | 0, c4 = R[off + 4] | 0, c5 = R[off + 5] | 0;
+  const s = (c0 + c1 + c2 + c3 + c4 + c5) | 0;
+  if (s <= 0) return 999999;
+  const h = s >> 1;
+  const n0 = ((Math.imul(c0, 2816) + h) / s) | 0, n1 = ((Math.imul(c1, 2816) + h) / s) | 0;
+  const n2 = ((Math.imul(c2, 2816) + h) / s) | 0, n3 = ((Math.imul(c3, 2816) + h) / s) | 0;
+  const n4 = ((Math.imul(c4, 2816) + h) / s) | 0, n5 = ((Math.imul(c5, 2816) + h) / s) | 0;
+  const p = Math.imul(code, 6);
+  const ep = code << 2;
+  const eQ8 = CODE128_E_SUMS_Q8;
+  const patQ8 = CODE128_PATTERNS_Q8;
+  let d = ((n0 + n1) - eQ8[ep]) | 0; let err = d < 0 ? -d : d;
+  d = ((n1 + n2) - eQ8[ep + 1]) | 0; err = (err + (d < 0 ? -d : d)) | 0;
+  d = ((n2 + n3) - eQ8[ep + 2]) | 0; err = (err + (d < 0 ? -d : d)) | 0;
+  d = ((n3 + n4) - eQ8[ep + 3]) | 0; err = (err + (d < 0 ? -d : d)) | 0;
+  let ind = 0;
+  d = (n0 - patQ8[p]) | 0; ind = (ind + (d < 0 ? -d : d)) | 0;
+  d = (n1 - patQ8[p + 1]) | 0; ind = (ind + (d < 0 ? -d : d)) | 0;
+  d = (n2 - patQ8[p + 2]) | 0; ind = (ind + (d < 0 ? -d : d)) | 0;
+  d = (n3 - patQ8[p + 3]) | 0; ind = (ind + (d < 0 ? -d : d)) | 0;
+  d = (n4 - patQ8[p + 4]) | 0; ind = (ind + (d < 0 ? -d : d)) | 0;
+  d = (n5 - patQ8[p + 5]) | 0; ind = (ind + (d < 0 ? -d : d)) | 0;
+  return (err + ((Math.imul(ind, 115) >> 8) | 0)) | 0;
 }
 
-/** TB: empty the per-detection banks (call at the start of every consensus run). */
+/**
+ * Cheap pre-check on one deferred set read in place (no copy): `rev` = 0 reads it Start-first, 1 reversed. Bit 0 = a
+ * Start B whose quiet zone, shape and the three following symbols' templates ('t' 's' 'X') all fit; bit 1 = a Stop
+ * whose quiet zone and shape fit and whose first backward symbol keeps the width. Every test is a necessary condition
+ * of the trusted prefix / suffix that tbHarvestLogical keeps (same gates, same thresholds), so a pass without the
+ * matching bit can never bank anything and no rescue is lost. Rolling window sums, no 103-code template search and no
+ * symbol chain; the few candidates that survive the integer gates are copied into a 26-run window for the exact tests.
+ */
+function tbAnchors(state, off, rc, rev) {
+  const W = state.tbDefRuns;
+  const Bf = state.tbDefBar;
+  const win = state.tbWin;
+  const base = rev === 0 ? off : (off + rc - 1) | 0;
+  const st = rev === 0 ? 1 : -1;
+  let mask = 0;
+  // Start B: logical runs i..i+5 with a bar at i, a wide quiet run before it, 4 more symbols' worth of runs after
+  const iMax = (rc - Math.imul(6, TB_MIN_PREFIX)) | 0;
+  if (iMax >= 1) {
+    let sum = (W[base] + W[base + st] + W[base + 2 * st] + W[base + 3 * st] + W[base + 4 * st] + W[base + 5 * st]) | 0;
+    for (let i = 1; i <= iMax; i++) {
+      const pi = (base + Math.imul(st, i)) | 0;
+      sum = (sum - W[pi - st] + W[pi + 5 * st]) | 0;
+      if (Bf[pi] !== 1 || sum < (11 << 8) || W[pi - st] < ((Math.imul(sum, 74) >> 8) | 0)) continue;
+      // shape gate (integer, no division): gapStartErrB <= 560 forces every normalised run within 630 (of 2816 per Start
+      // B) of its 2-1-1-2-1-4 template, so the wide run must be >= 390/2816 of the sum and the others <= (template+630)
+      const r0 = W[pi], r1 = W[pi + st], r2 = W[pi + 2 * st], r3 = W[pi + 3 * st], r4 = W[pi + 4 * st], r5 = W[pi + 5 * st];
+      if (r5 * 2816 < sum * 390 || r0 * 2816 > sum * 1144 || r3 * 2816 > sum * 1144 ||
+          r1 * 2816 > sum * 888 || r2 * 2816 > sum * 888 || r4 * 2816 > sum * 888) continue;
+      for (let q = 0; q < 24; q++) win[q] = W[pi + Math.imul(st, q)];
+      if (gapStartErrB(win, 0, sum) <= GAP_START_ERR_Q8 &&
+          tbCodeErr(win, 6, 84) <= GAP_TRUST_ERR_Q8 && tbCodeErr(win, 12, 83) <= GAP_TRUST_ERR_Q8 &&
+          tbCodeErr(win, 18, 56) <= GAP_TRUST_ERR_Q8) {
+        mask |= 1;
+        break;
+      }
+    }
+  }
+  // Stop: logical runs s..s+6 with a bar at s, a wide quiet run after it and room for 2 symbols before it
+  const sMin = (Math.imul(6, TB_MIN_SUFFIX) + 1) | 0;
+  if (rc - 8 >= sMin) {
+    const p0 = (base + Math.imul(st, sMin)) | 0;
+    let sum = (W[p0] + W[p0 + st] + W[p0 + 2 * st] + W[p0 + 3 * st] + W[p0 + 4 * st] + W[p0 + 5 * st] + W[p0 + 6 * st]) | 0;
+    let cs = 0; // the 6 runs just before s (the first backward symbol), rolling
+    for (let q = 1; q <= 6; q++) cs = (cs + W[p0 - Math.imul(st, q)]) | 0;
+    for (let s = sMin; s + 7 < rc; s++) {
+      const ps = (base + Math.imul(st, s)) | 0;
+      if (s > sMin) {
+        sum = (sum - W[ps - st] + W[ps + 6 * st]) | 0;
+        cs = (cs - W[ps - 7 * st] + W[ps - st]) | 0;
+      }
+      if (Bf[ps] !== 1 || sum < (13 << 8) || W[ps + 7 * st] < ((Math.imul(sum, 70) >> 8) | 0)) continue;
+      const bcw = ((Math.imul(sum, 11) + 6) / 13) | 0;
+      if (cs < ((Math.imul(bcw, 205) >> 8) | 0) || cs > ((Math.imul(bcw, 320) >> 8) | 0)) continue;
+      // shape gate (integer, no division): gapStopErr <= 560 keeps every normalised run within 630 (of 3328 per Stop) of
+      // its 2-3-3-1-1-1-2 template: the three 1-module runs stay <= 888 and the two 3-module runs stay >= 137
+      if (W[ps + 3 * st] * 3328 > sum * 888 || W[ps + 4 * st] * 3328 > sum * 888 || W[ps + 5 * st] * 3328 > sum * 888 ||
+          W[ps + st] * 3328 < sum * 137 || W[ps + 2 * st] * 3328 < sum * 137) continue;
+      for (let q = 0; q < 7; q++) win[q] = W[ps + Math.imul(st, q)];
+      if (gapStopErr(win, 0, sum) <= TB_STOP_ERR_Q8) { mask |= 2; break; }
+    }
+  }
+  return mask;
+}
+
+/** Copies the deferred set at `off` (rc runs) into the logical run scratch, Start-first (`pass` 0) or reversed (1). */
+function tbLoadLogical(state, off, rc, pass) {
+  const R = state.gapRunsQ8;
+  const bar = state.gapBar;
+  const W = state.tbDefRuns;
+  const B = state.tbDefBar;
+  if (pass === 0) {
+    for (let k = 0; k < rc; k++) { R[k] = W[off + k]; bar[k] = B[off + k]; }
+  } else {
+    for (let k = 0; k < rc; k++) { R[k] = W[off + rc - 1 - k]; bar[k] = B[off + rc - 1 - k]; }
+  }
+}
+
+/** TB: forget this scanline's uncommitted deferred sets (call at the start of every scanline). */
+export function twoBanksLineReset(state) {
+  state.tbDiscarded = (state.tbDiscarded + state.tbDefCount - state.tbDefCommitted) | 0;
+  state.tbDefCount = state.tbDefCommitted;
+  state.tbDefPool = state.tbDefPoolCommitted;
+}
+
+/** TB: empty the per-detection banks and the deferred sets (call at the start of every consensus run). */
 export function twoBanksResetBanks(state) {
+  state.tbDiscarded = (state.tbDiscarded + state.tbDefCount) | 0;
+  state.tbDefCount = 0;
+  state.tbDefCommitted = 0;
+  state.tbDefPool = 0;
+  state.tbDefPoolCommitted = 0;
   state.tbPreCount = 0;
   state.tbSufCount = 0;
   state.tbOutCount = 0;
 }
 
 /**
- * TB (`twoBanks`): scans one failed run set (physical order, `originQ8` = sample position of run 0) for a trusted
- * prefix and suffix in both orientations, keeping the best of this scanline. Budget-capped per frame.
- * @returns {number} 1 scanned, 0 skipped
+ * TB (`twoBanks`, lazy banking): remembers one failed run set (physical order, `originQ8` = sample position of run 0)
+ * by copying it into the pre-allocated pool. Nothing is decoded here (a plain copy of ~100 runs); the half-decode
+ * only runs if the detection ends with no read (see twoBanksStitch).
+ * @returns {number} 1 kept, 0 skipped (run count out of range, or the set / pool caps are full)
  */
 export function twoBanksHarvestRuns(runWidthsQ8, runIsBar, runCount, state, originQ8) {
   const rc = runCount | 0;
   if (rc < Math.imul(6, TB_MIN_SUFFIX) + 9 || rc > GAP_MAX_RUNS) return 0; // shortest bank: quiet + 2 symbols + Stop + quiet
-  if (state.tbHarvestBudget <= 0) return 0;
-  state.tbHarvestBudget = (state.tbHarvestBudget - 1) | 0;
-  state.tbHarvested = (state.tbHarvested + 1) | 0;
-  const R = state.gapRunsQ8;
-  const bar = state.gapBar;
-  let total = 0;
-  for (let k = 0; k < rc; k++) total = (total + runWidthsQ8[k]) | 0;
-  for (let pass = 0; pass < 2; pass++) {
-    if (pass === 0) {
-      for (let k = 0; k < rc; k++) { R[k] = runWidthsQ8[k]; bar[k] = runIsBar[k]; }
-    } else {
-      for (let k = 0; k < rc; k++) { R[k] = runWidthsQ8[rc - 1 - k]; bar[k] = runIsBar[rc - 1 - k]; }
-    }
-    tbHarvestLogical(state, rc, pass, originQ8 | 0, total);
+  const n = state.tbDefCount | 0;
+  const off = state.tbDefPool | 0;
+  if (n >= TB_DEFER_MAX_SETS || off + rc > TB_DEFER_POOL_RUNS) {
+    state.tbDeferDropped = (state.tbDeferDropped + 1) | 0;
+    return 0;
   }
+  const W = state.tbDefRuns;
+  const B = state.tbDefBar;
+  for (let k = 0; k < rc; k++) { W[off + k] = runWidthsQ8[k]; B[off + k] = runIsBar[k]; }
+  state.tbDefOff[n] = off;
+  state.tbDefRc[n] = rc;
+  state.tbDefOrigin[n] = originQ8 | 0;
+  state.tbDefLine[n] = -1;
+  state.tbDefCount = (n + 1) | 0;
+  state.tbDefPool = (off + rc) | 0;
+  state.tbDeferred = (state.tbDeferred + 1) | 0;
   return 1;
 }
 
+/** Commits the deferred sets of the current scanline once its geometry sits in tbLine*[lineIdx]; 0 = dropped (no usable step). */
+function tbCommitLine(state, lineIdx) {
+  const stx = state.tbLineStX[lineIdx];
+  const sty = state.tbLineStY[lineIdx];
+  if (!(stx * stx + sty * sty > 0) || lineIdx < 0 || lineIdx >= TB_MAX_BANKS) {
+    twoBanksLineReset(state);
+    return;
+  }
+  for (let e = state.tbDefCommitted | 0; e < state.tbDefCount; e++) state.tbDefLine[e] = lineIdx;
+  state.tbDefCommitted = state.tbDefCount;
+  state.tbDefPoolCommitted = state.tbDefPool;
+}
+
 /**
- * TB: moves the current scanline's best prefix / suffix into the detection banks with full-frame geometry
- * (scanline start (sx0, sy0) and per-sample step (stepX, stepY)). Call once per scanline that produced no read.
+ * TB: commits this scanline's deferred sets (it read nothing) with full-frame geometry (scanline start (sx0, sy0) and
+ * per-sample step (stepX, stepY)). Call once per scanline that produced no read; scanlines that read never call it
+ * and their sets are dropped by the next twoBanksLineReset.
  */
 export function twoBanksStoreLine(state, lineIdx, sx0, sy0, stepX, stepY) {
+  if (lineIdx < 0 || lineIdx >= TB_MAX_BANKS) { twoBanksLineReset(state); return; }
+  state.tbLineSx[lineIdx] = sx0;
+  state.tbLineSy[lineIdx] = sy0;
+  state.tbLineStX[lineIdx] = stepX;
+  state.tbLineStY[lineIdx] = stepY;
+  tbCommitLine(state, lineIdx);
+}
+
+/** Same as twoBanksStoreLine with the geometry as Q16 integers (what the scanline plan holds): no boxed numbers per call. */
+export function twoBanksStoreLineQ16(state, lineIdx, sxQ16, syQ16, stepXQ16, stepYQ16) {
+  if (lineIdx < 0 || lineIdx >= TB_MAX_BANKS) { twoBanksLineReset(state); return; }
+  state.tbLineSx[lineIdx] = sxQ16 / 65536.0;
+  state.tbLineSy[lineIdx] = syQ16 / 65536.0;
+  state.tbLineStX[lineIdx] = stepXQ16 / 65536.0;
+  state.tbLineStY[lineIdx] = stepYQ16 / 65536.0;
+  tbCommitLine(state, lineIdx);
+}
+
+/** TB: half-decodes one committed deferred set (pre-check first) into the best-of-scanline prefix / suffix. */
+function tbScanSet(state, e, force) {
+  const off = state.tbDefOff[e] | 0;
+  const rc = state.tbDefRc[e] | 0;
+  if (state.tbScanBudget <= 0) { state.tbScanCapped = (state.tbScanCapped + 1) | 0; return; }
+  state.tbScanBudget = (state.tbScanBudget - 1) | 0;
+  state.tbPrechecked = (state.tbPrechecked + 1) | 0;
+  const m0 = force === 1 ? 3 : tbAnchors(state, off, rc, 0);
+  const m1 = force === 1 ? 3 : tbAnchors(state, off, rc, 1);
+  if ((m0 | m1) === 0) { state.tbNoAnchor = (state.tbNoAnchor + 1) | 0; return; }
+  if (state.tbHarvestBudget <= 0) return;
+  state.tbHarvestBudget = (state.tbHarvestBudget - 1) | 0;
+  state.tbHarvested = (state.tbHarvested + 1) | 0;
+  let total = 0;
+  const W = state.tbDefRuns;
+  for (let k = 0; k < rc; k++) total = (total + W[off + k]) | 0;
+  const origin = state.tbDefOrigin[e] | 0;
+  if (m0 !== 0) { tbLoadLogical(state, off, rc, 0); tbHarvestLogical(state, rc, 0, origin, total, m0); }
+  if (m1 !== 0) { tbLoadLogical(state, off, rc, 1); tbHarvestLogical(state, rc, 1, origin, total, m1); }
+}
+
+/** TB: the detection ended with no read: half-decode and bank every committed deferred set, scanline by scanline. */
+function tbFlush(state, force) {
+  const n = state.tbDefCommitted | 0;
+  let cur = -1;
+  for (let e = 0; e < n; e++) {
+    const line = state.tbDefLine[e] | 0;
+    if (line !== cur) {
+      if (cur >= 0) tbBankLine(state, cur, state.tbLineSx[cur], state.tbLineSy[cur], state.tbLineStX[cur], state.tbLineStY[cur]);
+      state.tbLPreLen = 0; state.tbLPreErr = 0x7fffffff;
+      state.tbLSufLen = 0; state.tbLSufErr = 0x7fffffff;
+      cur = line;
+    }
+    tbScanSet(state, e, force);
+  }
+  if (cur >= 0) tbBankLine(state, cur, state.tbLineSx[cur], state.tbLineSy[cur], state.tbLineStX[cur], state.tbLineStY[cur]);
+  state.tbDefCount = 0;
+  state.tbDefCommitted = 0;
+  state.tbDefPool = 0;
+  state.tbDefPoolCommitted = 0;
+}
+
+/**
+ * TB: forces the deferred half-decode now (twoBanksStitch does this itself; tests and tools use it to inspect banks).
+ * `force` = 1 skips the pre-check (decodes every set, the pre-lazy behaviour) so tests can prove the pre-check is lossless.
+ */
+export function twoBanksFlush(state, force) {
+  if (state.tbDefCommitted > 0) tbFlush(state, force === 1 ? 1 : 0);
+}
+
+/** TB: moves the scanline's best prefix / suffix into the detection banks with full-frame geometry. */
+function tbBankLine(state, lineIdx, sx0, sy0, stepX, stepY) {
   const stepLen = Math.sqrt(stepX * stepX + stepY * stepY);
-  if (!(stepLen > 0)) return;
   const nx = stepX / stepLen;
   const ny = stepY / stepLen;
   if (state.tbLPreLen >= TB_MIN_PREFIX && state.tbPreCount < TB_MAX_BANKS) {
@@ -1226,6 +1443,7 @@ function tbInTop(arr, off, n, v) {
  */
 export function twoBanksStitch(state) {
   state.tbOutCount = 0;
+  if (state.tbDefCommitted > 0) tbFlush(state, 0); // lazy banking: half-decode the failed lines only now
   const nP = state.tbPreCount | 0;
   const nS = state.tbSufCount | 0;
   if (nP === 0 || nS === 0) return 0;

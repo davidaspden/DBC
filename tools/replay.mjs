@@ -107,9 +107,9 @@ export function replayTape(parsed, workerFlagsMask = 0, opts = {}) {
   const repair = { attempted: 0, accepted: 0, ambiguous: 0, rejected: 0, skipped: 0, readsRepaired: 0, readsPlain: 0, readsList: 0, repairedPayloads: {} };
   const gapRep = { attempted: 0, accepted: 0, ambiguous: 0, rejected: 0, skipped: 0, cands: 0, readsGap: 0 };
   // TB (`twoBanks`): stitch counters + final reads tagged TB
-  const tbRep = { harvested: 0, preBanks: 0, sufBanks: 0, attempted: 0, accepted: 0, ambiguous: 0, rejected: 0, skipped: 0, conflicts: 0, pairs: 0, readsTb: 0 };
-  const TB_KEYS = ['tbHarvested', 'tbPreBanked', 'tbSufBanked', 'tbAttempted', 'tbAccepted', 'tbAmbiguous', 'tbRejected', 'tbSkipped', 'tbConflicts', 'tbPairsTried'];
-  const TB_OUT = ['harvested', 'preBanks', 'sufBanks', 'attempted', 'accepted', 'ambiguous', 'rejected', 'skipped', 'conflicts', 'pairs'];
+  const tbRep = { harvested: 0, preBanks: 0, sufBanks: 0, attempted: 0, accepted: 0, ambiguous: 0, rejected: 0, skipped: 0, conflicts: 0, pairs: 0, deferred: 0, deferDropped: 0, discarded: 0, prechecked: 0, noAnchor: 0, scanCapped: 0, readsTb: 0 };
+  const TB_KEYS = ['tbHarvested', 'tbPreBanked', 'tbSufBanked', 'tbAttempted', 'tbAccepted', 'tbAmbiguous', 'tbRejected', 'tbSkipped', 'tbConflicts', 'tbPairsTried', 'tbDeferred', 'tbDeferDropped', 'tbDiscarded', 'tbPrechecked', 'tbNoAnchor', 'tbScanCapped'];
+  const TB_OUT = ['harvested', 'preBanks', 'sufBanks', 'attempted', 'accepted', 'ambiguous', 'rejected', 'skipped', 'conflicts', 'pairs', 'deferred', 'deferDropped', 'discarded', 'prechecked', 'noAnchor', 'scanCapped'];
 
   for (const frame of parsed.frames) {
     const w = frame.meta.width | 0;
@@ -240,7 +240,7 @@ export function formatGapRepairLine(g) {
 
 /** TB (`twoBanks`): one-line stitch summary (decoder counters + final reads tagged TB). */
 export function formatTwoBanksLine(t) {
-  return `twoBanks: harvested=${t.harvested} banks=${t.preBanks}/${t.sufBanks} attempted=${t.attempted} accepted=${t.accepted} ambiguous=${t.ambiguous} rejected=${t.rejected} skipped=${t.skipped} conflicts=${t.conflicts} pairs=${t.pairs} | reads stitched=${t.readsTb}`;
+  return `twoBanks: deferred=${t.deferred} discarded=${t.discarded} prechecked=${t.prechecked} noAnchor=${t.noAnchor} harvested=${t.harvested} banks=${t.preBanks}/${t.sufBanks} attempted=${t.attempted} accepted=${t.accepted} ambiguous=${t.ambiguous} rejected=${t.rejected} skipped=${t.skipped} conflicts=${t.conflicts} pairs=${t.pairs} | reads stitched=${t.readsTb}`;
 }
 
 /**

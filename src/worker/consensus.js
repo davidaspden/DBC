@@ -65,7 +65,7 @@ import {
   twoBanksLineReset,
   twoBanksResetBanks,
   twoBanksHarvestRuns,
-  twoBanksStoreLine,
+  twoBanksStoreLineQ16,
   twoBanksStitch,
 } from './decoders/code128.js';
 
@@ -916,8 +916,8 @@ export function runScanlineConsensus(luma, width, height, hasRoi, scanState, cSt
 
     // TB (`twoBanks`): a scanline that read nothing banks its trusted prefix / suffix for cross-line stitching
     if (tbOn && status < 2) {
-      twoBanksStoreLine(c128, i, scanState.lineStartXQ16[i] / 65536.0, scanState.lineStartYQ16[i] / 65536.0,
-        scanState.lineStepXQ16[i] / 65536.0, scanState.lineStepYQ16[i] / 65536.0);
+      twoBanksStoreLineQ16(c128, i, scanState.lineStartXQ16[i], scanState.lineStartYQ16[i],
+        scanState.lineStepXQ16[i], scanState.lineStepYQ16[i]);
     }
 
     if (status === 2) {
@@ -1314,8 +1314,8 @@ export function runScanlineConsensusMulti(luma, width, height, hasRoi, scanState
 
     // TB (`twoBanks`): a scanline that read nothing banks its trusted prefix / suffix for cross-line stitching
     if (tbOn && lineHits === 0) {
-      twoBanksStoreLine(c128, i, scanState.lineStartXQ16[i] / 65536.0, scanState.lineStartYQ16[i] / 65536.0,
-        scanState.lineStepXQ16[i] / 65536.0, scanState.lineStepYQ16[i] / 65536.0);
+      twoBanksStoreLineQ16(c128, i, scanState.lineStartXQ16[i], scanState.lineStartYQ16[i],
+        scanState.lineStepXQ16[i], scanState.lineStepYQ16[i]);
     }
 
     // Fast early exit for normal single-barcode clusters once a payload reaches >= 2 votes

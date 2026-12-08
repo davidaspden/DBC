@@ -51,7 +51,7 @@ import {
   slotEffectiveRepairTag,
   slotLocked,
 } from './consensus.js';
-import { MAX_CODE128_PAYLOAD, MAX_CODE128_SYMBOLS, REPAIR_MAX_PER_FRAME, GAP_MAX_PER_FRAME, TB_MAX_PER_FRAME, TB_MAX_HARVEST_PER_FRAME } from './decoders/code128.js';
+import { MAX_CODE128_PAYLOAD, MAX_CODE128_SYMBOLS, REPAIR_MAX_PER_FRAME, GAP_MAX_PER_FRAME, TB_MAX_PER_FRAME, TB_MAX_HARVEST_PER_FRAME, TB_MAX_SCAN_PER_FRAME } from './decoders/code128.js';
 import { createFlowState, resetFlowState, computeOpticalFlow, selectTensorFlowTiles } from './flow.js';
 
 export const MAX_DETECTIONS = MAX_ROI_CLUSTERS;
@@ -451,6 +451,7 @@ export function processFrame(luma, width, height, state, result, measureStages =
   state.consensus.c128.gapBudget = GAP_MAX_PER_FRAME; // GR (`gapRepair`)
   state.consensus.c128.tbBudget = TB_MAX_PER_FRAME; // TB (`twoBanks`)
   state.consensus.c128.tbHarvestBudget = TB_MAX_HARVEST_PER_FRAME;
+  state.consensus.c128.tbScanBudget = TB_MAX_SCAN_PER_FRAME;
   const roiRankOn = (activeFlags & FLAG_ROI_RANK) !== 0;
   const t0 = measureStages ? performance.now() : 0;
   state.scanline.flags = activeFlags;
@@ -895,6 +896,7 @@ export function processFrameMulti(luma, width, height, state, result, measureSta
   state.consensus.c128.gapBudget = GAP_MAX_PER_FRAME; // GR (`gapRepair`)
   state.consensus.c128.tbBudget = TB_MAX_PER_FRAME; // TB (`twoBanks`)
   state.consensus.c128.tbHarvestBudget = TB_MAX_HARVEST_PER_FRAME;
+  state.consensus.c128.tbScanBudget = TB_MAX_SCAN_PER_FRAME;
   const roiRankOn = (activeFlags & FLAG_ROI_RANK) !== 0;
   const t0 = measureStages ? performance.now() : 0;
   state.detCount = 0;
@@ -1200,12 +1202,12 @@ export function readGapRepairStats(state) {
 
 /**
  * TB (`twoBanks`): cumulative counters `[harvested, prefixBanks, suffixBanks, attempted, accepted, ambiguous, rejected,
- * skipped, conflicts, pairsTried]` (diagnostics / offline tools only, never in the decode path).
+ * skipped, conflicts, pairsTried, deferred, deferDropped, discarded, prechecked, noAnchor, scanCapped]` (diagnostics / offline tools only, never in the decode path).
  */
 export function readTwoBanksStats(state) {
   const c = state.consensus.c128;
   return [c.tbHarvested, c.tbPreBanked, c.tbSufBanked, c.tbAttempted, c.tbAccepted, c.tbAmbiguous, c.tbRejected,
-    c.tbSkipped, c.tbConflicts, c.tbPairsTried];
+    c.tbSkipped, c.tbConflicts, c.tbPairsTried, c.tbDeferred, c.tbDeferDropped, c.tbDiscarded, c.tbPrechecked, c.tbNoAnchor, c.tbScanCapped];
 }
 
 /**
