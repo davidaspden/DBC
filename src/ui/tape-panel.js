@@ -16,6 +16,7 @@ import { collectRoiBoxes } from '../tape/compact.js';
 import { buildPlainTapeSidecar } from '../tape/sidecar.js';
 import { collectRepairTags, accumulateRepairTags } from '../util/repair-stats.js';
 import { mountTapeHelp } from './tape-help.js';
+import { rememberFold } from './fold-memory.js?v=1';
 
 export const TAPE_QUICK_HOWTO = [
   'Tap ● REC, sweep the wall slowly for about a second, tap ■ Stop.',
@@ -177,7 +178,12 @@ export function createTapeSession({ page = 'index', caps = TAPE_CAPS, onUpdate =
 
 const STYLE_ID = 'dbc-tape-panel-style';
 const CSS = `
-.dbc-tp-howto{font-size:12px;line-height:1.45;color:#e2e8f0;background:rgba(15,23,42,.86);border:1px solid rgba(148,163,184,.3);border-radius:8px;padding:6px 8px;margin-bottom:6px}
+.dbc-tp-howto{font-size:12px;line-height:1.45;color:#e2e8f0;background:rgba(15,23,42,.86);border:1px solid rgba(148,163,184,.3);border-radius:8px;padding:4px 8px;margin-bottom:6px}
+.dbc-tp-howto>summary{cursor:pointer;user-select:none;font-weight:700;color:#fca5a5}
+.dbc-tp-howto>summary .q{display:inline-block;width:16px;height:16px;line-height:16px;text-align:center;border-radius:50%;background:#334155;color:#e2e8f0;font-size:11px;margin-left:4px}
+.dbc-tp-howto>summary .st{color:#94a3b8;font-weight:600}
+.dbc-tp-howto .body{margin-top:4px}
+.dbc-tp-status{font-size:12px;line-height:1.35;margin:2px 0 4px;color:#fbbf24}
 .dbc-tp-howto b{color:#fca5a5}
 .dbc-tp-howto a{color:#7dd3fc}
 .dbc-tp-row{display:flex;align-items:center;gap:10px;margin-top:4px;flex-wrap:wrap}
@@ -221,16 +227,32 @@ function downloadBlob(doc, blob, filename) {
   doc.body.appendChild(a);
   a.click();
   a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 2000);
+  // keep the blob URL alive: a 45 MB blob can take longer than 2 s to be picked up by the download manager
+  const t = setTimeout(() => URL.revokeObjectURL(url), 120000);
+  if (t && typeof t.unref === 'function') t.unref(); // Node test runners must not wait 2 min
 }
 
 /**
- * Tries the Web Share API with the native file names first, then (Android Chrome only shares
- * known file types) as `.dbct.txt` / `.json.txt` text files. Returns 'shared' | 'shared-txt' |
- * 'cancelled' | 'unsupported'.
+ * Chrome's Web Share limit: all files together must stay under 50 MiB (more is rejected with
+ * NotAllowedError "Permission denied" before the share sheet even opens). Full tapes cap at 128 MB and
+ * compact ones at 192 MB, so big tapes can only go out via Download.
  */
-export async function shareTapeFiles(nav, { bytes, json, stem }) {
+export const SHARE_MAX_BYTES = 50 * 1024 * 1024;
+
+/**
+ * Shares the `.dbct` + `.json` pair in ONE `navigator.share({ files: [dbct, json] })` call: native
+ * file names first, then (Android Chrome only shares known file types) as `.dbct.txt` / `.json.txt`.
+ * Call it straight from the tap handler (no `await` before it) so the click's user activation is
+ * still alive; it is `async` but runs synchronously up to the first `nav.share`.
+ *
+ * Returns 'shared' | 'shared-txt' | 'cancelled' | 'too-large' | 'failed' | 'unsupported'. When given,
+ * `out.error` receives the last DOMException name ('failed') so the sheet can say what went wrong
+ * instead of silently falling through to a download.
+ */
+export async function shareTapeFiles(nav, { bytes, json, stem }, out = null) {
   if (!nav || typeof nav.share !== 'function' || typeof File === 'undefined') return 'unsupported';
+  const total = (bytes ? bytes.byteLength : 0) + (typeof json === 'string' ? json.length : 0);
+  if (total > SHARE_MAX_BYTES) return 'too-large';
   const attempts = [
     [new File([bytes], `${stem}.dbct`, { type: 'application/octet-stream' }), new File([json], `${stem}.json`, { type: 'application/json' })],
     [new File([bytes], `${stem}.dbct.txt`, { type: 'text/plain' }), new File([json], `${stem}.json.txt`, { type: 'text/plain' })],
@@ -243,9 +265,10 @@ export async function shareTapeFiles(nav, { bytes, json, stem }) {
       return i === 0 ? 'shared' : 'shared-txt';
     } catch (err) {
       if (err && err.name === 'AbortError') return 'cancelled';
+      if (out) out.error = (err && err.name) || 'error';
     }
   }
-  return 'unsupported';
+  return out && out.error ? 'failed' : 'unsupported';
 }
 
 /**
@@ -289,20 +312,28 @@ export function mountTapePanel(root, opts = {}) {
     (doc.head || doc.body || root).appendChild(style);
   }
 
-  const howto = el(doc, 'div', 'dbc-tp-howto');
+  // The how-to is a closed fold (a small "?" chip); the Compact choice lives inside it and is echoed in the summary.
+  const howto = el(doc, 'details', 'dbc-tp-howto');
+  howto.id = 'dbc-tp-howto';
   howto.setAttribute('data-page', page);
-  const title = el(doc, 'b', '', 'Floor tape: ');
-  howto.appendChild(title);
+  const sum = el(doc, 'summary');
+  sum.appendChild(el(doc, 'span', '', 'Floor tape'));
+  sum.appendChild(el(doc, 'span', 'q', '?'));
+  const sumState = el(doc, 'span', 'st', '');
+  sum.appendChild(sumState);
+  howto.appendChild(sum);
+  const hbody = el(doc, 'div', 'body');
   for (let i = 0; i < TAPE_QUICK_HOWTO.length; i++) {
-    howto.appendChild(el(doc, 'div', '', `${i + 1}. ${TAPE_QUICK_HOWTO[i]}`));
+    hbody.appendChild(el(doc, 'div', '', `${i + 1}. ${TAPE_QUICK_HOWTO[i]}`));
   }
   const row = el(doc, 'div', 'dbc-tp-row');
+  const showState = () => { sumState.textContent = enabled ? ` · ${compactWanted ? 'compact' : 'full'}` : ' · off'; };
   if (enabled) {
     const lab = el(doc, 'label');
     const cb = el(doc, 'input');
     cb.type = 'checkbox';
     cb.checked = compactWanted;
-    cb.addEventListener('change', () => { compactWanted = cb.checked === true; });
+    cb.addEventListener('change', () => { compactWanted = cb.checked === true; showState(); });
     lab.appendChild(cb);
     lab.appendChild(el(doc, 'span', '', 'Compact (about 3x smaller: RoI crops + 4x context)'));
     row.appendChild(lab);
@@ -312,8 +343,11 @@ export function mountTapePanel(root, opts = {}) {
     row.appendChild(a);
     row.appendChild(el(doc, 'span', '', '(adds ?tape=1 and shows ● REC)'));
   }
-  howto.appendChild(row);
+  showState();
+  hbody.appendChild(row);
+  howto.appendChild(hbody);
   root.appendChild(howto);
+  rememberFold(howto, { storage: opts.storage });
   mountTapeHelp(root, { document: doc, page });
 
   if (enabled) {
@@ -397,8 +431,18 @@ export function mountTapePanel(root, opts = {}) {
     sheet.appendChild(btns);
     doc.body.appendChild(sheet);
 
-    const build = async () => {
-      await session.whenIdle();
+    // Pack the bytes as soon as the sheet opens so Share / Download run synchronously inside the tap
+    // (navigator.share needs the click's user activation, which an `await` on a 45 MB export can outlive).
+    const p0 = pending;
+    const status = el(doc, 'div', 'dbc-tp-status');
+    sheet.insertBefore ? sheet.insertBefore(status, btns) : sheet.appendChild(status);
+    const setBusy = (busy) => { bShare.disabled = busy; bDl.disabled = busy; };
+    setBusy(true);
+    p0.ready = session.whenIdle().then(() => {
+      if (!p0.bytes) p0.bytes = session.exportBytes();
+      setBusy(false);
+    });
+    const buildNow = () => {
       const extras = typeof opts.getSidecarExtras === 'function' ? (opts.getSidecarExtras() || {}) : {};
       const sidecar = buildPlainTapeSidecar({
         payloads: session.payloads,
@@ -409,32 +453,36 @@ export function mountTapePanel(root, opts = {}) {
         distanceIn: inDist.value,
         orientation: extras.orientation || 'ladder',
         notes: inNotes.value,
-        tapeFilename: `${pending.stem}.dbct`,
+        tapeFilename: `${p0.stem}.dbct`,
       });
       sidecar.tapeStats = {
-        compact: pending.stats.compact, frames: pending.stats.frameCount, offeredFrames: pending.stats.offeredFrames,
-        skippedFrames: pending.stats.skippedFrames, bytes: pending.stats.storedBytes, durationMs: pending.stats.durationMs,
-        capReason: pending.stats.capReason || null,
+        compact: p0.stats.compact, frames: p0.stats.frameCount, offeredFrames: p0.stats.offeredFrames,
+        skippedFrames: p0.stats.skippedFrames, bytes: p0.stats.storedBytes, durationMs: p0.stats.durationMs,
+        capReason: p0.stats.capReason || null,
       };
-      if (!pending.bytes) pending.bytes = session.exportBytes();
-      return { bytes: pending.bytes, json: `${JSON.stringify(sidecar, null, 2)}\n`, stem: pending.stem };
+      return { bytes: p0.bytes, json: `${JSON.stringify(sidecar, null, 2)}\n`, stem: p0.stem };
     };
+    // fast path (bytes packed): run `fn` right now, inside the tap; slow path: wait, then run
+    const withFiles = (fn) => (p0.bytes ? fn(buildNow()) : p0.ready.then(() => fn(buildNow())));
     const download = (f) => {
       downloadBlob(doc, new Blob([f.bytes], { type: 'application/octet-stream' }), `${f.stem}.dbct`);
       setTimeout(() => downloadBlob(doc, new Blob([f.json], { type: 'application/json' }), `${f.stem}.json`), 400);
       toast(`Downloaded ${f.stem}.dbct + .json`);
     };
-    bShare.addEventListener('click', async () => {
-      const f = await build();
-      const r = await shareTapeFiles(nav, f);
-      if (r === 'shared') { toast(`Shared ${f.stem}`); close(); }
-      else if (r === 'shared-txt') { toast(`Shared as ${f.stem}.dbct.txt — replay.mjs reads it as-is`); close(); }
-      else if (r === 'unsupported') { download(f); close(); }
-    });
-    bDl.addEventListener('click', async () => { download(await build()); close(); });
+    bShare.addEventListener('click', () => withFiles(async (f) => {
+      const out = {};
+      const r = await shareTapeFiles(nav, f, out);
+      if (r === 'shared') { toast(`Shared ${f.stem}`); status.textContent = 'Shared. Check the .dbct arrived, then tap Done (or Download as a backup).'; bDiscard.textContent = 'Done'; }
+      else if (r === 'shared-txt') { toast(`Shared as ${f.stem}.dbct.txt — replay.mjs reads it as-is`); status.textContent = 'Shared as .dbct.txt + .json.txt (replay.mjs reads it as-is). Tap Done when it has arrived.'; bDiscard.textContent = 'Done'; }
+      else if (r === 'too-large') { status.textContent = `Tape is ${(f.bytes.byteLength / 1048576).toFixed(0)} MB; Chrome's Share limit is 50 MB. Tap Download instead.`; }
+      else if (r === 'failed') { status.textContent = `Share failed (${out.error}). Tap Download instead; the tape is still here.`; }
+      else if (r === 'unsupported') { download(f); status.textContent = 'No Share here, so both files were downloaded.'; close(); }
+      // 'cancelled': stay on the sheet so the tape is not lost
+    }));
+    bDl.addEventListener('click', () => withFiles((f) => { download(f); close(); }));
     bDiscard.addEventListener('click', () => {
-      if (typeof confirm === 'function' && !confirm('Discard this tape?')) return;
-      toast('Tape discarded');
+      if (bDiscard.textContent !== 'Done' && typeof confirm === 'function' && !confirm('Discard this tape?')) return;
+      toast(bDiscard.textContent === 'Done' ? 'Tape cleared' : 'Tape discarded');
       close();
     });
   }

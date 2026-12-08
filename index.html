@@ -46,11 +46,11 @@
       top: env(safe-area-inset-top, 0px);
       left: 0;
       right: 0;
-      padding: 10px 12px;
+      padding: 6px 10px 8px;
       display: flex;
       flex-direction: column;
-      gap: 6px;
-      background: linear-gradient(180deg, rgba(9, 13, 20, 0.90) 0%, rgba(9, 13, 20, 0.50) 80%, transparent 100%);
+      gap: 4px;
+      background: linear-gradient(180deg, rgba(9, 13, 20, 0.80) 0%, rgba(9, 13, 20, 0.40) 75%, transparent 100%);
       pointer-events: none;
     }
     .status-row {
@@ -89,13 +89,10 @@
       border: 1px solid rgba(56, 189, 248, 0.35);
       background: rgba(15, 23, 42, 0.72);
     }
-    /* U5: Keep navigation links reachable inside a compact collapsible pill when overlay is Min */
-    #nav-links { display: inline-flex; align-items: center; gap: 6px; }
-    #nav-menu-toggle { display: none; pointer-events: auto; }
-    body[data-overlay="min"] .status-row { display: flex !important; }
-    body[data-overlay="min"] #nav-links { display: none; }
-    body[data-overlay="min"] #nav-links.open { display: inline-flex; }
-    body[data-overlay="min"] #nav-menu-toggle { display: inline-flex; }
+    /* Nav links live behind a small Menu pill (always), so the top HUD stays one line */
+    #nav-links { display: none; flex-wrap: wrap; gap: 6px; }
+    #nav-links.open { display: flex; }
+    #nav-menu-toggle { display: inline-flex; pointer-events: auto; min-height: 0; flex: 0 0 auto; }
     #status-dot {
       flex: 0 0 auto;
       width: 9px;
@@ -110,14 +107,14 @@
 
     .metrics-grid {
       display: grid;
-      grid-template-columns: repeat(5, minmax(0, 1fr));
+      grid-template-columns: repeat(4, minmax(0, 1fr));
       gap: 4px;
     }
     .metric {
       background: rgba(15, 23, 42, 0.76);
       border: 1px solid rgba(148, 163, 184, 0.22);
       border-radius: 6px;
-      padding: 4px 6px;
+      padding: 3px 6px;
     }
     .metric-label {
       font-size: 9px;
@@ -137,17 +134,42 @@
     .metric-val.accent { color: #38bdf8; }
     .metric-val.good { color: #4ade80; }
 
+    /* Stats fold: one live line (t_total · agree · θ); tap for the full tiles */
+    .stats-fold { pointer-events: auto; align-self: flex-start; max-width: 100%; }
+    .stats-fold > summary {
+      list-style: none;
+      cursor: pointer;
+      user-select: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      max-width: 100%;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+      white-space: nowrap;
+      color: #cbd5e1;
+      background: rgba(15, 23, 42, 0.76);
+      border: 1px solid rgba(148, 163, 184, 0.28);
+    }
+    .stats-fold > summary::-webkit-details-marker { display: none; }
+    .stats-fold > summary::after { content: '\25BE'; color: #64748b; }
+    .stats-fold[open] > summary::after { content: '\25B4'; }
+    .stats-fold .sum-k { color: #94a3b8; font-weight: 600; }
+    .stats-body { display: flex; flex-direction: column; gap: 4px; margin-top: 4px; width: min(100%, 420px); }
+
     /* Bottom Payload, History & Controls */
     .hud-bottom {
       position: absolute;
       bottom: env(safe-area-inset-bottom, 0px);
       left: 0;
       right: 0;
-      padding: 10px 12px 12px;
+      padding: 8px 10px 8px;
       display: flex;
       flex-direction: column;
-      gap: 8px;
-      background: linear-gradient(0deg, rgba(9, 13, 20, 0.95) 0%, rgba(9, 13, 20, 0.68) 78%, transparent 100%);
+      gap: 5px;
+      background: linear-gradient(0deg, rgba(9, 13, 20, 0.88) 0%, rgba(9, 13, 20, 0.55) 80%, transparent 100%);
     }
 
     /* Decode History Panel */
@@ -163,13 +185,14 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      padding: 6px 10px;
+      padding: 3px 8px;
       border-bottom: 1px solid rgba(148, 163, 184, 0.16);
       font-size: 11px;
       font-weight: 700;
       color: #cbd5e1;
       gap: 8px;
     }
+    #history-title { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .history-actions {
       display: flex;
       gap: 6px;
@@ -185,15 +208,17 @@
       list-style: none;
       margin: 0;
       padding: 4px 6px;
-      max-height: 132px;
+      max-height: 84px;
       overflow-y: auto;
       display: flex;
       flex-direction: column;
       gap: 4px;
     }
-    #history-panel.collapsed #history-list {
+    #history-panel.collapsed #history-list,
+    #history-list:has(> .history-empty:only-child) {
       display: none;
     }
+    #history-panel:has(#history-list > .history-empty:only-child) .history-header { border-bottom: none; }
     #history-panel.collapsed .history-header {
       border-bottom: none;
     }
@@ -245,7 +270,7 @@
       background: rgba(15, 23, 42, 0.86);
       border: 1px solid rgba(148, 163, 184, 0.28);
       border-radius: 10px;
-      padding: 9px 12px;
+      padding: 5px 10px;
       transition: border-color 140ms ease, background-color 140ms ease;
     }
     #payload-card.locked {
@@ -260,16 +285,19 @@
       100% { box-shadow: 0 0 0 14px rgba(34, 197, 94, 0); }
     }
     #payload-value {
-      font-size: 19px;
+      font-size: 17px;
       font-weight: 800;
       letter-spacing: 0.04em;
       color: #f8fafc;
       word-break: break-all;
     }
     #payload-meta {
-      margin-top: 2px;
-      font-size: 11px;
+      margin-top: 1px;
+      font-size: 10px;
       color: #94a3b8;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
     #payload-hex {
       margin-top: 3px;
@@ -303,9 +331,9 @@
         top: auto;
         left: 8px;
         right: 8px;
-        bottom: 210px;
+        bottom: 150px;
         width: auto;
-        max-height: min(52dvh, calc(100dvh - 280px));
+        max-height: min(52dvh, calc(100dvh - 230px));
       }
     }
     #debug-drawer[hidden] {
@@ -364,7 +392,7 @@
     }
     button {
       flex: 1 1 auto;
-      min-height: 38px;
+      min-height: 36px;
       padding: 0 10px;
       border-radius: 8px;
       border: 1px solid rgba(148, 163, 184, 0.35);
@@ -389,6 +417,41 @@
       opacity: 0.4;
       cursor: not-allowed;
     }
+    /* Tools fold: the rarely used buttons; closed it is one small button in the control row */
+    .tools-fold { flex: 0 0 auto; }
+    .tools-fold[open] { flex: 1 1 100%; order: 9; }
+    .tools-fold > summary {
+      list-style: none;
+      cursor: pointer;
+      user-select: none;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 36px;
+      padding: 0 12px;
+      border-radius: 8px;
+      border: 1px solid rgba(148, 163, 184, 0.35);
+      background: rgba(30, 41, 59, 0.92);
+      font-size: 11px;
+      font-weight: 700;
+    }
+    .tools-fold > summary::-webkit-details-marker { display: none; }
+    .tools-fold > summary::after { content: '\25B8'; margin-left: 6px; color: #64748b; }
+    .tools-fold[open] > summary::after { content: '\25BE'; }
+    .tools-body {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 6px;
+      padding: 6px;
+      border-radius: 8px;
+      background: rgba(9, 13, 20, 0.82);
+      border: 1px solid rgba(148, 163, 184, 0.22);
+      max-height: 40dvh;
+      overflow-y: auto;
+    }
+    .tools-body .tools-row { display: flex; flex-wrap: wrap; gap: 6px; width: 100%; }
+    #rec-slot { display: contents; }
     #zoom-bar {
       display: flex;
       align-items: center;
@@ -432,73 +495,74 @@
         </div>
         <div class="status-right">
           <button id="nav-menu-toggle" class="diag-link" type="button" onclick="document.getElementById('nav-links').classList.toggle('open')">Menu</button>
-          <span id="nav-links">
-            <a class="diag-link" href="./array.html">Array Scan</a>
-            <a class="diag-link" href="./sim.html">3D Sim</a>
-            <a class="diag-link" href="./ar.html?sim=arWall">AR Wall</a>
-            <a class="diag-link" href="./diag.html">Device check</a>
-            <a class="diag-link" href="./motion.html">Motion Lab</a>
-          </span>
           <span id="hud-fps">0 fps</span>
         </div>
       </div>
-
-      <div class="metrics-grid">
-        <div class="metric">
-          <span class="metric-label">t_capture</span>
-          <span id="hud-t-capture" class="metric-val">--</span>
-        </div>
-        <div class="metric">
-          <span class="metric-label">t_roi</span>
-          <span id="hud-t-roi" class="metric-val accent">--</span>
-        </div>
-        <div class="metric">
-          <span class="metric-label">t_decode</span>
-          <span id="hud-t-decode" class="metric-val accent">--</span>
-        </div>
-        <div class="metric">
-          <span class="metric-label">t_total</span>
-          <span id="hud-t-total" class="metric-val good">--</span>
-        </div>
-        <div class="metric">
-          <span class="metric-label">θ / Agree</span>
-          <span class="metric-val"><span id="hud-theta">--</span> · <span id="hud-agree">0x</span></span>
-        </div>
+      <div id="nav-links">
+        <a class="diag-link" href="./array.html">Array Scan</a>
+        <a class="diag-link" href="./sim.html">3D Sim</a>
+        <a class="diag-link" href="./ar.html?sim=arWall">AR Wall</a>
+        <a class="diag-link" href="./diag.html">Device check</a>
+        <a class="diag-link" href="./motion.html">Motion Lab</a>
       </div>
 
-      <div class="metrics-grid" style="grid-template-columns: repeat(3, minmax(0, 1fr));">
-        <div class="metric">
-          <span class="metric-label">Resolution</span>
-          <span id="hud-res" class="metric-val">—</span>
-        </div>
-        <div class="metric">
-          <span class="metric-label">Focus Mode</span>
-          <span id="hud-focus" class="metric-val">--</span>
-        </div>
-        <div class="metric">
-          <span class="metric-label">Capture Path</span>
-          <span id="hud-path" class="metric-val">--</span>
-        </div>
-      </div>
+      <details id="stats-fold" class="stats-fold" data-remember>
+        <summary aria-label="Live stats, tap for all">
+          <span><span class="sum-k">t_total</span> <span id="hud-t-total">--</span></span>
+          <span><span class="sum-k">agree</span> <span id="hud-agree">0x</span></span>
+          <span><span class="sum-k">θ</span> <span id="hud-theta">--</span></span>
+        </summary>
+        <div class="stats-body">
+          <div class="metrics-grid">
+            <div class="metric">
+              <span class="metric-label">t_capture</span>
+              <span id="hud-t-capture" class="metric-val">--</span>
+            </div>
+            <div class="metric">
+              <span class="metric-label">t_roi</span>
+              <span id="hud-t-roi" class="metric-val accent">--</span>
+            </div>
+            <div class="metric">
+              <span class="metric-label">t_decode</span>
+              <span id="hud-t-decode" class="metric-val accent">--</span>
+            </div>
+            <div class="metric">
+              <span class="metric-label">Resolution</span>
+              <span id="hud-res" class="metric-val">—</span>
+            </div>
+          </div>
 
-      <div id="hud-stats-row" class="metrics-grid" style="grid-template-columns: repeat(4, minmax(0, 1fr));" hidden>
-        <div class="metric">
-          <span class="metric-label">p95 / Lock</span>
-          <span class="metric-val"><span id="hud-p95">--</span> · <span id="hud-lock">--</span></span>
+          <div class="metrics-grid" style="grid-template-columns: repeat(2, minmax(0, 1fr));">
+            <div class="metric">
+              <span class="metric-label">Focus Mode</span>
+              <span id="hud-focus" class="metric-val">--</span>
+            </div>
+            <div class="metric">
+              <span class="metric-label">Capture Path</span>
+              <span id="hud-path" class="metric-val">--</span>
+            </div>
+          </div>
+
+          <div id="hud-stats-row" class="metrics-grid" style="grid-template-columns: repeat(4, minmax(0, 1fr));" hidden>
+            <div class="metric">
+              <span class="metric-label">p95 / Lock</span>
+              <span class="metric-val"><span id="hud-p95">--</span> · <span id="hud-lock">--</span></span>
+            </div>
+            <div class="metric">
+              <span class="metric-label">PPM / Speed</span>
+              <span class="metric-val"><span id="hud-ppm">--</span> · <span id="hud-speed">--</span></span>
+            </div>
+            <div class="metric">
+              <span class="metric-label">Zoom / Exp</span>
+              <span class="metric-val"><span id="hud-zoom">n/a</span> · <span id="hud-exp">auto</span></span>
+            </div>
+            <div class="metric">
+              <span class="metric-label">Lens</span>
+              <span id="hud-lens" class="metric-val">--</span>
+            </div>
+          </div>
         </div>
-        <div class="metric">
-          <span class="metric-label">PPM / Speed</span>
-          <span class="metric-val"><span id="hud-ppm">--</span> · <span id="hud-speed">--</span></span>
-        </div>
-        <div class="metric">
-          <span class="metric-label">Zoom / Exp</span>
-          <span class="metric-val"><span id="hud-zoom">n/a</span> · <span id="hud-exp">auto</span></span>
-        </div>
-        <div class="metric">
-          <span class="metric-label">Lens</span>
-          <span id="hud-lens" class="metric-val">--</span>
-        </div>
-      </div>
+      </details>
     </section>
 
     <section class="hud-bottom">
@@ -532,23 +596,31 @@
       <div class="controls">
         <button id="btn-start" class="primary" type="button">Start Camera</button>
         <button id="btn-res" class="active" type="button">1080p</button>
-        <button id="btn-switch-cam" type="button" hidden>Switch Cam</button>
-        <button id="btn-vertical" type="button" hidden>Vertical</button>
         <button id="btn-shutter" type="button" hidden>Fast 1/500s</button>
-        <button id="btn-focus-close" type="button" hidden>Focus 20cm</button>
-        <button id="btn-pause" type="button" hidden>Hold Pause</button>
-        <button id="btn-lens-probe" type="button" hidden>Probe Lens</button>
         <button id="btn-sound" class="active" type="button">Sound ON</button>
-        <button id="btn-debug" type="button">Debug View</button>
-        <button id="btn-inventbar" type="button">Random InventBar</button>
-        <button id="btn-uboat" type="button">U-Boat 4×4 / 2×2</button>
-        <button id="btn-synth" type="button">Next Synthetic</button>
-        <button id="btn-file" type="button">Open Image</button>
         <button id="btn-torch" type="button" disabled>Torch</button>
-        <button id="btn-capture" type="button" disabled>Capture .pgm</button>
-        <input id="file-input" type="file" accept="image/*" hidden>
+        <span id="rec-slot"></span>
+        <details id="tools-fold" class="tools-fold" data-remember data-close-on-action>
+          <summary>Tools</summary>
+          <div class="tools-body">
+            <div class="tools-row">
+              <button id="btn-debug" type="button">Debug View</button>
+              <button id="btn-switch-cam" type="button" hidden>Switch Cam</button>
+              <button id="btn-vertical" type="button" hidden>Vertical</button>
+              <button id="btn-focus-close" type="button" hidden>Focus 20cm</button>
+              <button id="btn-pause" type="button" hidden>Hold Pause</button>
+              <button id="btn-lens-probe" type="button" hidden>Probe Lens</button>
+              <button id="btn-capture" type="button" disabled>Capture .pgm</button>
+              <button id="btn-inventbar" type="button">Random InventBar</button>
+              <button id="btn-uboat" type="button">U-Boat 4×4 / 2×2</button>
+              <button id="btn-synth" type="button">Next Synthetic</button>
+              <button id="btn-file" type="button">Open Image</button>
+              <input id="file-input" type="file" accept="image/*" hidden>
+            </div>
+            <div id="tape-help-root"></div>
+          </div>
+        </details>
       </div>
-      <div id="tape-help-root"></div>
     </section>
 
     <aside id="debug-drawer" aria-label="Debug View" hidden>
@@ -583,6 +655,6 @@
     </aside>
   </main>
 
-  <script type="module" src="./src/main.js?v=21"></script>
+  <script type="module" src="./src/main.js?v=23"></script>
 </body>
 </html>

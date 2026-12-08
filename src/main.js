@@ -36,7 +36,8 @@ import { describeSimFlags, setSimFlag } from './sim/simflags.js';
 import { mountDebugPanel } from './ui/debug-panel.js?v=21';
 import { createRepairView, noteRepairMessage, drawRepairMarker } from './util/repair-stats.js';
 import { bindDebugPipeline, ensureDebugPipelineStyles, renderDebugPipeline } from './ui/debug-pipeline.js?v=13';
-import { mountTapePanel } from './ui/tape-panel.js?v=21';
+import { mountTapePanel } from './ui/tape-panel.js?v=22';
+import { initFolds } from './ui/fold-memory.js?v=1';
 import { formatExposureLabel } from './capture/exposure.js';
 import { computeEvenCropRect, offsetDetectionByCrop, computeTallGuideCropRect, createFollowCropController } from './capture/crop.js';
 import { runLensProbe } from './capture/lensprobe.js';
@@ -2279,10 +2280,12 @@ mountIndexDebugPanel();
 app.tape = mountTapePanel(document.getElementById('tape-help-root'), {
   document,
   page: 'index',
+  fabHost: document.getElementById('rec-slot'), // REC sits in the control row (not floating over the camera)
   enabled: app.tapeRecordEnabled,
   compactDefault: isOn('tapeCompact'),
   getMeta: () => ({ workerFlags: toWorkerMask(), userAgent: navigator.userAgent }),
   getSidecarExtras: () => ({ repairStats: app.repairView, orientation: 'ladder' }),
   onToast: (m) => setStatus(app.state, m),
 });
+initFolds(document); // remembered Stats / Tools folds (localStorage['dbc.folds'])
 setStatus('IDLE', 'Ready — Start Camera, Random InventBar (Space), or Open Image');
