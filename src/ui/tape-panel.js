@@ -16,6 +16,11 @@ import { collectRoiBoxes } from '../tape/compact.js';
 import { buildPlainTapeSidecar } from '../tape/sidecar.js';
 import { collectRepairTags, accumulateRepairTags } from '../util/repair-stats.js';
 import { mountTapeHelp } from './tape-help.js';
+import { rememberFold } from './fold-memory.js?v=1';
+import {
+  SWEEP_MS, SWEEP_CAPTURE_PRESET, sweepStem, applySweepConfig, restoreFlags, snapshotFlags, createSweepCounter,
+  cameraSnapshot, buildSweepBlock, formatSweepResult,
+} from './sweep-test.js?v=1';
 
 export const TAPE_QUICK_HOWTO = [
   'Tap ● REC, sweep the wall slowly for about a second, tap ■ Stop.',
@@ -65,6 +70,7 @@ export function createTapeSession({ page = 'index', caps = TAPE_CAPS, onUpdate =
   let lastUpdate = 0;
   const payloads = new Set();
   const repairs = new Map();
+  let reads = 0; // decoded labels summed over the recorded frames (a label seen in 5 frames is 5 reads)
   const pendingPushes = new Set(); // in-flight gzip pushes, awaited before export
 
   function start({ compact: wantCompact = false, meta = {} } = {}) {
@@ -77,6 +83,7 @@ export function createTapeSession({ page = 'index', caps = TAPE_CAPS, onUpdate =
     rec.start();
     payloads.clear();
     repairs.clear();
+    reads = 0;
     inFlight = 0;
     startedAt = now();
     recording = true;
@@ -111,6 +118,7 @@ export function createTapeSession({ page = 'index', caps = TAPE_CAPS, onUpdate =
     const dets = Array.isArray(msg.detections) ? msg.detections : [];
     const det = dets.length > 0 ? dets.map((d) => d.payload).filter(Boolean) : (msg.payload ? [msg.payload] : []);
     for (let i = 0; i < det.length; i++) payloads.add(det[i]);
+    reads += det.length;
     const repairRows = collectRepairTags(dets);
     accumulateRepairTags(repairs, repairRows);
     const live = {
@@ -168,16 +176,22 @@ export function createTapeSession({ page = 'index', caps = TAPE_CAPS, onUpdate =
     wantsRois: () => recording && compact,
     payloads,
     repairs,
+    readCount: () => reads,
     exportBytes: () => (rec ? rec.exportBytes() : null),
     /** Resolves once every frame offered before now is stored (call before exportBytes). */
     whenIdle: () => Promise.all([...pendingPushes]).then(() => undefined),
-    discard: () => { rec = null; recording = false; payloads.clear(); repairs.clear(); },
+    discard: () => { rec = null; recording = false; payloads.clear(); repairs.clear(); reads = 0; },
   };
 }
 
 const STYLE_ID = 'dbc-tape-panel-style';
 const CSS = `
-.dbc-tp-howto{font-size:12px;line-height:1.45;color:#e2e8f0;background:rgba(15,23,42,.86);border:1px solid rgba(148,163,184,.3);border-radius:8px;padding:6px 8px;margin-bottom:6px}
+.dbc-tp-howto{font-size:12px;line-height:1.45;color:#e2e8f0;background:rgba(15,23,42,.86);border:1px solid rgba(148,163,184,.3);border-radius:8px;padding:4px 8px;margin-bottom:6px}
+.dbc-tp-howto>summary{cursor:pointer;user-select:none;font-weight:700;color:#fca5a5}
+.dbc-tp-howto>summary .q{display:inline-block;width:16px;height:16px;line-height:16px;text-align:center;border-radius:50%;background:#334155;color:#e2e8f0;font-size:11px;margin-left:4px}
+.dbc-tp-howto>summary .st{color:#94a3b8;font-weight:600}
+.dbc-tp-howto .body{margin-top:4px}
+.dbc-tp-status{font-size:12px;line-height:1.35;margin:2px 0 4px;color:#fbbf24}
 .dbc-tp-howto b{color:#fca5a5}
 .dbc-tp-howto a{color:#7dd3fc}
 .dbc-tp-row{display:flex;align-items:center;gap:10px;margin-top:4px;flex-wrap:wrap}
@@ -202,6 +216,11 @@ const CSS = `
 .dbc-tp-share{background:#0ea5e9;color:#fff}
 .dbc-tp-dl{background:#22c55e;color:#04210f}
 .dbc-tp-discard{background:#334155;color:#e2e8f0;flex:0 0 28%!important}
+.dbc-tp-sweep-res{position:fixed;left:8px;right:8px;top:calc(env(safe-area-inset-top,0px) + 6px);z-index:2147483001;padding:7px 10px;border-radius:10px;background:rgba(6,40,24,.94);border:1px solid #22c55e;color:#dcfce7;font:700 12px/1.35 system-ui,sans-serif;box-shadow:0 4px 16px rgba(0,0,0,.5)}
+.dbc-tp-sweep-res small{display:block;font-weight:500;color:#86efac}
+.dbc-tp-fab.sweep{background:#7c3aed}
+.dbc-tp-sweepbox{margin-top:6px;padding-top:6px;border-top:1px solid rgba(148,163,184,.25)}
+.dbc-tp-sweepbox button{min-height:30px;padding:0 10px;border-radius:8px;border:1px solid rgba(148,163,184,.35);background:rgba(30,41,59,.92);color:#f8fafc;font:700 11px system-ui,sans-serif}
 @keyframes dbcTpBlink{50%{opacity:0}}
 @keyframes dbcTpPulse{50%{box-shadow:inset 0 0 0 6px #f87171,inset 0 0 70px rgba(239,68,68,.75)}}
 `;
@@ -221,16 +240,32 @@ function downloadBlob(doc, blob, filename) {
   doc.body.appendChild(a);
   a.click();
   a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 2000);
+  // keep the blob URL alive: a 45 MB blob can take longer than 2 s to be picked up by the download manager
+  const t = setTimeout(() => URL.revokeObjectURL(url), 120000);
+  if (t && typeof t.unref === 'function') t.unref(); // Node test runners must not wait 2 min
 }
 
 /**
- * Tries the Web Share API with the native file names first, then (Android Chrome only shares
- * known file types) as `.dbct.txt` / `.json.txt` text files. Returns 'shared' | 'shared-txt' |
- * 'cancelled' | 'unsupported'.
+ * Chrome's Web Share limit: all files together must stay under 50 MiB (more is rejected with
+ * NotAllowedError "Permission denied" before the share sheet even opens). Full tapes cap at 128 MB and
+ * compact ones at 192 MB, so big tapes can only go out via Download.
  */
-export async function shareTapeFiles(nav, { bytes, json, stem }) {
+export const SHARE_MAX_BYTES = 50 * 1024 * 1024;
+
+/**
+ * Shares the `.dbct` + `.json` pair in ONE `navigator.share({ files: [dbct, json] })` call: native
+ * file names first, then (Android Chrome only shares known file types) as `.dbct.txt` / `.json.txt`.
+ * Call it straight from the tap handler (no `await` before it) so the click's user activation is
+ * still alive; it is `async` but runs synchronously up to the first `nav.share`.
+ *
+ * Returns 'shared' | 'shared-txt' | 'cancelled' | 'too-large' | 'failed' | 'unsupported'. When given,
+ * `out.error` receives the last DOMException name ('failed') so the sheet can say what went wrong
+ * instead of silently falling through to a download.
+ */
+export async function shareTapeFiles(nav, { bytes, json, stem }, out = null) {
   if (!nav || typeof nav.share !== 'function' || typeof File === 'undefined') return 'unsupported';
+  const total = (bytes ? bytes.byteLength : 0) + (typeof json === 'string' ? json.length : 0);
+  if (total > SHARE_MAX_BYTES) return 'too-large';
   const attempts = [
     [new File([bytes], `${stem}.dbct`, { type: 'application/octet-stream' }), new File([json], `${stem}.json`, { type: 'application/json' })],
     [new File([bytes], `${stem}.dbct.txt`, { type: 'text/plain' }), new File([json], `${stem}.json.txt`, { type: 'text/plain' })],
@@ -243,9 +278,10 @@ export async function shareTapeFiles(nav, { bytes, json, stem }) {
       return i === 0 ? 'shared' : 'shared-txt';
     } catch (err) {
       if (err && err.name === 'AbortError') return 'cancelled';
+      if (out) out.error = (err && err.name) || 'error';
     }
   }
-  return 'unsupported';
+  return out && out.error ? 'failed' : 'unsupported';
 }
 
 /**
@@ -273,6 +309,14 @@ export function mountTapePanel(root, opts = {}) {
   let glow = null;
   let sheet = null;
   let pending = null; // { bytes, stem, stats } after stop
+  // Sweep test (default off; opts.sweep wires the page's flags, camera and 1080p capture)
+  const sw = opts.sweep && enabled ? opts.sweep : null;
+  let sweepOn = false;
+  let sweepRun = null; // { cfg, run, stem, t0, last, w, h, fps } while a 1 s run is recording
+  let sweepSnap = null; // flags before the mode was switched on
+  let sweepStrip = null;
+  const sweepLog = [];
+  const sweepCounter = sw ? createSweepCounter(opts.storage) : null;
 
   const session = createTapeSession({
     page,
@@ -289,20 +333,28 @@ export function mountTapePanel(root, opts = {}) {
     (doc.head || doc.body || root).appendChild(style);
   }
 
-  const howto = el(doc, 'div', 'dbc-tp-howto');
+  // The how-to is a closed fold (a small "?" chip); the Compact choice lives inside it and is echoed in the summary.
+  const howto = el(doc, 'details', 'dbc-tp-howto');
+  howto.id = 'dbc-tp-howto';
   howto.setAttribute('data-page', page);
-  const title = el(doc, 'b', '', 'Floor tape: ');
-  howto.appendChild(title);
+  const sum = el(doc, 'summary');
+  sum.appendChild(el(doc, 'span', '', 'Floor tape'));
+  sum.appendChild(el(doc, 'span', 'q', '?'));
+  const sumState = el(doc, 'span', 'st', '');
+  sum.appendChild(sumState);
+  howto.appendChild(sum);
+  const hbody = el(doc, 'div', 'body');
   for (let i = 0; i < TAPE_QUICK_HOWTO.length; i++) {
-    howto.appendChild(el(doc, 'div', '', `${i + 1}. ${TAPE_QUICK_HOWTO[i]}`));
+    hbody.appendChild(el(doc, 'div', '', `${i + 1}. ${TAPE_QUICK_HOWTO[i]}`));
   }
   const row = el(doc, 'div', 'dbc-tp-row');
+  const showState = () => { sumState.textContent = enabled ? ` · ${compactWanted ? 'compact' : 'full'}` : ' · off'; };
   if (enabled) {
     const lab = el(doc, 'label');
     const cb = el(doc, 'input');
     cb.type = 'checkbox';
     cb.checked = compactWanted;
-    cb.addEventListener('change', () => { compactWanted = cb.checked === true; });
+    cb.addEventListener('change', () => { compactWanted = cb.checked === true; showState(); });
     lab.appendChild(cb);
     lab.appendChild(el(doc, 'span', '', 'Compact (about 3x smaller: RoI crops + 4x context)'));
     row.appendChild(lab);
@@ -312,8 +364,38 @@ export function mountTapePanel(root, opts = {}) {
     row.appendChild(a);
     row.appendChild(el(doc, 'span', '', '(adds ?tape=1 and shows ● REC)'));
   }
-  howto.appendChild(row);
+  showState();
+  hbody.appendChild(row);
+  let sweepChk = null;
+  if (sw) {
+    const box = el(doc, 'div', 'dbc-tp-sweepbox');
+    const lab = el(doc, 'label');
+    sweepChk = el(doc, 'input');
+    sweepChk.type = 'checkbox';
+    sweepChk.checked = false; // always off after a reload
+    sweepChk.addEventListener('change', () => setSweep(sweepChk.checked === true));
+    lab.appendChild(sweepChk);
+    lab.appendChild(el(doc, 'span', '', 'Sweep test: 1 s runs, alternating flags off / Monday on, auto-saved (1080p)'));
+    box.appendChild(lab);
+    const r2 = el(doc, 'div', 'dbc-tp-row');
+    const bReset = el(doc, 'button', '', 'Restart at off #01');
+    bReset.type = 'button';
+    bReset.addEventListener('click', () => { sweepCounter.reset(); sweepLog.length = 0; if (sweepOn && !sweepRun) applyNextSweepConfig(); toast('Sweep numbering reset'); });
+    const bCopy = el(doc, 'button', '', 'Copy run log');
+    bCopy.type = 'button';
+    bCopy.addEventListener('click', () => {
+      const txt = sweepLog.join('\n');
+      try { if (nav && nav.clipboard && nav.clipboard.writeText) nav.clipboard.writeText(txt); } catch {}
+      toast(sweepLog.length ? `Copied ${sweepLog.length} run line(s)` : 'No sweep runs yet');
+    });
+    r2.appendChild(bReset);
+    r2.appendChild(bCopy);
+    box.appendChild(r2);
+    hbody.appendChild(box);
+  }
+  howto.appendChild(hbody);
   root.appendChild(howto);
+  rememberFold(howto, { storage: opts.storage });
   mountTapeHelp(root, { document: doc, page });
 
   if (enabled) {
@@ -321,7 +403,9 @@ export function mountTapePanel(root, opts = {}) {
     fab.type = 'button';
     fab.setAttribute('aria-label', 'Record floor tape');
     fab.addEventListener('click', () => {
-      if (session.isRecording()) finish('Stopped');
+      if (sweepRun) abortSweep();
+      else if (sweepOn) { if (!session.isRecording()) beginSweep(); }
+      else if (session.isRecording()) finish('Stopped');
       else if (!pending) begin();
     });
     if (opts.fabHost) {
@@ -354,10 +438,11 @@ export function mountTapePanel(root, opts = {}) {
     if (banner) banner.remove();
     if (glow) glow.remove();
     banner = null; bannerTxt = null; glow = null;
-    if (fab) { fab.classList.remove('rec'); fab.textContent = '● REC'; }
+    if (fab) { fab.classList.remove('rec'); fab.textContent = sweepOn && sweepCounter ? sweepLabel() : '● REC'; }
   }
 
   function finish(why, stIn) {
+    if (sweepRun) { finishSweep(); return; }
     const st = stIn || session.stop();
     clearRecUi();
     if (!st || st.frameCount === 0) {
@@ -397,8 +482,18 @@ export function mountTapePanel(root, opts = {}) {
     sheet.appendChild(btns);
     doc.body.appendChild(sheet);
 
-    const build = async () => {
-      await session.whenIdle();
+    // Pack the bytes as soon as the sheet opens so Share / Download run synchronously inside the tap
+    // (navigator.share needs the click's user activation, which an `await` on a 45 MB export can outlive).
+    const p0 = pending;
+    const status = el(doc, 'div', 'dbc-tp-status');
+    sheet.insertBefore ? sheet.insertBefore(status, btns) : sheet.appendChild(status);
+    const setBusy = (busy) => { bShare.disabled = busy; bDl.disabled = busy; };
+    setBusy(true);
+    p0.ready = session.whenIdle().then(() => {
+      if (!p0.bytes) p0.bytes = session.exportBytes();
+      setBusy(false);
+    });
+    const buildNow = () => {
       const extras = typeof opts.getSidecarExtras === 'function' ? (opts.getSidecarExtras() || {}) : {};
       const sidecar = buildPlainTapeSidecar({
         payloads: session.payloads,
@@ -409,32 +504,36 @@ export function mountTapePanel(root, opts = {}) {
         distanceIn: inDist.value,
         orientation: extras.orientation || 'ladder',
         notes: inNotes.value,
-        tapeFilename: `${pending.stem}.dbct`,
+        tapeFilename: `${p0.stem}.dbct`,
       });
       sidecar.tapeStats = {
-        compact: pending.stats.compact, frames: pending.stats.frameCount, offeredFrames: pending.stats.offeredFrames,
-        skippedFrames: pending.stats.skippedFrames, bytes: pending.stats.storedBytes, durationMs: pending.stats.durationMs,
-        capReason: pending.stats.capReason || null,
+        compact: p0.stats.compact, frames: p0.stats.frameCount, offeredFrames: p0.stats.offeredFrames,
+        skippedFrames: p0.stats.skippedFrames, bytes: p0.stats.storedBytes, durationMs: p0.stats.durationMs,
+        capReason: p0.stats.capReason || null,
       };
-      if (!pending.bytes) pending.bytes = session.exportBytes();
-      return { bytes: pending.bytes, json: `${JSON.stringify(sidecar, null, 2)}\n`, stem: pending.stem };
+      return { bytes: p0.bytes, json: `${JSON.stringify(sidecar, null, 2)}\n`, stem: p0.stem };
     };
+    // fast path (bytes packed): run `fn` right now, inside the tap; slow path: wait, then run
+    const withFiles = (fn) => (p0.bytes ? fn(buildNow()) : p0.ready.then(() => fn(buildNow())));
     const download = (f) => {
       downloadBlob(doc, new Blob([f.bytes], { type: 'application/octet-stream' }), `${f.stem}.dbct`);
       setTimeout(() => downloadBlob(doc, new Blob([f.json], { type: 'application/json' }), `${f.stem}.json`), 400);
       toast(`Downloaded ${f.stem}.dbct + .json`);
     };
-    bShare.addEventListener('click', async () => {
-      const f = await build();
-      const r = await shareTapeFiles(nav, f);
-      if (r === 'shared') { toast(`Shared ${f.stem}`); close(); }
-      else if (r === 'shared-txt') { toast(`Shared as ${f.stem}.dbct.txt — replay.mjs reads it as-is`); close(); }
-      else if (r === 'unsupported') { download(f); close(); }
-    });
-    bDl.addEventListener('click', async () => { download(await build()); close(); });
+    bShare.addEventListener('click', () => withFiles(async (f) => {
+      const out = {};
+      const r = await shareTapeFiles(nav, f, out);
+      if (r === 'shared') { toast(`Shared ${f.stem}`); status.textContent = 'Shared. Check the .dbct arrived, then tap Done (or Download as a backup).'; bDiscard.textContent = 'Done'; }
+      else if (r === 'shared-txt') { toast(`Shared as ${f.stem}.dbct.txt — replay.mjs reads it as-is`); status.textContent = 'Shared as .dbct.txt + .json.txt (replay.mjs reads it as-is). Tap Done when it has arrived.'; bDiscard.textContent = 'Done'; }
+      else if (r === 'too-large') { status.textContent = `Tape is ${(f.bytes.byteLength / 1048576).toFixed(0)} MB; Chrome's Share limit is 50 MB. Tap Download instead.`; }
+      else if (r === 'failed') { status.textContent = `Share failed (${out.error}). Tap Download instead; the tape is still here.`; }
+      else if (r === 'unsupported') { download(f); status.textContent = 'No Share here, so both files were downloaded.'; close(); }
+      // 'cancelled': stay on the sheet so the tape is not lost
+    }));
+    bDl.addEventListener('click', () => withFiles((f) => { download(f); close(); }));
     bDiscard.addEventListener('click', () => {
-      if (typeof confirm === 'function' && !confirm('Discard this tape?')) return;
-      toast('Tape discarded');
+      if (bDiscard.textContent !== 'Done' && typeof confirm === 'function' && !confirm('Discard this tape?')) return;
+      toast(bDiscard.textContent === 'Done' ? 'Tape cleared' : 'Tape discarded');
       close();
     });
   }
@@ -446,12 +545,151 @@ export function mountTapePanel(root, opts = {}) {
     session.discard();
   }
 
+  // ---- Sweep test ---------------------------------------------------------------------------------
+  const pad2s = (n) => String(n).padStart(2, '0');
+  function sweepLabel() { const n = sweepCounter.peek(); return `● ${n.cfg} #${pad2s(n.run)}`; }
+  const sweepFlagDeps = () => ({ defs: sw.defs, describeFlags: sw.describeFlags, setFlag: sw.setFlag, onChange: sw.onFlagChange || null });
+
+  /** Sets the flags for the NEXT run now (so they are live while you aim) and shows it on the button. */
+  function applyNextSweepConfig() {
+    const n = sweepCounter.peek();
+    applySweepConfig(n.cfg, sweepFlagDeps());
+    if (fab && !session.isRecording()) { fab.textContent = sweepLabel(); fab.classList.add('sweep'); }
+  }
+
+  function setSweep(on) {
+    if (!sw || on === sweepOn) return;
+    if (on) {
+      if (session.isRecording() || pending) { if (sweepChk) sweepChk.checked = false; toast('Finish the current tape first'); return; }
+      sweepSnap = snapshotFlags(sw.describeFlags);
+      sweepOn = true;
+      if (typeof sw.setCapture1080 === 'function') sw.setCapture1080(true);
+      applyNextSweepConfig();
+      toast(`Sweep test on: tap ${sweepLabel()} to record ${SWEEP_MS / 1000} s at ${SWEEP_CAPTURE_PRESET}`);
+    } else {
+      if (sweepRun) abortSweep();
+      sweepOn = false;
+      if (sweepSnap) restoreFlags(sweepSnap, sweepFlagDeps());
+      sweepSnap = null;
+      if (typeof sw.setCapture1080 === 'function') sw.setCapture1080(false);
+      if (sweepStrip) { sweepStrip.remove(); sweepStrip = null; }
+      if (fab) { fab.classList.remove('sweep'); fab.textContent = '● REC'; }
+      toast('Sweep test off: flags restored');
+    }
+  }
+
+  function beginSweep() {
+    if (sweepStrip) { sweepStrip.remove(); sweepStrip = null; }
+    const n = sweepCounter.peek();
+    const base = typeof opts.getMeta === 'function' ? (opts.getMeta() || {}) : {};
+    sweepRun = { cfg: n.cfg, run: n.run, stem: sweepStem(page, n.cfg, n.run), t0: -1, last: -1, w: 0, h: 0, fps: null };
+    session.start({ compact: false, meta: { ...base, sweep: { config: n.cfg, run: n.run, targetMs: SWEEP_MS } } });
+    fab.classList.add('rec');
+    fab.textContent = '■ abort';
+    glow = el(doc, 'div', 'dbc-tp-glow');
+    banner = el(doc, 'div', 'dbc-tp-banner');
+    banner.appendChild(el(doc, 'span', 'dot'));
+    bannerTxt = el(doc, 'span', 'txt', `SWEEP ${n.cfg} #${pad2s(n.run)} · hold the sweep…`);
+    banner.appendChild(bannerTxt);
+    const stopBtn = el(doc, 'button', '', 'Abort');
+    stopBtn.type = 'button';
+    stopBtn.addEventListener('click', () => abortSweep());
+    banner.appendChild(stopBtn);
+    doc.body.appendChild(glow);
+    doc.body.appendChild(banner);
+    // frames drive the 1.0 s clock (see offerFrameSweep); this only covers a camera that stops delivering
+    sweepRun.guard = setTimeout(() => { if (sweepRun) finishSweep(); }, SWEEP_MS + 2500);
+  }
+
+  function abortSweep() {
+    if (!sweepRun) return;
+    clearTimeout(sweepRun.guard);
+    sweepRun = null;
+    session.stop();
+    session.discard();
+    clearRecUi();
+    toast('Sweep run aborted (not saved, number kept)');
+  }
+
+  /** Wraps `session.offerFrame`: starts the clock at the first frame and ends the run on the first frame at/after 1.0 s. */
+  function offerFrameSweep(f) {
+    const r = sweepRun;
+    if (!r) return session.offerFrame(f);
+    const t = (f.msg && (f.msg.tFrameMs || 0)) || (typeof performance !== 'undefined' ? performance.now() : Date.now());
+    const ok = session.offerFrame(f);
+    if (ok) {
+      if (r.t0 < 0) r.t0 = t;
+      r.last = t;
+      r.w = f.msg.frameW | 0; r.h = f.msg.frameH | 0;
+      if (typeof f.fps === 'number') r.fps = f.fps;
+      if (t - r.t0 >= SWEEP_MS) finishSweep();
+    }
+    return ok;
+  }
+
+  async function finishSweep() {
+    const r = sweepRun;
+    if (!r) return;
+    sweepRun = null;
+    clearTimeout(r.guard);
+    session.stop();
+    clearRecUi();
+    await session.whenIdle(); // the last frames are still being gzipped: read the stats only once they are stored
+    const st = session.stats();
+    if (!st || st.frameCount === 0) { session.discard(); toast('Sweep run: no frames recorded (number kept)'); return; }
+    const bytes = session.exportBytes();
+    const extras = typeof opts.getSidecarExtras === 'function' ? (opts.getSidecarExtras() || {}) : {};
+    const camera = cameraSnapshot(typeof sw.getTrack === 'function' ? sw.getTrack() : null, r.w ? { frameWidth: r.w, frameHeight: r.h } : null);
+    if (!camera.width && r.w) { camera.width = r.w; camera.height = r.h; }
+    const durMs = st.durationMs || 0;
+    const block = buildSweepBlock({
+      page, cfg: r.cfg, run: r.run, stem: r.stem,
+      flags: snapshotFlags(sw.describeFlags), workerMask: typeof sw.toWorkerMask === 'function' ? sw.toWorkerMask() : 0,
+      fpsRecorded: durMs > 0 ? Math.round(((st.frameCount - 1) / (durMs / 1000)) * 10) / 10 : null,
+      fpsLive: r.fps, camera, reads: session.readCount(), unique: session.payloads.size,
+      durationMs: durMs, frames: st.frameCount, distanceIn: extras.distanceIn || null,
+      autoD: extras.autoD || null,
+    });
+    const sidecar = buildPlainTapeSidecar({
+      payloads: session.payloads, repairs: session.repairs, repairStats: extras.repairStats || null,
+      device: (nav && nav.userAgent) || '', lighting: '', distanceIn: extras.distanceIn || null,
+      orientation: extras.orientation || 'ladder', notes: `sweep ${r.cfg} #${pad2s(r.run)}`, tapeFilename: `${r.stem}.dbct`,
+    });
+    sidecar.tapeStats = {
+      compact: st.compact, frames: st.frameCount, offeredFrames: st.offeredFrames, skippedFrames: st.skippedFrames,
+      bytes: st.storedBytes, durationMs: st.durationMs, capReason: st.capReason || null,
+    };
+    sidecar.sweep = block;
+    const json = `${JSON.stringify(sidecar, null, 2)}\n`;
+    downloadBlob(doc, new Blob([bytes], { type: 'application/octet-stream' }), `${r.stem}.dbct`);
+    setTimeout(() => downloadBlob(doc, new Blob([json], { type: 'application/json' }), `${r.stem}.json`), 400);
+    const ids = [...session.payloads];
+    session.discard();
+    const line = formatSweepResult(block, ids);
+    sweepLog.push(line);
+    sweepCounter.complete();
+    if (sweepOn) {
+      showSweepResult(line, `${r.stem}.dbct + .json downloaded`);
+      applyNextSweepConfig(); // next config is live while you line up the next sweep
+    }
+    toast(line);
+  }
+
+  function showSweepResult(line, sub) {
+    if (sweepStrip) sweepStrip.remove();
+    sweepStrip = el(doc, 'div', 'dbc-tp-sweep-res', line);
+    sweepStrip.appendChild(el(doc, 'small', '', `${sub} · next: ${sweepLabel().slice(2)} · tap to hide`));
+    sweepStrip.addEventListener('click', () => { if (sweepStrip) sweepStrip.remove(); sweepStrip = null; });
+    doc.body.appendChild(sweepStrip);
+  }
+
   function api() {
     return {
       isRecording: () => session.isRecording(),
       wantsRois: () => session.wantsRois(),
-      offerFrame: (f) => session.offerFrame(f),
-      stop: () => { if (session.isRecording()) finish('Stopped'); },
+      offerFrame: (f) => (sweepRun ? offerFrameSweep(f) : session.offerFrame(f)),
+      stop: () => { if (sweepRun) abortSweep(); else if (session.isRecording()) finish('Stopped'); },
+      sweepActive: () => sweepOn,
       session,
       enabled,
     };

@@ -12,6 +12,7 @@ import { createOrientationTracker, quatFromPanTiltRollDeg, quatMultiply, quatCon
 import { createAutoZeroStateMachine } from '../src/array/autozero.js';
 import { FLAG_DEFS } from '../src/flags.js';
 import { FC_PROFILE } from '../src/array/config.js';
+import { SPAN_FRAC, focalPx, distanceFromSpanIn, createSpanDistance } from '../src/util/standoff.js';
 
 let passed = 0;
 function test(name, fn) { fn(); passed++; console.log(`  PASS  ${name}`); }
@@ -229,12 +230,12 @@ test('cache-busters: every importer of a changed module uses the same ?v= so the
   const ver = (src, mod) => [...src.matchAll(new RegExp(`${mod.replace('.', '\\.')}\\?v=(\\d+)`, 'g'))].map((m) => m[1]);
   const files = { app: rd('src/array/app.js'), mapper: rd('src/array/pan-mapper.js'), hints: rd('src/array/worker-hints.js'), main: rd('src/main.js'), dbg: rd('src/ui/debug-panel.js') };
   assert.deepEqual([...new Set([...ver(files.app, 'orient.js'), ...ver(files.mapper, 'orient.js'), ...ver(files.hints, 'orient.js')])], ['16']);
-  assert.deepEqual([...new Set([...ver(files.app, 'flags.js'), ...ver(files.main, 'flags.js'), ...ver(files.dbg, 'flags.js')])], ['23']);
-  assert.deepEqual(ver(files.app, 'pan-mapper.js'), ['17']);
+  assert.deepEqual([...new Set([...ver(files.app, 'flags.js'), ...ver(files.main, 'flags.js'), ...ver(files.dbg, 'flags.js')])], ['24']);
+  assert.deepEqual(ver(files.app, 'pan-mapper.js'), ['19']);
   assert.deepEqual(ver(files.app, 'autozero.js'), ['15']);
-  assert.deepEqual([...ver(files.app, 'debug-panel.js'), ...ver(files.main, 'debug-panel.js')], ['24', '24']);
-  assert.match(rd('array.html'), /src\/array\/app\.js\?v=25/);
-  assert.match(rd('index.html'), /src\/main\.js\?v=25/);
+  assert.deepEqual([...ver(files.app, 'debug-panel.js'), ...ver(files.main, 'debug-panel.js')], ['25', '25']);
+  assert.match(rd('array.html'), /src\/array\/app\.js\?v=26/);
+  assert.match(rd('index.html'), /src\/main\.js\?v=26/);
 });
 
 test('Auto Zero uses the code span (not 12% low) and is not vetoed by a stale start D when auto-D is trusted', () => {
@@ -248,6 +249,56 @@ test('Auto Zero uses the code span (not 12% low) and is not vetoed by a stale st
   legacy.arm();
   const r2 = legacy.evaluate({ payload: 'X', cx: W / 2, cy: H / 2, lenPx: seeLabel(absQ(tc(1, 1).x, tc(1, 1).y, D), 1, 1, D).lenPx, frameW: W, frameH: H, focalLengthPx: F, currentDistanceIn: 36 });
   assert.equal(r2.estimatedDistanceIn, 45, 'legacy default is unchanged: clamped to 45 in (and 12% high before the clamp)');
+});
+
+test('sparse reads (David 7 Dec array tapes: 1 and 2 decodes per tape, D stuck at 36): early commit moves a clearly-wrong start D after ONE read; legacy needed 3', () => {
+  // real reads from dbc-array-20261208-050429 / -050100 (2160x3840 frames): cx, cy, decoded span in px
+  const reads = [[1162, 2049, 532, 'a'], [1009, 1984, 312, 'b'], [1142, 1859, 332, 'c']];
+  const q = new Float64Array([0, 0, 0, 1]);
+  const run = (extra) => {
+    const { mapper, log } = mk({ distanceIn: 36, ...extra });
+    mapper.setZeroAnchor('aim', null, null);
+    const ds = [];
+    let t = 0;
+    for (const [cx, cy, lenPx, p] of reads) { mapper.addObservation({ payload: p, cx, cy, lenPx, lenIsCodeSpan: true, tFrameMs: (t += 300) }, q, W, H); ds.push(mapper.stance.d); }
+    return { ds, log, mapper };
+  };
+  const legacy = run({});
+  assert.deepEqual(legacy.ds.slice(0, 2), [36, 36], 'legacy: two reads never reach autoDMinSamples (3), D stays 36');
+  const early = run({ autoDEarlyFrac: 0.25 });
+  assert.ok(Math.abs(early.ds[0] - 15.8) < 0.3, `first read moves D to ~15.8 in, got ${early.ds[0]}`);
+  assert.equal(early.log.length >= 1 && early.log[0].source, 'auto');
+  assert.ok(early.mapper.getAutoDState().commits >= 1);
+  // a start D that is already within 25% of the estimate does not move on a single read
+  const near = mk({ distanceIn: 28, autoDEarlyFrac: 0.25 });
+  near.mapper.setZeroAnchor('aim', null, null);
+  near.mapper.addObservation({ payload: 'b', cx: 1009, cy: 1984, lenPx: 312, lenIsCodeSpan: true, tFrameMs: 300 }, q, W, H);
+  assert.equal(near.mapper.stance.d, 28);
+  // option off (default) is the legacy behaviour exactly; array.html turns it on
+  assert.equal(mk({}).mapper.cfg.autoDEarlyFrac, 0);
+  assert.match(readFileSync(new URL('../src/array/app.js', import.meta.url), 'utf8'), /autoDEarlyFrac: 0\.25/);
+});
+
+test('index page (no mapper): tape sidecars get a distance from the decoded span, matching the mapper on-axis; wired into main.js', () => {
+  assert.equal(SPAN_FRAC, CODE_SPAN_FRAC);
+  assert.ok(Math.abs(focalPx(W, H) - F) < 1e-6);
+  const { mapper } = mk({ distanceIn: 36 });
+  const q = new Float64Array([0, 0, 0, 1]);
+  for (const len of [532, 312, 332]) {
+    const onAxis = mapper.estimateDFromSpan(q, W / 2, H / 2, W, H, len, true);
+    assert.ok(Math.abs(distanceFromSpanIn(len, W, H) - onAxis) < 1e-6, `len ${len}`);
+  }
+  assert.equal(distanceFromSpanIn(10, W, H), 0, 'tiny span is unusable');
+  assert.equal(distanceFromSpanIn(532, 0, H), 0);
+  const sd = createSpanDistance(4);
+  assert.equal(sd.median(), 0);
+  for (const d of [20, 30, 40, 0, 50, 60]) sd.push(d); // 0 ignored; ring keeps the last 4: 30 40 50 60
+  assert.equal(sd.count(), 4);
+  assert.equal(sd.median(), 45);
+  sd.reset();
+  assert.equal(sd.count(), 0);
+  const main = readFileSync(new URL('../src/main.js', import.meta.url), 'utf8');
+  assert.ok(main.includes('distanceFromSpanIn(') && main.includes('spanDist.median()') && main.includes('distanceIn: d > 0'));
 });
 
 console.log(`\nAll ${passed} A11 autoDistanceFromLabel tests passed.`);

@@ -1,11 +1,11 @@
 import { startCamera, stopCamera, setTorch, listVideoDevices, getExposureInfo, setExposure, pickBackCameras, resPresetSize, describeGrant, formatGrantedRes, DEFAULT_RES_PRESET, RES_PRESETS } from '../camera.js?v=10';
-import { isOn, setFlag, describe, toWorkerMask, WORKER_FLAG_BITS, resetToDefaults, applyTransientDefaults } from '../flags.js?v=23';
-import { mountDebugPanel } from '../ui/debug-panel.js?v=24';
+import { isOn, setFlag, describe, toWorkerMask, WORKER_FLAG_BITS, resetToDefaults, applyTransientDefaults, FLAG_DEFS } from '../flags.js?v=24';
+import { mountDebugPanel } from '../ui/debug-panel.js?v=25';
 import { createRepairView, noteRepairMessage, drawRepairMarker } from '../util/repair-stats.js';
 import { buildDebugPipelineSlot, bindDebugPipeline, renderDebugPipeline } from '../ui/debug-pipeline.js?v=13';
-import { mountTapePanel } from '../ui/tape-panel.js?v=21';
+import { mountTapePanel } from '../ui/tape-panel.js?v=23';
 import { createOrientationTracker, extractPanTiltRollDeg } from './orient.js?v=16';
-import { createPanArrayMapper, CODE_SPAN_FRAC } from './pan-mapper.js?v=17';
+import { createPanArrayMapper, CODE_SPAN_FRAC } from './pan-mapper.js?v=19';
 import { createAutoZeroStateMachine } from './autozero.js?v=15';
 import { createSlideWallMapper } from '../wallmap.js?v=6';
 import { assessBlurGate, sanitizeExposureSec, BLUR_ASSUMED_EXPOSURE_SEC } from './blur.js?v=7';
@@ -153,6 +153,7 @@ const mapper = createPanArrayMapper({
   hfovDeg: 70.7,
   fcLabelDefaults: flagFcDefaults,
   autoDistanceFromLabel: flagAutoD,
+  autoDEarlyFrac: 0.25, // sparse reads: move the 36 in start D after ONE read when it is >25% off (min 3 reads otherwise)
   onStandoffCommit: onStandoffCommit,
   conflictHysteresis: isOn('conflictHysteresis'),
   dupCheck: isOn('dupCheck'),
@@ -2048,14 +2049,34 @@ if (flagOverlayAlign) {
   }
 }
 
+// Sweep test (tape fold): capture at 1080p while it is on so the frame rate holds up, then put the old size back (not saved to dbc.cam)
+let sweepPrevRes = null;
+function setSweepCapture(on) {
+  if (on) sweepPrevRes = app.targetRes;
+  const want = on ? '1080p' : sweepPrevRes;
+  if (!want || want === app.targetRes) return;
+  app.targetRes = want;
+  syncCaptureControls();
+  reopenCameraIfRunning();
+}
+
 tape = mountTapePanel(document.getElementById('tape-help-root'), {
   document,
   page: 'array',
   enabled: flagTapeRecord,
   fabHost: recSlot,
+  sweep: {
+    defs: FLAG_DEFS,
+    describeFlags: describe,
+    setFlag,
+    toWorkerMask,
+    onFlagChange: (name, enabled) => { applyArrayFlagLive(name, enabled); if (debugPanel) debugPanel.refresh(); },
+    getTrack: () => (app.cam ? app.cam.track : null),
+    setCapture1080: setSweepCapture,
+  },
   compactDefault: isOn('tapeCompact'),
-  getMeta: () => ({ workerFlags: toWorkerMask(), userAgent: navigator.userAgent, layout: selLayout.value, distanceIn: Math.round(mapper.stance.d) }),
-  getSidecarExtras: () => ({ repairStats: repairView, orientation: mapper.cfg.labelOrientation || 'ladder', distanceIn: Math.round(mapper.stance.d) }),
+  getMeta: () => ({ workerFlags: toWorkerMask(), userAgent: navigator.userAgent, layout: selLayout.value, distanceIn: Math.round(mapper.stance.d * 10) / 10 }),
+  getSidecarExtras: () => ({ repairStats: repairView, orientation: mapper.cfg.labelOrientation || 'ladder', distanceIn: Math.round(mapper.stance.d * 10) / 10, autoD: mapper.getAutoDState() }),
   onToast: showToast,
 });
 if (!flagTapeRecord && recSlot) {
