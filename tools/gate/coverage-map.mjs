@@ -503,6 +503,13 @@ export const PRODUCT_FLAG_COVERAGE = Object.freeze({
     planned: 'R3',
     reason: 'Mod-103 single-erasure solve and unique top-k list decode of weak symbols (default off, needs a 2nd agreeing scanline); dedicated R3 unit test with FP sweep, flag-off bit-identity and visibility (counters, result tag) checks.',
   },
+  gapRepair: {
+    registry: 'product',
+    scenarios: [],
+    tests: [{ file: 'tests/gap-repair.test.js' }, { file: 'tests/flags.test.js' }],
+    planned: 'GR',
+    reason: 'Bidirectional gap re-segmentation of split / merged / spurious runs (default off, tag 3, never fast-locks, needs independent support); dedicated GR unit test with split/merge/thin recovery, flag-off bit-identity, random-garbage and wrong-payload FP stress and the consensus lock rule.',
+  },
   flowSeed: {
     registry: 'product',
     scenarios: [],

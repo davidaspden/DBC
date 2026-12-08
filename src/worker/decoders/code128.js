@@ -14,7 +14,7 @@
  *  Zero floats, zero helper calls taking float args, zero V8 HeapNumber allocations.
  */
 
-import { FLAG_CRIB_MATCH, FLAG_STOP_GUARD, FLAG_MATCH_FILTER, FLAG_CHECKSUM_REPAIR, FLAG_REQUIRE_PREFIX_STRICT } from '../flagbits.js';
+import { FLAG_CRIB_MATCH, FLAG_STOP_GUARD, FLAG_MATCH_FILTER, FLAG_CHECKSUM_REPAIR, FLAG_REQUIRE_PREFIX_STRICT, FLAG_GAP_REPAIR } from '../flagbits.js';
 
 export const MAX_CODE128_SYMBOLS = 64;
 export const MAX_CODE128_PAYLOAD = 128;
@@ -153,6 +153,26 @@ export function createCode128State() {
     repairAmbiguous: 0, // list decode found more than one passing combination
     repairRejected: 0,  // no candidate passed (unsupported by the bars, bad payload, or prefix crib failed)
     repairSkipped: 0,   // checksum failed but 0 or 3+ weak symbols, weak Start, or the per-frame cap was hit
+
+    // GR (`gapRepair`): logical run copy, trusted forward/backward symbols, edited gap and candidate scratch + counters
+    gapRunsQ8: new Int32Array(GAP_MAX_RUNS),
+    gapBar: new Uint8Array(GAP_MAX_RUNS),
+    gapFSym: new Uint8Array(GAP_MAX_SYMS + 2),
+    gapFW: new Int32Array(GAP_MAX_SYMS + 2),
+    gapBSym: new Uint8Array(GAP_MAX_SYMS + 2),
+    gapBW: new Int32Array(GAP_MAX_SYMS + 2),
+    gapEd: new Int32Array(16),
+    gapSeq: new Uint8Array(MAX_CODE128_SYMBOLS),
+    gapBestSym: new Uint8Array(MAX_CODE128_SYMBOLS),
+    gapCode: 0, gapErr: 0, gapPasses: 0, gapCands: 0, gapCapped: 0, gapBestErr: 0, gapBestF: 0, gapBestM: 0, gapN: 0,
+    gapEdits: 0, gapRunA: 0, gapRunB: 0, gapSpanLo: 0, gapSpanHi: 0,
+    gapBudget: GAP_MAX_PER_FRAME,
+    gapAttempted: 0,    // a Start B + Stop pair with a run-count fault (+-2/+-4 runs) reached edit enumeration
+    gapAccepted: 0,     // exactly one distinct edited sequence passed Mod-103 + tsX crib
+    gapAmbiguous: 0,    // two or more distinct sequences passed (or the candidate cap cut enumeration short)
+    gapRejected: 0,     // no edited sequence passed
+    gapSkipped: 0,      // a fault was found but the per-frame budget was spent
+    gapCandsTotal: 0,   // edited-gap evaluations since start (cost telemetry)
 
     symbols: new Uint8Array(MAX_CODE128_SYMBOLS),
     symbolConfsQ10: new Int32Array(MAX_CODE128_SYMBOLS),
@@ -464,6 +484,420 @@ function repairChecksumRead(state, symCount) {
   sym[w1] = o1;
   if (passes > 1) state.repairAmbiguous = (state.repairAmbiguous + 1) | 0;
   else state.repairRejected = (state.repairRejected + 1) | 0;
+  return 0;
+}
+
+// GR (`gapRepair`): bidirectional gap re-segmentation for split / merged / spurious runs.
+// A split bar (or a spurious thin run) adds 2 runs and a lost thin space removes 2, so every 6-run symbol after the
+// fault is misaligned and the plain decoder never reaches a valid Stop. Decode forward from Start B and backward from
+// Stop while each symbol is trustworthy, confine the fault to the gap between them using the known tote symbol count,
+// and re-segment only the gap runs with at most GAP_MAX_EDITS same-direction edits (merge3 = fold a thin run into its
+// two neighbours, split3 = re-insert a lost 1-module run) so the gap holds exactly 6 runs per missing symbol.
+// Mod-103 + tsX crib + "exactly one distinct passing fix" decide. Result tag 3; never earns the 1-line fast lock.
+export const GAP_MIN_SYMS = 12;         // Start + 10..12 data + check (tsX07wz7py1 = 13 symbols, tsX41A00013B = 14)
+export const GAP_MAX_SYMS = 14;
+export const GAP_MAX_GAP_SYMS = 2;      // at most 2 symbols are re-segmented
+export const GAP_MAX_EDITS = 2;         // at most 2 run edits (each +-2 runs), all the same direction
+export const GAP_MAX_BACKOFF = 2;       // trusted forward/backward runs may each be shortened by up to 2 symbols
+export const GAP_MAX_CANDS = 192;       // edited-gap evaluations per attempt (hard cost cap)
+export const GAP_MAX_PER_FRAME = 4;     // attempts per frame (budget reset by processFrame / processFrameMulti)
+export const GAP_MAX_RUNS = 520;
+const GAP_TRUST_ERR_Q8 = 520;           // trusted forward/backward symbols: tighter than the plain 680 bound
+const GAP_SYM_ERR_Q8 = 600;             // each re-segmented gap symbol must match its template this well
+const GAP_SUM_ERR_Q8 = 600;             // ... and the whole gap (1-2 symbols) together
+const GAP_START_ERR_Q8 = 560;
+const GAP_STOP_ERR_Q8 = 640;
+const STOP_RUNS_Q8 = new Int16Array([512, 768, 768, 256, 256, 256, 512]);
+
+/** Template scorer (same metric as the plain decoder) of the 6 runs at `off` against codes lo..hi; sets state.gapCode/gapErr. */
+function gapScoreGroup(state, runs, off, lo, hi) {
+  const patQ8 = CODE128_PATTERNS_Q8;
+  const eQ8 = CODE128_E_SUMS_Q8;
+  const c0 = runs[off] | 0, c1 = runs[off + 1] | 0, c2 = runs[off + 2] | 0;
+  const c3 = runs[off + 3] | 0, c4 = runs[off + 4] | 0, c5 = runs[off + 5] | 0;
+  const s = (c0 + c1 + c2 + c3 + c4 + c5) | 0;
+  state.gapErr = 999999;
+  if (s <= 0) return;
+  const h = s >> 1;
+  const n0 = ((Math.imul(c0, 2816) + h) / s) | 0, n1 = ((Math.imul(c1, 2816) + h) / s) | 0;
+  const n2 = ((Math.imul(c2, 2816) + h) / s) | 0, n3 = ((Math.imul(c3, 2816) + h) / s) | 0;
+  const n4 = ((Math.imul(c4, 2816) + h) / s) | 0, n5 = ((Math.imul(c5, 2816) + h) / s) | 0;
+  const e0 = (n0 + n1) | 0, e1 = (n1 + n2) | 0, e2 = (n2 + n3) | 0, e3 = (n3 + n4) | 0;
+  let bestCode = 0;
+  let bestErr = 999999;
+  for (let code = lo; code <= hi; code++) {
+    const p = Math.imul(code, 6);
+    const ep = code << 2;
+    let d = (e0 - eQ8[ep]) | 0;
+    let err = d < 0 ? -d : d;
+    d = (e1 - eQ8[ep + 1]) | 0; err = (err + (d < 0 ? -d : d)) | 0;
+    d = (e2 - eQ8[ep + 2]) | 0; err = (err + (d < 0 ? -d : d)) | 0;
+    d = (e3 - eQ8[ep + 3]) | 0; err = (err + (d < 0 ? -d : d)) | 0;
+    if (err >= bestErr) continue;
+    let ind = 0;
+    d = (n0 - patQ8[p]) | 0; ind = (ind + (d < 0 ? -d : d)) | 0;
+    d = (n1 - patQ8[p + 1]) | 0; ind = (ind + (d < 0 ? -d : d)) | 0;
+    d = (n2 - patQ8[p + 2]) | 0; ind = (ind + (d < 0 ? -d : d)) | 0;
+    d = (n3 - patQ8[p + 3]) | 0; ind = (ind + (d < 0 ? -d : d)) | 0;
+    d = (n4 - patQ8[p + 4]) | 0; ind = (ind + (d < 0 ? -d : d)) | 0;
+    d = (n5 - patQ8[p + 5]) | 0; ind = (ind + (d < 0 ? -d : d)) | 0;
+    const tot = (err + ((Math.imul(ind, 115) >> 8) | 0)) | 0;
+    if (tot < bestErr) { bestErr = tot; bestCode = code; }
+  }
+  state.gapCode = bestCode;
+  state.gapErr = bestErr;
+}
+
+/** Stop [2,3,3,1,1,1,2] error of the 7 runs at `off` (same metric as the plain decoder). */
+function gapStopErr(runs, off, stopSum) {
+  const hs = stopSum >> 1;
+  let sErr = 0;
+  let sInd = 0;
+  let prev = 0;
+  for (let k = 0; k < 7; k++) {
+    const nk = ((Math.imul(runs[off + k], 3328) + hs) / stopSum) | 0;
+    let d = (nk - STOP_RUNS_Q8[k]) | 0;
+    sInd = (sInd + (d < 0 ? -d : d)) | 0;
+    if (k > 0) {
+      d = ((prev + nk) - (STOP_RUNS_Q8[k - 1] + STOP_RUNS_Q8[k])) | 0;
+      sErr = (sErr + (d < 0 ? -d : d)) | 0;
+    }
+    prev = nk;
+  }
+  return (sErr + ((Math.imul(sInd, 115) >> 8) | 0)) | 0;
+}
+
+/**
+ * Scores the edited gap `state.gapEd[0..6m)` as m symbols and, when every symbol passes the width and template
+ * bounds, assembles forward[0..f) + gap + backward[b-1..0] and checks Mod-103 + tsX crib. Distinct passing sequences
+ * are counted in state.gapPasses (the first one is kept in state.gapBestSym). Returns 1 when this candidate passed.
+ */
+function gapEvalCandidate(state, f, b, m, n, expCharW) {
+  const ed = state.gapEd;
+  const seq = state.gapSeq;
+  const minW = (Math.imul(expCharW, 205) >> 8) | 0; // 0.80x
+  const maxW = (Math.imul(expCharW, 320) >> 8) | 0; // 1.25x
+  let errSum = 0;
+  for (let k = 0; k < m; k++) {
+    const o = Math.imul(k, 6);
+    const s = (ed[o] + ed[o + 1] + ed[o + 2] + ed[o + 3] + ed[o + 4] + ed[o + 5]) | 0;
+    if (s < minW || s > maxW) return 0;
+    gapScoreGroup(state, ed, o, 0, 102);
+    if (state.gapErr > GAP_SYM_ERR_Q8) return 0;
+    seq[(f + k) | 0] = state.gapCode;
+    errSum = (errSum + state.gapErr) | 0;
+  }
+  if (errSum > GAP_SUM_ERR_Q8) return 0;
+  for (let k = 0; k < f; k++) seq[k] = state.gapFSym[k];
+  for (let k = 0; k < b; k++) seq[(n - 1 - k) | 0] = state.gapBSym[k];
+  if (verifyCode128Checksum(seq, n) !== 1 || !repairHasTsxCrib(seq)) return 0;
+  const best = state.gapBestSym;
+  if (state.gapPasses === 0) {
+    for (let k = 0; k < n; k++) best[k] = seq[k];
+    state.gapPasses = 1;
+    state.gapBestErr = errSum;
+    state.gapBestF = f;
+    state.gapBestM = m;
+    return 1;
+  }
+  for (let k = 0; k < n; k++) {
+    if (best[k] !== seq[k]) { state.gapPasses = (state.gapPasses + 1) | 0; return 1; }
+  }
+  return 1; // same sequence reached through a different edit: not a new distinct fix
+}
+
+/** Copies gap runs [gs, ge) of `R` into state.gapEd, applying merge3 at p1/p2 (-1 = none). */
+function gapBuildMerged(state, R, gs, ge, p1, p2) {
+  const ed = state.gapEd;
+  let w = 0;
+  for (let r = gs; r < ge; r++) {
+    if (w >= 16) return 0;
+    if (r === p1 || r === p2) {
+      ed[w++] = (R[r] + R[r + 1] + R[r + 2]) | 0;
+      r = (r + 2) | 0;
+    } else {
+      ed[w++] = R[r];
+    }
+  }
+  return w;
+}
+
+/** Copies gap runs [gs, ge) into state.gapEd, splitting run p1 at a1 modules and p2 at a2 modules (1-module insert). */
+function gapBuildSplit(state, R, gs, ge, p1, a1, p2, a2, modQ8) {
+  const ed = state.gapEd;
+  let w = 0;
+  for (let r = gs; r < ge; r++) {
+    if (r === p1 || r === p2) {
+      if (w + 3 > 16) return 0;
+      const a = r === p1 ? a1 : a2;
+      const left = Math.imul(a, modQ8) | 0;
+      const rest = (R[r] - left - modQ8) | 0;
+      if (rest < (modQ8 >> 1)) return 0;
+      ed[w++] = left;
+      ed[w++] = modQ8;
+      ed[w++] = rest;
+    } else {
+      if (w >= 16) return 0;
+      ed[w++] = R[r];
+    }
+  }
+  return w;
+}
+
+/**
+ * Enumerates the bounded edits of gap [gs, ge) (delta = runs - 6m in {+-2, +-4}) and evaluates each. Returns edits used.
+ */
+function gapTryGap(state, R, gs, ge, f, b, m, n, modQ8, expCharW) {
+  const g = (ge - gs) | 0;
+  const delta = (g - Math.imul(6, m)) | 0;
+  const need = Math.imul(6, m);
+  const thinMax = (Math.imul(modQ8, 410) >> 8) | 0; // 1.6 modules: a spurious / split-off run is thin
+  if (delta === 2 || delta === 4) {
+    for (let p1 = gs; p1 + 2 < ge; p1++) {
+      if (R[p1 + 1] > thinMax) continue;
+      if (delta === 2) {
+        if (state.gapCands >= GAP_MAX_CANDS) { state.gapCapped = 1; return 1; }
+        state.gapCands = (state.gapCands + 1) | 0;
+        if (gapBuildMerged(state, R, gs, ge, p1, -1) === need) gapEvalCandidate(state, f, b, m, n, expCharW);
+        continue;
+      }
+      for (let p2 = (p1 + 3) | 0; p2 + 2 < ge; p2++) {
+        if (R[p2 + 1] > thinMax) continue;
+        if (state.gapCands >= GAP_MAX_CANDS) { state.gapCapped = 1; return 2; }
+        state.gapCands = (state.gapCands + 1) | 0;
+        if (gapBuildMerged(state, R, gs, ge, p1, p2) === need) gapEvalCandidate(state, f, b, m, n, expCharW);
+      }
+    }
+    return delta >> 1;
+  }
+  if (delta === -2 || delta === -4) {
+    for (let p1 = gs; p1 < ge; p1++) {
+      const W1 = ((R[p1] + (modQ8 >> 1)) / modQ8) | 0;
+      if (W1 < 3) continue;
+      for (let a1 = 1; a1 <= W1 - 2; a1++) {
+        if (delta === -2) {
+          if (state.gapCands >= GAP_MAX_CANDS) { state.gapCapped = 1; return 1; }
+          state.gapCands = (state.gapCands + 1) | 0;
+          if (gapBuildSplit(state, R, gs, ge, p1, a1, -1, 0, modQ8) === need) gapEvalCandidate(state, f, b, m, n, expCharW);
+          continue;
+        }
+        for (let p2 = (p1 + 1) | 0; p2 < ge; p2++) {
+          const W2 = ((R[p2] + (modQ8 >> 1)) / modQ8) | 0;
+          if (W2 < 3) continue;
+          for (let a2 = 1; a2 <= W2 - 2; a2++) {
+            if (state.gapCands >= GAP_MAX_CANDS) { state.gapCapped = 1; return 2; }
+            state.gapCands = (state.gapCands + 1) | 0;
+            if (gapBuildSplit(state, R, gs, ge, p1, a1, p2, a2, modQ8) === need) gapEvalCandidate(state, f, b, m, n, expCharW);
+          }
+        }
+      }
+    }
+    return (-delta) >> 1;
+  }
+  return 0;
+}
+
+/**
+ * One direction of gap repair on the logical (Start-first) run copy state.gapRunsQ8[0..rc).
+ * @returns {number} 1 accepted (state.gapBestSym holds the symbols), 0 otherwise
+ */
+function gapRepairLogical(state, rc) {
+  const R = state.gapRunsQ8;
+  const bar = state.gapBar;
+  const fSym = state.gapFSym;
+  const fW = state.gapFW;
+  const bSym = state.gapBSym;
+  const bW = state.gapBW;
+  const minRuns = (Math.imul(6, GAP_MIN_SYMS) + 7 - 2 * GAP_MAX_EDITS) | 0;
+  for (let i = 1; i + minRuns < rc; i++) {
+    if (bar[i] !== 1) continue;
+    const startSum = (R[i] + R[i + 1] + R[i + 2] + R[i + 3] + R[i + 4] + R[i + 5]) | 0;
+    if (startSum < (11 << 8)) continue;
+    if (R[i - 1] < ((Math.imul(startSum, 74) >> 8) | 0)) continue; // quiet zone before Start
+    if (gapStartErrB(R, i, startSum) > GAP_START_ERR_Q8) continue;
+
+    // (1) forward: Start B then symbols while each 6-run group keeps the width and matches a template well
+    fSym[0] = CODE128_START_B;
+    fW[0] = startSum;
+    let F = 1;
+    let cw = startSum;
+    let cur = (i + 6) | 0;
+    while (F < GAP_MAX_SYMS && cur + 6 <= rc) {
+      const cs = (R[cur] + R[cur + 1] + R[cur + 2] + R[cur + 3] + R[cur + 4] + R[cur + 5]) | 0;
+      if (cs < ((Math.imul(cw, 205) >> 8) | 0) || cs > ((Math.imul(cw, 320) >> 8) | 0)) break;
+      gapScoreGroup(state, R, cur, 0, 102);
+      if (state.gapErr > GAP_TRUST_ERR_Q8) break;
+      fSym[F] = state.gapCode;
+      cw = ((Math.imul(cw, 166) + Math.imul(cs, 90)) >> 8) | 0;
+      fW[F] = cw;
+      F++;
+      cur = (cur + 6) | 0;
+    }
+
+    // (2) Stop: the first Stop (Start-side first) whose Start..Stop span fits GAP_MIN..MAX symbols of this scale
+    const modStart = ((startSum + 5) / 11) | 0;
+    let j = -1;
+    let stopSum = 0;
+    let span = 0;
+    for (let r = i; r < i + 6 * GAP_MIN_SYMS - 12 && r < rc; r++) span = (span + R[r]) | 0;
+    for (let s = (i + 6 * GAP_MIN_SYMS - 12) | 0; s + 7 <= rc; s++) {
+      if (s > i + 6 * GAP_MAX_SYMS + 2 * GAP_MAX_EDITS) break;
+      if (bar[s] !== 1 || ((s - i) & 1) !== 0) { span = (span + R[s]) | 0; continue; }
+      const ss = (R[s] + R[s + 1] + R[s + 2] + R[s + 3] + R[s + 4] + R[s + 5] + R[s + 6]) | 0;
+      const expStop = Math.imul(modStart, 13);
+      if (ss >= ((Math.imul(expStop, 154) >> 8) | 0) && ss <= ((Math.imul(expStop, 410) >> 8) | 0) &&
+          (s + 7 >= rc || R[s + 7] >= ((Math.imul(ss, 70) >> 8) | 0)) && // ~3.5-module trailing quiet zone
+          gapStopErr(R, s, ss) <= GAP_STOP_ERR_Q8) {
+        j = s;
+        stopSum = ss;
+        break;
+      }
+      span = (span + R[s]) | 0;
+    }
+    if (j < 0) continue;
+    const runsIJ = (j - i) | 0;
+
+    // (3) backward from Stop
+    let B = 0;
+    let bcw = ((Math.imul(stopSum, 11) + 6) / 13) | 0;
+    let bcur = j;
+    while (B < GAP_MAX_SYMS - 1 && bcur - 6 >= i + 6) {
+      const o = (bcur - 6) | 0;
+      const cs = (R[o] + R[o + 1] + R[o + 2] + R[o + 3] + R[o + 4] + R[o + 5]) | 0;
+      if (cs < ((Math.imul(bcw, 205) >> 8) | 0) || cs > ((Math.imul(bcw, 320) >> 8) | 0)) break;
+      gapScoreGroup(state, R, o, 0, 102);
+      if (state.gapErr > GAP_TRUST_ERR_Q8) break;
+      bSym[B] = state.gapCode;
+      bcw = ((Math.imul(bcw, 166) + Math.imul(cs, 90)) >> 8) | 0;
+      bW[B] = bcw;
+      B++;
+      bcur = o;
+    }
+
+    // (4) expected symbol count from the Start..Stop span at the average end scale
+    const endCharW = B > 0 ? bW[B - 1] : ((Math.imul(stopSum, 11) + 6) / 13) | 0;
+    const avgCharW = (fW[F - 1] + endCharW) >> 1;
+    if (avgCharW <= 0) continue;
+    const nQ8 = ((Math.imul(span >> 4, 256) / (avgCharW >> 4 || 1)) | 0);
+    const n = (nQ8 + 128) >> 8;
+    let nErr = (nQ8 - (n << 8)) | 0; if (nErr < 0) nErr = -nErr;
+    if (n < GAP_MIN_SYMS || n > GAP_MAX_SYMS || nErr > 77) continue; // within 0.3 symbol (3.3 modules)
+    let delta = (runsIJ - Math.imul(6, n)) | 0;
+    let ad = delta < 0 ? -delta : delta;
+    if (ad === 0 || ad > 2 * GAP_MAX_EDITS) continue; // not a run-count fault (R3 territory) or too broken
+
+    if (state.gapBudget <= 0) { state.gapSkipped = (state.gapSkipped + 1) | 0; return 0; }
+    state.gapBudget = (state.gapBudget - 1) | 0;
+    state.gapAttempted = (state.gapAttempted + 1) | 0;
+    state.gapPasses = 0;
+    state.gapCands = 0;
+    state.gapCapped = 0;
+    state.gapN = n;
+
+    // (5) gap placements: f trusted forward symbols (incl. Start), b trusted backward symbols (incl. check)
+    let fMax = F < n ? F : n - 1;
+    let bMax = B < n - 1 ? B : n - 1;
+    for (let f = fMax; f >= 1 && f >= fMax - GAP_MAX_BACKOFF; f--) {
+      for (let b = bMax; b >= 0 && b >= bMax - GAP_MAX_BACKOFF; b--) {
+        const m = (n - f - b) | 0;
+        if (m < 1 || m > GAP_MAX_GAP_SYMS) continue;
+        const gs = (i + Math.imul(6, f)) | 0;
+        const ge = (j - Math.imul(6, b)) | 0;
+        const charW = (fW[f - 1] + (b > 0 ? bW[b - 1] : endCharW)) >> 1;
+        const modQ8 = ((charW + 5) / 11) | 0;
+        if (modQ8 < 128) continue;
+        gapTryGap(state, R, gs, ge, f, b, m, n, modQ8, charW);
+        if (state.gapPasses > 1 || state.gapCapped === 1) break;
+      }
+      if (state.gapPasses > 1 || state.gapCapped === 1) break;
+    }
+    state.gapCandsTotal = (state.gapCandsTotal + state.gapCands) | 0;
+    if (state.gapPasses === 1 && state.gapCapped === 0) {
+      state.gapEdits = ad >> 1;
+      state.gapRunA = i;
+      state.gapRunB = (j + 7) | 0;
+      return 1;
+    }
+    if (state.gapPasses > 1 || state.gapCapped === 1) state.gapAmbiguous = (state.gapAmbiguous + 1) | 0;
+    else state.gapRejected = (state.gapRejected + 1) | 0;
+    return 0; // one attempt per direction
+  }
+  return 0;
+}
+
+/** Start B error of the 6 runs at `off` (sum `s`). */
+function gapStartErrB(R, off, s) {
+  const h = s >> 1;
+  const p = CODE128_START_B * 6;
+  const ep = CODE128_START_B << 2;
+  const n0 = ((Math.imul(R[off], 2816) + h) / s) | 0, n1 = ((Math.imul(R[off + 1], 2816) + h) / s) | 0;
+  const n2 = ((Math.imul(R[off + 2], 2816) + h) / s) | 0, n3 = ((Math.imul(R[off + 3], 2816) + h) / s) | 0;
+  const n4 = ((Math.imul(R[off + 4], 2816) + h) / s) | 0, n5 = ((Math.imul(R[off + 5], 2816) + h) / s) | 0;
+  const eQ8 = CODE128_E_SUMS_Q8;
+  const patQ8 = CODE128_PATTERNS_Q8;
+  let d = ((n0 + n1) - eQ8[ep]) | 0; let err = d < 0 ? -d : d;
+  d = ((n1 + n2) - eQ8[ep + 1]) | 0; err = (err + (d < 0 ? -d : d)) | 0;
+  d = ((n2 + n3) - eQ8[ep + 2]) | 0; err = (err + (d < 0 ? -d : d)) | 0;
+  d = ((n3 + n4) - eQ8[ep + 3]) | 0; err = (err + (d < 0 ? -d : d)) | 0;
+  let ind = 0;
+  d = (n0 - patQ8[p]) | 0; ind = (ind + (d < 0 ? -d : d)) | 0;
+  d = (n1 - patQ8[p + 1]) | 0; ind = (ind + (d < 0 ? -d : d)) | 0;
+  d = (n2 - patQ8[p + 2]) | 0; ind = (ind + (d < 0 ? -d : d)) | 0;
+  d = (n3 - patQ8[p + 3]) | 0; ind = (ind + (d < 0 ? -d : d)) | 0;
+  d = (n4 - patQ8[p + 4]) | 0; ind = (ind + (d < 0 ? -d : d)) | 0;
+  d = (n5 - patQ8[p + 5]) | 0; ind = (ind + (d < 0 ? -d : d)) | 0;
+  return (err + ((Math.imul(ind, 115) >> 8) | 0)) | 0;
+}
+
+/**
+ * GR (`gapRepair`): runs after the plain decode (both directions, incl. any `checksumRepair`) found no valid read.
+ * Tries the Start-first orientation and the reversed one. On success fills the result fields exactly like a plain
+ * Mod-103 read (symbols, payload, checksumOk, stopFound) with state.repaired = 3, repairPos0/1 = first/last gap symbol.
+ * Pure int arithmetic, zero allocations (scratch pre-allocated in createCode128State).
+ *
+ * @returns {number} 1 repaired, 0 not
+ */
+export function gapRepairRuns(runWidthsQ8, runIsBar, runCount, state) {
+  const rc = runCount | 0;
+  if (rc < 6 * GAP_MIN_SYMS + 7 - 2 * GAP_MAX_EDITS || rc > GAP_MAX_RUNS) return 0;
+  if (state.gapBudget <= 0) return 0;
+  const R = state.gapRunsQ8;
+  const bar = state.gapBar;
+  for (let pass = 0; pass < 2; pass++) {
+    if (pass === 0) {
+      for (let k = 0; k < rc; k++) { R[k] = runWidthsQ8[k]; bar[k] = runIsBar[k]; }
+    } else {
+      for (let k = 0; k < rc; k++) { R[k] = runWidthsQ8[rc - 1 - k]; bar[k] = runIsBar[rc - 1 - k]; }
+    }
+    if (gapRepairLogical(state, rc) !== 1) continue;
+    const n = state.gapN | 0;
+    const payloadLen = decodeCode128SymbolsToBytes(state.gapBestSym, n, state.payloadBytes);
+    if (payloadLen <= 0) { state.gapRejected = (state.gapRejected + 1) | 0; return 0; }
+    const f = state.gapBestF | 0;
+    const m = state.gapBestM | 0;
+    for (let k = 0; k < n; k++) {
+      state.symbols[k] = state.gapBestSym[k];
+      state.symbolConfsQ10[k] = (k >= f && k < f + m) ? 512 : 900;
+      state.workSymbols[k] = state.gapBestSym[k];
+      state.workConfsQ10[k] = state.symbolConfsQ10[k];
+    }
+    state.symbolCount = n;
+    state.checksumOk = 1;
+    state.stopFound = 1;
+    state.avgConfidenceQ10 = 512;
+    state.payloadLen = payloadLen;
+    state.minConfQ10 = 512;
+    state.repaired = 3;
+    state.repairErrSumQ8 = state.gapBestErr;
+    state.repairPos0 = f;
+    state.repairPos1 = m > 1 ? (f + m - 1) | 0 : -1;
+    state.gapAccepted = (state.gapAccepted + 1) | 0;
+    const a = state.gapRunA | 0;
+    const b = state.gapRunB | 0;
+    state.gapSpanLo = pass === 0 ? a : (rc - b) | 0;
+    state.gapSpanHi = pass === 0 ? (b - 1) | 0 : (rc - 1 - a) | 0;
+    return 1;
+  }
   return 0;
 }
 
@@ -1237,6 +1671,13 @@ export function decodeCode128FromRuns(runWidthsQ8, runIsBar, runCount, state) {
   const second = tryDecodeDirection(runWidthsQ8, runIsBar, runCount, -firstDir, state, 0);
   if (second === 2) return 2;
 
+  // GR (`gapRepair`): plain (and checksumRepair) decode failed both ways: try bounded gap re-segmentation
+  if ((state.flags & FLAG_GAP_REPAIR) !== 0 && gapRepairRuns(runWidthsQ8, runIsBar, runCount, state) === 1) {
+    state.spanRunA = state.gapSpanLo;
+    state.spanRunB = state.gapSpanHi;
+    return 2;
+  }
+
   return state.stopFound;
 }
 
@@ -1268,6 +1709,24 @@ export function decodeAllCode128FromRuns(runWidthsQ8, runIsBar, runCount, state)
 
   tryDecodeDirection(runWidthsQ8, runIsBar, rc, 1, state, 1);
   tryDecodeDirection(runWidthsQ8, runIsBar, rc, -1, state, 1);
+  // GR (`gapRepair`): no plain hit on this scanline: try bounded gap re-segmentation and bank it as one hit
+  if (state.hitCount === 0 && (state.flags & FLAG_GAP_REPAIR) !== 0 &&
+      gapRepairRuns(runWidthsQ8, runIsBar, rc, state) === 1) {
+    const payloadLen = state.payloadLen | 0;
+    for (let k = 0; k < payloadLen; k++) state.hitPayloads[k] = state.payloadBytes[k];
+    state.hitPayloadLens[0] = payloadLen;
+    const symCount = state.symbolCount | 0;
+    for (let k = 0; k < symCount; k++) state.hitSymbols[k] = state.symbols[k];
+    state.hitSymbolCounts[0] = symCount;
+    state.hitMinConf[0] = state.minConfQ10;
+    state.hitRepaired[0] = 3;
+    state.hitRepairPos0[0] = state.repairPos0;
+    state.hitRepairPos1[0] = state.repairPos1;
+    state.hitStartPx[0] = pref[state.gapSpanLo] / 256.0;
+    state.hitEndPx[0] = pref[state.gapSpanHi + 1] / 256.0;
+    state.hitCount = 1;
+    state.repaired = 0;
+  }
   return state.hitCount;
 }
 
