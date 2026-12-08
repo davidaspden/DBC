@@ -31,7 +31,7 @@ import {
   DEFAULT_RES_PRESET,
 } from './camera.js';
 import { ROI_CONFIDENCE_THRESHOLD } from './worker/roi.js';
-import { isOn, setFlag, describe, toWorkerMask, resetToDefaults } from './flags.js?v=20';
+import { isOn, setFlag, describe, toWorkerMask, resetToDefaults, FLAG_DEFS } from './flags.js?v=20';
 import { describeSimFlags, setSimFlag } from './sim/simflags.js';
 import { mountDebugPanel } from './ui/debug-panel.js?v=21';
 import { createRepairView, noteRepairMessage, drawRepairMarker } from './util/repair-stats.js';
@@ -1981,8 +1981,8 @@ els.btnStart.addEventListener('click', () => {
   }
 });
 
-els.btnRes.addEventListener('click', () => {
-  app.targetPreset = cycleResPreset(app.targetPreset);
+function applyResPreset(preset) {
+  app.targetPreset = preset;
   if (app.targetPreset === '4K' && !app.cropAtSourceEnabled) {
     setStatus(app.state, '4K works best with cropAtSource flag enabled (to stay <= 33 ms)');
   }
@@ -1993,7 +1993,16 @@ els.btnRes.addEventListener('click', () => {
     stopScanning();
     startScanning(curId);
   }
-});
+}
+els.btnRes.addEventListener('click', () => applyResPreset(cycleResPreset(app.targetPreset)));
+
+// Sweep test (tape fold): capture at 1080p while it is on so the frame rate holds up, then put the old preset back
+let sweepPrevPreset = null;
+function setSweepCapture(on) {
+  if (on) sweepPrevPreset = app.targetPreset;
+  const want = on ? '1080p' : sweepPrevPreset;
+  if (want && want !== app.targetPreset) applyResPreset(want);
+}
 
 els.btnSwitchCam.addEventListener('click', () => {
   if (app.videoDevices.length < 2) return;
@@ -2289,6 +2298,15 @@ app.tape = mountTapePanel(document.getElementById('tape-help-root'), {
   document,
   page: 'index',
   fabHost: document.getElementById('rec-slot'), // REC sits in the control row (not floating over the camera)
+  sweep: {
+    defs: FLAG_DEFS,
+    describeFlags: describe,
+    setFlag,
+    toWorkerMask,
+    onFlagChange: (name, enabled) => { applyLiveFlagSideEffects(name, enabled); if (app.debugPanel) app.debugPanel.refresh(); },
+    getTrack: () => (app.camera ? app.camera.track : null),
+    setCapture1080: setSweepCapture,
+  },
   enabled: app.tapeRecordEnabled,
   compactDefault: isOn('tapeCompact'),
   getMeta: () => { app.spanDist.reset(); return { workerFlags: toWorkerMask(), userAgent: navigator.userAgent }; }, // called once when a tape starts

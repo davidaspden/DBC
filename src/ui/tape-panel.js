@@ -17,6 +17,10 @@ import { buildPlainTapeSidecar } from '../tape/sidecar.js';
 import { collectRepairTags, accumulateRepairTags } from '../util/repair-stats.js';
 import { mountTapeHelp } from './tape-help.js';
 import { rememberFold } from './fold-memory.js?v=1';
+import {
+  SWEEP_MS, SWEEP_CAPTURE_PRESET, sweepStem, applySweepConfig, restoreFlags, snapshotFlags, createSweepCounter,
+  cameraSnapshot, buildSweepBlock, formatSweepResult,
+} from './sweep-test.js?v=1';
 
 export const TAPE_QUICK_HOWTO = [
   'Tap ● REC, sweep the wall slowly for about a second, tap ■ Stop.',
@@ -66,6 +70,7 @@ export function createTapeSession({ page = 'index', caps = TAPE_CAPS, onUpdate =
   let lastUpdate = 0;
   const payloads = new Set();
   const repairs = new Map();
+  let reads = 0; // decoded labels summed over the recorded frames (a label seen in 5 frames is 5 reads)
   const pendingPushes = new Set(); // in-flight gzip pushes, awaited before export
 
   function start({ compact: wantCompact = false, meta = {} } = {}) {
@@ -78,6 +83,7 @@ export function createTapeSession({ page = 'index', caps = TAPE_CAPS, onUpdate =
     rec.start();
     payloads.clear();
     repairs.clear();
+    reads = 0;
     inFlight = 0;
     startedAt = now();
     recording = true;
@@ -112,6 +118,7 @@ export function createTapeSession({ page = 'index', caps = TAPE_CAPS, onUpdate =
     const dets = Array.isArray(msg.detections) ? msg.detections : [];
     const det = dets.length > 0 ? dets.map((d) => d.payload).filter(Boolean) : (msg.payload ? [msg.payload] : []);
     for (let i = 0; i < det.length; i++) payloads.add(det[i]);
+    reads += det.length;
     const repairRows = collectRepairTags(dets);
     accumulateRepairTags(repairs, repairRows);
     const live = {
@@ -169,10 +176,11 @@ export function createTapeSession({ page = 'index', caps = TAPE_CAPS, onUpdate =
     wantsRois: () => recording && compact,
     payloads,
     repairs,
+    readCount: () => reads,
     exportBytes: () => (rec ? rec.exportBytes() : null),
     /** Resolves once every frame offered before now is stored (call before exportBytes). */
     whenIdle: () => Promise.all([...pendingPushes]).then(() => undefined),
-    discard: () => { rec = null; recording = false; payloads.clear(); repairs.clear(); },
+    discard: () => { rec = null; recording = false; payloads.clear(); repairs.clear(); reads = 0; },
   };
 }
 
@@ -208,6 +216,11 @@ const CSS = `
 .dbc-tp-share{background:#0ea5e9;color:#fff}
 .dbc-tp-dl{background:#22c55e;color:#04210f}
 .dbc-tp-discard{background:#334155;color:#e2e8f0;flex:0 0 28%!important}
+.dbc-tp-sweep-res{position:fixed;left:8px;right:8px;top:calc(env(safe-area-inset-top,0px) + 6px);z-index:2147483001;padding:7px 10px;border-radius:10px;background:rgba(6,40,24,.94);border:1px solid #22c55e;color:#dcfce7;font:700 12px/1.35 system-ui,sans-serif;box-shadow:0 4px 16px rgba(0,0,0,.5)}
+.dbc-tp-sweep-res small{display:block;font-weight:500;color:#86efac}
+.dbc-tp-fab.sweep{background:#7c3aed}
+.dbc-tp-sweepbox{margin-top:6px;padding-top:6px;border-top:1px solid rgba(148,163,184,.25)}
+.dbc-tp-sweepbox button{min-height:30px;padding:0 10px;border-radius:8px;border:1px solid rgba(148,163,184,.35);background:rgba(30,41,59,.92);color:#f8fafc;font:700 11px system-ui,sans-serif}
 @keyframes dbcTpBlink{50%{opacity:0}}
 @keyframes dbcTpPulse{50%{box-shadow:inset 0 0 0 6px #f87171,inset 0 0 70px rgba(239,68,68,.75)}}
 `;
@@ -296,6 +309,14 @@ export function mountTapePanel(root, opts = {}) {
   let glow = null;
   let sheet = null;
   let pending = null; // { bytes, stem, stats } after stop
+  // Sweep test (default off; opts.sweep wires the page's flags, camera and 1080p capture)
+  const sw = opts.sweep && enabled ? opts.sweep : null;
+  let sweepOn = false;
+  let sweepRun = null; // { cfg, run, stem, t0, last, w, h, fps } while a 1 s run is recording
+  let sweepSnap = null; // flags before the mode was switched on
+  let sweepStrip = null;
+  const sweepLog = [];
+  const sweepCounter = sw ? createSweepCounter(opts.storage) : null;
 
   const session = createTapeSession({
     page,
@@ -345,6 +366,33 @@ export function mountTapePanel(root, opts = {}) {
   }
   showState();
   hbody.appendChild(row);
+  let sweepChk = null;
+  if (sw) {
+    const box = el(doc, 'div', 'dbc-tp-sweepbox');
+    const lab = el(doc, 'label');
+    sweepChk = el(doc, 'input');
+    sweepChk.type = 'checkbox';
+    sweepChk.checked = false; // always off after a reload
+    sweepChk.addEventListener('change', () => setSweep(sweepChk.checked === true));
+    lab.appendChild(sweepChk);
+    lab.appendChild(el(doc, 'span', '', 'Sweep test: 1 s runs, alternating flags off / Monday on, auto-saved (1080p)'));
+    box.appendChild(lab);
+    const r2 = el(doc, 'div', 'dbc-tp-row');
+    const bReset = el(doc, 'button', '', 'Restart at off #01');
+    bReset.type = 'button';
+    bReset.addEventListener('click', () => { sweepCounter.reset(); sweepLog.length = 0; if (sweepOn && !sweepRun) applyNextSweepConfig(); toast('Sweep numbering reset'); });
+    const bCopy = el(doc, 'button', '', 'Copy run log');
+    bCopy.type = 'button';
+    bCopy.addEventListener('click', () => {
+      const txt = sweepLog.join('\n');
+      try { if (nav && nav.clipboard && nav.clipboard.writeText) nav.clipboard.writeText(txt); } catch {}
+      toast(sweepLog.length ? `Copied ${sweepLog.length} run line(s)` : 'No sweep runs yet');
+    });
+    r2.appendChild(bReset);
+    r2.appendChild(bCopy);
+    box.appendChild(r2);
+    hbody.appendChild(box);
+  }
   howto.appendChild(hbody);
   root.appendChild(howto);
   rememberFold(howto, { storage: opts.storage });
@@ -355,7 +403,9 @@ export function mountTapePanel(root, opts = {}) {
     fab.type = 'button';
     fab.setAttribute('aria-label', 'Record floor tape');
     fab.addEventListener('click', () => {
-      if (session.isRecording()) finish('Stopped');
+      if (sweepRun) abortSweep();
+      else if (sweepOn) { if (!session.isRecording()) beginSweep(); }
+      else if (session.isRecording()) finish('Stopped');
       else if (!pending) begin();
     });
     if (opts.fabHost) {
@@ -388,10 +438,11 @@ export function mountTapePanel(root, opts = {}) {
     if (banner) banner.remove();
     if (glow) glow.remove();
     banner = null; bannerTxt = null; glow = null;
-    if (fab) { fab.classList.remove('rec'); fab.textContent = '● REC'; }
+    if (fab) { fab.classList.remove('rec'); fab.textContent = sweepOn && sweepCounter ? sweepLabel() : '● REC'; }
   }
 
   function finish(why, stIn) {
+    if (sweepRun) { finishSweep(); return; }
     const st = stIn || session.stop();
     clearRecUi();
     if (!st || st.frameCount === 0) {
@@ -494,12 +545,151 @@ export function mountTapePanel(root, opts = {}) {
     session.discard();
   }
 
+  // ---- Sweep test ---------------------------------------------------------------------------------
+  const pad2s = (n) => String(n).padStart(2, '0');
+  function sweepLabel() { const n = sweepCounter.peek(); return `● ${n.cfg} #${pad2s(n.run)}`; }
+  const sweepFlagDeps = () => ({ defs: sw.defs, describeFlags: sw.describeFlags, setFlag: sw.setFlag, onChange: sw.onFlagChange || null });
+
+  /** Sets the flags for the NEXT run now (so they are live while you aim) and shows it on the button. */
+  function applyNextSweepConfig() {
+    const n = sweepCounter.peek();
+    applySweepConfig(n.cfg, sweepFlagDeps());
+    if (fab && !session.isRecording()) { fab.textContent = sweepLabel(); fab.classList.add('sweep'); }
+  }
+
+  function setSweep(on) {
+    if (!sw || on === sweepOn) return;
+    if (on) {
+      if (session.isRecording() || pending) { if (sweepChk) sweepChk.checked = false; toast('Finish the current tape first'); return; }
+      sweepSnap = snapshotFlags(sw.describeFlags);
+      sweepOn = true;
+      if (typeof sw.setCapture1080 === 'function') sw.setCapture1080(true);
+      applyNextSweepConfig();
+      toast(`Sweep test on: tap ${sweepLabel()} to record ${SWEEP_MS / 1000} s at ${SWEEP_CAPTURE_PRESET}`);
+    } else {
+      if (sweepRun) abortSweep();
+      sweepOn = false;
+      if (sweepSnap) restoreFlags(sweepSnap, sweepFlagDeps());
+      sweepSnap = null;
+      if (typeof sw.setCapture1080 === 'function') sw.setCapture1080(false);
+      if (sweepStrip) { sweepStrip.remove(); sweepStrip = null; }
+      if (fab) { fab.classList.remove('sweep'); fab.textContent = '● REC'; }
+      toast('Sweep test off: flags restored');
+    }
+  }
+
+  function beginSweep() {
+    if (sweepStrip) { sweepStrip.remove(); sweepStrip = null; }
+    const n = sweepCounter.peek();
+    const base = typeof opts.getMeta === 'function' ? (opts.getMeta() || {}) : {};
+    sweepRun = { cfg: n.cfg, run: n.run, stem: sweepStem(page, n.cfg, n.run), t0: -1, last: -1, w: 0, h: 0, fps: null };
+    session.start({ compact: false, meta: { ...base, sweep: { config: n.cfg, run: n.run, targetMs: SWEEP_MS } } });
+    fab.classList.add('rec');
+    fab.textContent = '■ abort';
+    glow = el(doc, 'div', 'dbc-tp-glow');
+    banner = el(doc, 'div', 'dbc-tp-banner');
+    banner.appendChild(el(doc, 'span', 'dot'));
+    bannerTxt = el(doc, 'span', 'txt', `SWEEP ${n.cfg} #${pad2s(n.run)} · hold the sweep…`);
+    banner.appendChild(bannerTxt);
+    const stopBtn = el(doc, 'button', '', 'Abort');
+    stopBtn.type = 'button';
+    stopBtn.addEventListener('click', () => abortSweep());
+    banner.appendChild(stopBtn);
+    doc.body.appendChild(glow);
+    doc.body.appendChild(banner);
+    // frames drive the 1.0 s clock (see offerFrameSweep); this only covers a camera that stops delivering
+    sweepRun.guard = setTimeout(() => { if (sweepRun) finishSweep(); }, SWEEP_MS + 2500);
+  }
+
+  function abortSweep() {
+    if (!sweepRun) return;
+    clearTimeout(sweepRun.guard);
+    sweepRun = null;
+    session.stop();
+    session.discard();
+    clearRecUi();
+    toast('Sweep run aborted (not saved, number kept)');
+  }
+
+  /** Wraps `session.offerFrame`: starts the clock at the first frame and ends the run on the first frame at/after 1.0 s. */
+  function offerFrameSweep(f) {
+    const r = sweepRun;
+    if (!r) return session.offerFrame(f);
+    const t = (f.msg && (f.msg.tFrameMs || 0)) || (typeof performance !== 'undefined' ? performance.now() : Date.now());
+    const ok = session.offerFrame(f);
+    if (ok) {
+      if (r.t0 < 0) r.t0 = t;
+      r.last = t;
+      r.w = f.msg.frameW | 0; r.h = f.msg.frameH | 0;
+      if (typeof f.fps === 'number') r.fps = f.fps;
+      if (t - r.t0 >= SWEEP_MS) finishSweep();
+    }
+    return ok;
+  }
+
+  async function finishSweep() {
+    const r = sweepRun;
+    if (!r) return;
+    sweepRun = null;
+    clearTimeout(r.guard);
+    session.stop();
+    clearRecUi();
+    await session.whenIdle(); // the last frames are still being gzipped: read the stats only once they are stored
+    const st = session.stats();
+    if (!st || st.frameCount === 0) { session.discard(); toast('Sweep run: no frames recorded (number kept)'); return; }
+    const bytes = session.exportBytes();
+    const extras = typeof opts.getSidecarExtras === 'function' ? (opts.getSidecarExtras() || {}) : {};
+    const camera = cameraSnapshot(typeof sw.getTrack === 'function' ? sw.getTrack() : null, r.w ? { frameWidth: r.w, frameHeight: r.h } : null);
+    if (!camera.width && r.w) { camera.width = r.w; camera.height = r.h; }
+    const durMs = st.durationMs || 0;
+    const block = buildSweepBlock({
+      page, cfg: r.cfg, run: r.run, stem: r.stem,
+      flags: snapshotFlags(sw.describeFlags), workerMask: typeof sw.toWorkerMask === 'function' ? sw.toWorkerMask() : 0,
+      fpsRecorded: durMs > 0 ? Math.round(((st.frameCount - 1) / (durMs / 1000)) * 10) / 10 : null,
+      fpsLive: r.fps, camera, reads: session.readCount(), unique: session.payloads.size,
+      durationMs: durMs, frames: st.frameCount, distanceIn: extras.distanceIn || null,
+      autoD: extras.autoD || null,
+    });
+    const sidecar = buildPlainTapeSidecar({
+      payloads: session.payloads, repairs: session.repairs, repairStats: extras.repairStats || null,
+      device: (nav && nav.userAgent) || '', lighting: '', distanceIn: extras.distanceIn || null,
+      orientation: extras.orientation || 'ladder', notes: `sweep ${r.cfg} #${pad2s(r.run)}`, tapeFilename: `${r.stem}.dbct`,
+    });
+    sidecar.tapeStats = {
+      compact: st.compact, frames: st.frameCount, offeredFrames: st.offeredFrames, skippedFrames: st.skippedFrames,
+      bytes: st.storedBytes, durationMs: st.durationMs, capReason: st.capReason || null,
+    };
+    sidecar.sweep = block;
+    const json = `${JSON.stringify(sidecar, null, 2)}\n`;
+    downloadBlob(doc, new Blob([bytes], { type: 'application/octet-stream' }), `${r.stem}.dbct`);
+    setTimeout(() => downloadBlob(doc, new Blob([json], { type: 'application/json' }), `${r.stem}.json`), 400);
+    const ids = [...session.payloads];
+    session.discard();
+    const line = formatSweepResult(block, ids);
+    sweepLog.push(line);
+    sweepCounter.complete();
+    if (sweepOn) {
+      showSweepResult(line, `${r.stem}.dbct + .json downloaded`);
+      applyNextSweepConfig(); // next config is live while you line up the next sweep
+    }
+    toast(line);
+  }
+
+  function showSweepResult(line, sub) {
+    if (sweepStrip) sweepStrip.remove();
+    sweepStrip = el(doc, 'div', 'dbc-tp-sweep-res', line);
+    sweepStrip.appendChild(el(doc, 'small', '', `${sub} · next: ${sweepLabel().slice(2)} · tap to hide`));
+    sweepStrip.addEventListener('click', () => { if (sweepStrip) sweepStrip.remove(); sweepStrip = null; });
+    doc.body.appendChild(sweepStrip);
+  }
+
   function api() {
     return {
       isRecording: () => session.isRecording(),
       wantsRois: () => session.wantsRois(),
-      offerFrame: (f) => session.offerFrame(f),
-      stop: () => { if (session.isRecording()) finish('Stopped'); },
+      offerFrame: (f) => (sweepRun ? offerFrameSweep(f) : session.offerFrame(f)),
+      stop: () => { if (sweepRun) abortSweep(); else if (session.isRecording()) finish('Stopped'); },
+      sweepActive: () => sweepOn,
       session,
       enabled,
     };
