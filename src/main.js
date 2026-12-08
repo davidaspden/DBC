@@ -31,9 +31,9 @@ import {
   DEFAULT_RES_PRESET,
 } from './camera.js';
 import { ROI_CONFIDENCE_THRESHOLD } from './worker/roi.js';
-import { isOn, setFlag, describe, toWorkerMask, resetToDefaults } from './flags.js?v=21';
+import { isOn, setFlag, describe, toWorkerMask, resetToDefaults } from './flags.js?v=23';
 import { describeSimFlags, setSimFlag } from './sim/simflags.js';
-import { mountDebugPanel } from './ui/debug-panel.js?v=22';
+import { mountDebugPanel } from './ui/debug-panel.js?v=24';
 import { createRepairView, noteRepairMessage, drawRepairMarker } from './util/repair-stats.js';
 import { bindDebugPipeline, ensureDebugPipelineStyles, renderDebugPipeline } from './ui/debug-pipeline.js?v=13';
 import { mountTapePanel } from './ui/tape-panel.js?v=21';

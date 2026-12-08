@@ -36,6 +36,7 @@ import {
   FLAG_BLUR_EDGES,
   FLAG_MATCH_FILTER,
   FLAG_BAR_BLOOM,
+  FLAG_TWO_BANKS,
 } from './flagbits.js';
 import {
   MAX_SCANLINES,
@@ -61,6 +62,11 @@ import {
   verifyCode128Checksum,
   decodeCode128SymbolsToBytes,
   REPAIR_WEAK_Q10,
+  twoBanksLineReset,
+  twoBanksResetBanks,
+  twoBanksHarvestRuns,
+  twoBanksStoreLine,
+  twoBanksStitch,
 } from './decoders/code128.js';
 
 export const SYMBOLOGY_NONE = 0;
@@ -96,6 +102,12 @@ export function createConsensusState() {
     slotGapPos: new Int8Array(MAX_EXACT_SLOTS),
     slotGapIndep: new Uint8Array(MAX_EXACT_SLOTS),
     slotOtherRepair: new Uint8Array(MAX_EXACT_SLOTS),
+    // TB (`twoBanks`): stitched votes on the slot, union bitmask of the scanlines they used, and independent support
+    // (a stitch from a disjoint pair of lines, or an R1/R2/GR vote). Only written when a tag-4 vote exists.
+    slotTbVotes: new Uint8Array(MAX_EXACT_SLOTS),
+    slotTbMask: new Uint16Array(MAX_EXACT_SLOTS),
+    slotTbIndep: new Uint8Array(MAX_EXACT_SLOTS),
+    tbCurMask: 0,       // scanline bitmask of the tag-4 vote being booked (set by the caller)
     lastVoteSlot: 0,
     slotMinX: new Float32Array(MAX_EXACT_SLOTS),
     slotMinY: new Float32Array(MAX_EXACT_SLOTS),
@@ -158,8 +170,20 @@ export function noteSlotRepairVote(cState, s, tag, pos0, pos1, isNew, minConf) {
     cState.slotGapPos[s] = -1;
     cState.slotGapIndep[s] = 0;
     cState.slotOtherRepair[s] = 0;
+    cState.slotTbVotes[s] = 0;
+    cState.slotTbMask[s] = 0;
+    cState.slotTbIndep[s] = 0;
   }
-  if (tag === 3) {
+  if (tag === 4) {
+    // TB: a stitch from a pair of scanlines disjoint from every earlier stitch, or any R1/R2/GR vote, is independent
+    // support; a TB vote is in turn independent support for a GR vote (different lines, different mechanism)
+    const mask = cState.tbCurMask | 0;
+    if (cState.slotTbVotes[s] !== 0 && (cState.slotTbMask[s] & mask) === 0) cState.slotTbIndep[s] = 1;
+    cState.slotTbMask[s] = cState.slotTbMask[s] | mask;
+    if (cState.slotOtherRepair[s] !== 0) cState.slotTbIndep[s] = 1;
+    if (cState.slotGapVotes[s] !== 0) { cState.slotGapIndep[s] = 1; cState.slotTbIndep[s] = 1; }
+    if (cState.slotTbVotes[s] < 255) cState.slotTbVotes[s] = (cState.slotTbVotes[s] + 1) | 0;
+  } else if (tag === 3) {
     // GR: a second gap fix at a different symbol position (independent fault) or any R1/R2 vote is independent support
     if (cState.slotGapVotes[s] === 0) cState.slotGapPos[s] = pos0;
     else if (cState.slotGapPos[s] !== pos0) cState.slotGapIndep[s] = 1;
@@ -169,6 +193,8 @@ export function noteSlotRepairVote(cState, s, tag, pos0, pos1, isNew, minConf) {
     cState.slotOtherRepair[s] = 1;
     if (cState.slotGapVotes[s] !== 0) cState.slotGapIndep[s] = 1;
   }
+  if (tag !== 0 && tag !== 4 && cState.slotTbVotes[s] !== 0) cState.slotTbIndep[s] = 1;
+  if (tag === 3 && cState.slotTbVotes[s] !== 0) cState.slotGapIndep[s] = 1;
   if (tag === 0) {
     if (cState.slotPlain[s] < 255) cState.slotPlain[s] = (cState.slotPlain[s] + 1) | 0;
     if (minConf >= REPAIR_WEAK_Q10 && cState.slotPlainClean[s] < 255) cState.slotPlainClean[s] = (cState.slotPlainClean[s] + 1) | 0;
@@ -192,6 +218,9 @@ export function slotLocked(cState, s) {
   // GR (`gapRepair`): gap-repaired votes alone lock only with independent support (a plain read of the same payload,
   // an R1/R2 read, or a second gap fix at a different position); the same fault repeated on correlated scanlines never locks
   if ((cState.slotGapVotes[s] | 0) !== 0 && (cState.slotPlain[s] | 0) === 0 && cState.slotGapIndep[s] === 0) return false;
+  // TB (`twoBanks`): stitched votes alone lock only with independent support (a plain read, an R1/R2/GR read, or a
+  // second stitch from a pair of scanlines disjoint from the first); repeated stitches sharing a line never lock
+  if ((cState.slotTbVotes[s] | 0) !== 0 && (cState.slotPlain[s] | 0) === 0 && cState.slotTbIndep[s] === 0) return false;
   return true;
 }
 
@@ -749,6 +778,7 @@ export function runScanlineConsensus(luma, width, height, hasRoi, scanState, cSt
   const useModuleEst = (flags & FLAG_MODULE_EST) !== 0;
   const useBlurEdges = (flags & FLAG_BLUR_EDGES) !== 0;
   const useMatchFilter = (flags & FLAG_MATCH_FILTER) !== 0;
+  const tbOn = (flags & FLAG_TWO_BANKS) !== 0; // TB (`twoBanks`)
   if (useModuleEst || useMatchFilter) {
     scanState.roiMajorLen = hasRoi === 1 ? (result.roiMajorLen | 0) : 0;
   }
@@ -761,10 +791,12 @@ export function runScanlineConsensus(luma, width, height, hasRoi, scanState, cSt
   c128.flags = flags;
   c128.cribMatched = 0;
   c128.mfValid = 0;
+  if (tbOn) twoBanksResetBanks(c128);
 
   // Tier A: Sample & decode scanlines center-outward with immediate early-exit on consensus >= 2
   for (let i = 0; i < lineCount; i++) {
     cState.lineCribMatched[i] = 0;
+    if (tbOn) twoBanksLineReset(c128);
     const len = sampleScanlineLuma(luma, width, scanState, i);
     const lumaOffset = Math.imul(i, MAX_SCANLINE_LEN);
     if (useIllum) {
@@ -810,6 +842,7 @@ export function runScanlineConsensus(luma, width, height, hasRoi, scanState, cSt
     let status = 0;
     if (runCount >= 25) {
       status = decodeCode128FromRuns(scanState.runWidthsQ8, scanState.runIsBar, runCount, c128);
+      if (tbOn && status < 2) twoBanksHarvestRuns(scanState.runWidthsQ8, scanState.runIsBar, runCount, c128, scanState.runOriginQ8);
     }
 
     // Secondary complementary extractor pass
@@ -821,6 +854,7 @@ export function runScanlineConsensus(luma, width, height, hasRoi, scanState, cSt
       if (runCount2 >= 25) {
         if (useMatchFilter) c128.mfRunOriginQ8 = scanState.runOriginQ8;
         const status2 = decodeCode128FromRuns(scanState.runWidthsQ8, scanState.runIsBar, runCount2, c128);
+        if (tbOn && status2 < 2) twoBanksHarvestRuns(scanState.runWidthsQ8, scanState.runIsBar, runCount2, c128, scanState.runOriginQ8);
         if (status2 > status) status = status2;
       }
     }
@@ -832,6 +866,7 @@ export function runScanlineConsensus(luma, width, height, hasRoi, scanState, cSt
         if (rcBloom >= 25) {
           if (useMatchFilter) c128.mfRunOriginQ8 = scanState.runOriginQ8;
           const statusB = decodeCode128FromRuns(scanState.runWidthsQ8, scanState.runIsBar, rcBloom, c128);
+          if (tbOn && statusB < 2) twoBanksHarvestRuns(scanState.runWidthsQ8, scanState.runIsBar, rcBloom, c128, scanState.runOriginQ8);
           if (statusB > status) status = statusB;
         }
       }
@@ -850,6 +885,7 @@ export function runScanlineConsensus(luma, width, height, hasRoi, scanState, cSt
         if (rcBlur >= 25) {
           if (useMatchFilter) c128.mfRunOriginQ8 = scanState.runOriginQ8;
           const status3 = decodeCode128FromRuns(scanState.runWidthsQ8, scanState.runIsBar, rcBlur, c128);
+          if (tbOn && status3 < 2) twoBanksHarvestRuns(scanState.runWidthsQ8, scanState.runIsBar, rcBlur, c128, scanState.runOriginQ8);
           if (status3 > status) status = status3;
         }
         if (status < 2 && (scanState.edgeCountB | 0) >= 24) {
@@ -857,6 +893,7 @@ export function runScanlineConsensus(luma, width, height, hasRoi, scanState, cSt
           if (rcBlur >= 25) {
             if (useMatchFilter) c128.mfRunOriginQ8 = scanState.runOriginQ8;
             const status4 = decodeCode128FromRuns(scanState.runWidthsQ8, scanState.runIsBar, rcBlur, c128);
+            if (tbOn && status4 < 2) twoBanksHarvestRuns(scanState.runWidthsQ8, scanState.runIsBar, rcBlur, c128, scanState.runOriginQ8);
             if (status4 > status) status = status4;
           }
         }
@@ -875,6 +912,12 @@ export function runScanlineConsensus(luma, width, height, hasRoi, scanState, cSt
       cState.lineCribStartPxQ8[i] = c128.mfStartPosQ8;
       cState.lineCribErrQ8[i] = ((1024 - anchorScore) << 1) | 0;
       cState.lineCribDir[i] = c128.mfDir;
+    }
+
+    // TB (`twoBanks`): a scanline that read nothing banks its trusted prefix / suffix for cross-line stitching
+    if (tbOn && status < 2) {
+      twoBanksStoreLine(c128, i, scanState.lineStartXQ16[i] / 65536.0, scanState.lineStartYQ16[i] / 65536.0,
+        scanState.lineStepXQ16[i] / 65536.0, scanState.lineStepYQ16[i] / 65536.0);
     }
 
     if (status === 2) {
@@ -906,6 +949,28 @@ export function runScanlineConsensus(luma, width, height, hasRoi, scanState, cSt
   // Tier C: Aligned parallel grayscale profile averaging + 1D sharpening (RoI mode)
   if (hasRoi === 1 && tryTierCProfileAveraging(scanState, cState, result) === 1) {
     return 1;
+  }
+
+  // TB (`twoBanks`): plain, R3, GR and Tiers B/C all failed: stitch banked prefixes with banked suffixes. Each passing
+  // scanline pair is one tag-4 vote; it never fast-locks and needs independent support (see slotLocked)
+  if (tbOn && twoBanksStitch(c128) === 1) {
+    const pLen = c128.payloadLen | 0;
+    for (let k = 0; k < c128.tbOutCount; k++) {
+      const lineA = c128.tbPreLine[c128.tbOutPre[k]] | 0;
+      const lineB = c128.tbSufLine[c128.tbOutSuf[k]] | 0;
+      cState.tbCurMask = ((1 << lineA) | (1 << lineB)) & 0xffff;
+      c128.repaired = 4;
+      c128.repairPos0 = c128.tbOutSeam[k];
+      c128.repairPos1 = c128.tbOutErase[k];
+      const votes = recordExactVote(cState, c128.payloadBytes, pLen);
+      if (votes >= MIN_CONSENSUS_AGREEMENT && slotLocked(cState, cState.lastVoteSlot | 0)) {
+        emitResult(result, c128.payloadBytes, pLen, c128.symbols, c128.symbolCount, votes);
+        tagResultFromVoteSlot(cState, result);
+        c128.repaired = 0;
+        return 1;
+      }
+    }
+    c128.repaired = 0;
   }
 
   return 0;
@@ -1010,6 +1075,70 @@ function recordMultiLineHit(cState, scanState, lineIdx, hitIdx) {
 }
 
 /**
+ * TB (`twoBanks`): books the k-th passing scanline pair of the accepted stitch (`c128.symbols/payloadBytes`) as one
+ * tag-4 vote, with the two lines' anchors (Start leading edge of the prefix line, Stop trailing edge of the suffix
+ * line) as its span. Zero allocations.
+ */
+function recordTwoBanksVote(cState, c128, k) {
+  const p = c128.tbOutPre[k] | 0;
+  const q = c128.tbOutSuf[k] | 0;
+  const lineA = c128.tbPreLine[p] | 0;
+  const lineB = c128.tbSufLine[q] | 0;
+  cState.tbCurMask = ((1 << lineA) | (1 << lineB)) & 0xffff;
+  const pLen = c128.payloadLen | 0;
+  const ax = c128.tbPreX[p], ay = c128.tbPreY[p];
+  const bx = c128.tbSufX[q], by = c128.tbSufY[q];
+  const loX = ax < bx ? ax : bx, hiX = ax > bx ? ax : bx;
+  const loY = ay < by ? ay : by, hiY = ay > by ? ay : by;
+  const spanPx = Math.sqrt((bx - ax) * (bx - ax) + (by - ay) * (by - ay));
+  const anchorOn = (c128.flags & FLAG_DECODE_ANCHOR) !== 0;
+  const seam = c128.tbOutSeam[k] | 0;
+  const erase = c128.tbOutErase[k] | 0;
+  const slotCount = cState.slotCount | 0;
+  for (let s = 0; s < slotCount; s++) {
+    if (cState.slotLens[s] !== pLen) continue;
+    const base = Math.imul(s, MAX_CODE128_PAYLOAD);
+    let same = 1;
+    for (let j = 0; j < pLen; j++) if (cState.slotPayloads[base + j] !== c128.payloadBytes[j]) { same = 0; break; }
+    if (same === 0) continue;
+    cState.slotVotes[s] = (cState.slotVotes[s] + 1) | 0;
+    noteSlotRepairVote(cState, s, 4, seam, erase, 0, 512);
+    if (loX < cState.slotMinX[s]) cState.slotMinX[s] = loX;
+    if (loY < cState.slotMinY[s]) cState.slotMinY[s] = loY;
+    if (hiX > cState.slotMaxX[s]) cState.slotMaxX[s] = hiX;
+    if (hiY > cState.slotMaxY[s]) cState.slotMaxY[s] = hiY;
+    cState.slotSpanSum[s] += spanPx;
+    if (anchorOn) {
+      cState.slotMidSumX[s] += (ax + bx) * 0.5;
+      cState.slotMidSumY[s] += (ay + by) * 0.5;
+      cState.slotMidN[s] = (cState.slotMidN[s] + 1) | 0;
+    }
+    return;
+  }
+  if (slotCount >= MAX_EXACT_SLOTS) return;
+  const pBase = Math.imul(slotCount, MAX_CODE128_PAYLOAD);
+  for (let j = 0; j < pLen; j++) cState.slotPayloads[pBase + j] = c128.payloadBytes[j];
+  const sCount = c128.symbolCount | 0;
+  const sBase = Math.imul(slotCount, MAX_CODE128_SYMBOLS);
+  for (let j = 0; j < sCount; j++) cState.slotSymbols[sBase + j] = c128.symbols[j];
+  cState.slotSymCounts[slotCount] = sCount;
+  cState.slotLens[slotCount] = pLen;
+  cState.slotVotes[slotCount] = 1;
+  noteSlotRepairVote(cState, slotCount, 4, seam, erase, 1, 512);
+  cState.slotLastLine[slotCount] = -1;
+  cState.slotMinX[slotCount] = loX;
+  cState.slotMinY[slotCount] = loY;
+  cState.slotMaxX[slotCount] = hiX;
+  cState.slotMaxY[slotCount] = hiY;
+  cState.slotSpanSum[slotCount] = spanPx;
+  cState.slotMidSumX[slotCount] = anchorOn ? (ax + bx) * 0.5 : 0;
+  cState.slotMidSumY[slotCount] = anchorOn ? (ay + by) * 0.5 : 0;
+  cState.slotMidN[slotCount] = anchorOn ? 1 : 0;
+  cState.lastVoteSlot = slotCount;
+  cState.slotCount = (slotCount + 1) | 0;
+}
+
+/**
  * Multi-barcode consensus engine for a single Stage 1 RoI cluster (or fallback fan):
  * Decodes ALL stacked/adjacent Code 128 barcodes crossed along the same scanlines
  * (e.g., stacked vertical cartons bridged by cardboard seams on a U-boat).
@@ -1035,6 +1164,7 @@ export function runScanlineConsensusMulti(luma, width, height, hasRoi, scanState
   const useModuleEst = (flags & FLAG_MODULE_EST) !== 0;
   const useBlurEdges = (flags & FLAG_BLUR_EDGES) !== 0;
   const useMatchFilter = (flags & FLAG_MATCH_FILTER) !== 0;
+  const tbOn = (flags & FLAG_TWO_BANKS) !== 0; // TB (`twoBanks`)
   if (useModuleEst || useMatchFilter) {
     scanState.roiMajorLen = hasRoi === 1 ? (result.roiMajorLen | 0) : 0;
   }
@@ -1049,9 +1179,11 @@ export function runScanlineConsensusMulti(luma, width, height, hasRoi, scanState
   const c128 = cState.c128;
   c128.flags = flags;
   c128.mfValid = 0;
+  if (tbOn) twoBanksResetBanks(c128);
 
   for (let i = 0; i < lineCount; i++) {
     cState.lineCribMatched[i] = 0;
+    if (tbOn) twoBanksLineReset(c128);
     const len = sampleScanlineLuma(luma, width, scanState, i);
     const lumaOffset = Math.imul(i, MAX_SCANLINE_LEN);
     if (useIllum) {
@@ -1091,6 +1223,7 @@ export function runScanlineConsensusMulti(luma, width, height, hasRoi, scanState
     let hits1 = 0;
     if (runCount1 >= 25) {
       hits1 = decodeAllCode128FromRuns(scanState.runWidthsQ8, scanState.runIsBar, runCount1, c128);
+      if (tbOn && hits1 === 0) twoBanksHarvestRuns(scanState.runWidthsQ8, scanState.runIsBar, runCount1, c128, scanState.runOriginQ8);
       captureMultiPartial(cState, hits1);
       for (let h = 0; h < hits1; h++) {
         if (useStrictPrefix && !hasTsXPrefixBytes(c128.hitPayloads, Math.imul(h, MAX_CODE128_PAYLOAD), c128.hitPayloadLens[h])) continue;
@@ -1108,6 +1241,7 @@ export function runScanlineConsensusMulti(luma, width, height, hasRoi, scanState
       if (runCount2 >= 25) {
         if (useMatchFilter) c128.mfRunOriginQ8 = scanState.runOriginQ8;
         hits2 = decodeAllCode128FromRuns(scanState.runWidthsQ8, scanState.runIsBar, runCount2, c128);
+        if (tbOn && hits2 === 0) twoBanksHarvestRuns(scanState.runWidthsQ8, scanState.runIsBar, runCount2, c128, scanState.runOriginQ8);
         captureMultiPartial(cState, hits2);
         for (let h = 0; h < hits2; h++) {
           if (useStrictPrefix && !hasTsXPrefixBytes(c128.hitPayloads, Math.imul(h, MAX_CODE128_PAYLOAD), c128.hitPayloadLens[h])) continue;
@@ -1124,6 +1258,7 @@ export function runScanlineConsensusMulti(luma, width, height, hasRoi, scanState
         if (rcBloom >= 25) {
           if (useMatchFilter) c128.mfRunOriginQ8 = scanState.runOriginQ8;
           hitsBloom = decodeAllCode128FromRuns(scanState.runWidthsQ8, scanState.runIsBar, rcBloom, c128);
+          if (tbOn && hitsBloom === 0) twoBanksHarvestRuns(scanState.runWidthsQ8, scanState.runIsBar, rcBloom, c128, scanState.runOriginQ8);
           captureMultiPartial(cState, hitsBloom);
           for (let h = 0; h < hitsBloom; h++) {
             if (useStrictPrefix && !hasTsXPrefixBytes(c128.hitPayloads, Math.imul(h, MAX_CODE128_PAYLOAD), c128.hitPayloadLens[h])) continue;
@@ -1134,6 +1269,7 @@ export function runScanlineConsensusMulti(luma, width, height, hasRoi, scanState
     }
 
     // BL2 (`blurEdges`): Fallback-only LoG + proximity fusion when primary + secondary miss
+    let lineHits = (hits1 + hits2 + hitsBloom) | 0;
     if (useBlurEdges && hits1 === 0 && hits2 === 0 && hitsBloom === 0) {
       scanState.blurFallbackTriggered = (scanState.blurFallbackTriggered + 1) | 0;
       let rcBlur = extractRunsBlurResilient(lumaBank, lumaOffset, len, scanState, 1, 0);
@@ -1141,6 +1277,7 @@ export function runScanlineConsensusMulti(luma, width, height, hasRoi, scanState
       if (rcBlur >= 25) {
         if (useMatchFilter) c128.mfRunOriginQ8 = scanState.runOriginQ8;
         hits3 = decodeAllCode128FromRuns(scanState.runWidthsQ8, scanState.runIsBar, rcBlur, c128);
+        if (tbOn) { lineHits = (lineHits + hits3) | 0; if (hits3 === 0) twoBanksHarvestRuns(scanState.runWidthsQ8, scanState.runIsBar, rcBlur, c128, scanState.runOriginQ8); }
         captureMultiPartial(cState, hits3);
         for (let h = 0; h < hits3; h++) {
           if (useStrictPrefix && !hasTsXPrefixBytes(c128.hitPayloads, Math.imul(h, MAX_CODE128_PAYLOAD), c128.hitPayloadLens[h])) continue;
@@ -1152,6 +1289,7 @@ export function runScanlineConsensusMulti(luma, width, height, hasRoi, scanState
         if (rcBlur >= 25) {
           if (useMatchFilter) c128.mfRunOriginQ8 = scanState.runOriginQ8;
           const hits4 = decodeAllCode128FromRuns(scanState.runWidthsQ8, scanState.runIsBar, rcBlur, c128);
+          if (tbOn) { lineHits = (lineHits + hits4) | 0; if (hits4 === 0) twoBanksHarvestRuns(scanState.runWidthsQ8, scanState.runIsBar, rcBlur, c128, scanState.runOriginQ8); }
           captureMultiPartial(cState, hits4);
           for (let h = 0; h < hits4; h++) {
             if (useStrictPrefix && !hasTsXPrefixBytes(c128.hitPayloads, Math.imul(h, MAX_CODE128_PAYLOAD), c128.hitPayloadLens[h])) continue;
@@ -1172,6 +1310,12 @@ export function runScanlineConsensusMulti(luma, width, height, hasRoi, scanState
       cState.lineCribStartPxQ8[i] = c128.mfStartPosQ8;
       cState.lineCribErrQ8[i] = ((1024 - anchorScore) << 1) | 0;
       cState.lineCribDir[i] = c128.mfDir;
+    }
+
+    // TB (`twoBanks`): a scanline that read nothing banks its trusted prefix / suffix for cross-line stitching
+    if (tbOn && lineHits === 0) {
+      twoBanksStoreLine(c128, i, scanState.lineStartXQ16[i] / 65536.0, scanState.lineStartYQ16[i] / 65536.0,
+        scanState.lineStepXQ16[i] / 65536.0, scanState.lineStepYQ16[i] / 65536.0);
     }
 
     // Fast early exit for normal single-barcode clusters once a payload reaches >= 2 votes
@@ -1213,6 +1357,9 @@ export function runScanlineConsensusMulti(luma, width, height, hasRoi, scanState
       cState.slotGapVotes[0] = 0;
       cState.slotGapIndep[0] = 0;
       cState.slotOtherRepair[0] = 0;
+      cState.slotTbVotes[0] = 0;
+      cState.slotTbMask[0] = 0;
+      cState.slotTbIndep[0] = 0;
       cState.slotMinX[0] = result.roiX;
       cState.slotMinY[0] = result.roiY;
       cState.slotMaxX[0] = result.roiX + result.roiW;
@@ -1259,6 +1406,17 @@ export function runScanlineConsensusMulti(luma, width, height, hasRoi, scanState
       }
       cState.slotCount = 1;
       return 1;
+    }
+  }
+
+  // TB (`twoBanks`): plain, R3, GR and Tier C failed on this cluster (or, on a merged multi-label cluster, on the lines
+  // that read nothing): stitch banked prefixes with banked suffixes; each passing scanline pair is one tag-4 vote
+  if (tbOn && (lockedCount === 0 || isMergedCluster) && twoBanksStitch(c128) === 1) {
+    for (let k = 0; k < c128.tbOutCount; k++) recordTwoBanksVote(cState, c128, k);
+    c128.repaired = 0;
+    lockedCount = 0;
+    for (let s = 0; s < cState.slotCount; s++) {
+      if (slotLocked(cState, s)) lockedCount++;
     }
   }
 

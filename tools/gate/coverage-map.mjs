@@ -510,6 +510,13 @@ export const PRODUCT_FLAG_COVERAGE = Object.freeze({
     planned: 'GR',
     reason: 'Bidirectional gap re-segmentation of split / merged / spurious runs (default off, tag 3, never fast-locks, needs independent support); dedicated GR unit test with split/merge/thin recovery, flag-off bit-identity, random-garbage and wrong-payload FP stress and the consensus lock rule.',
   },
+  twoBanks: {
+    registry: 'product',
+    scenarios: [],
+    tests: [{ file: 'tests/two-banks.test.js' }, { file: 'tests/flags.test.js' }],
+    planned: 'TB',
+    reason: 'Cross-scanline stitch of a trusted Start+tsX prefix and a trusted check+Stop suffix from two lines of one detection (default off, tag 4, never fast-locks, needs independent support); dedicated TB unit test with half/half and reversed stitches, overlap-conflict / no-coverage / ambiguity / geometry rejects, the 1-erasure solve, random-bank FP stress, flag-off identity, the lock rule and a heap check.',
+  },
   flowSeed: {
     registry: 'product',
     scenarios: [],

@@ -62,7 +62,7 @@ test('sim.html: every preset still resolves to applyResolution and no preset cod
 });
 
 test('sim.html: shared flag presets + debug card wired to the sim worker output', () => {
-  assert.match(script, /import \{ mountDebugPanel \} from '\.\/src\/ui\/debug-panel\.js\?v=22'/);
+  assert.match(script, /import \{ mountDebugPanel \} from '\.\/src\/ui\/debug-panel\.js\?v=24'/);
   assert.match(script, /import \{[^}]*renderDebugPipeline[^}]*\} from '\.\/src\/ui\/debug-pipeline\.js\?v=13'/);
   for (const t of ['presets: true', 'pipelineSlot', 'summaryEl: debugSummary', 'renderDebugPipeline(debugPipelineView, msg, state.width, state.height)', 'workerFlags: false']) assert.ok(script.includes(t), t);
   // debug snapshot only while the card is open; default closed
