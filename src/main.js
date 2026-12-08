@@ -38,6 +38,7 @@ import { createRepairView, noteRepairMessage, drawRepairMarker } from './util/re
 import { bindDebugPipeline, ensureDebugPipelineStyles, renderDebugPipeline } from './ui/debug-pipeline.js?v=13';
 import { mountTapePanel } from './ui/tape-panel.js?v=22';
 import { initFolds } from './ui/fold-memory.js?v=1';
+import { createSpanDistance, distanceFromSpanIn } from './util/standoff.js?v=1';
 import { formatExposureLabel } from './capture/exposure.js';
 import { computeEvenCropRect, offsetDetectionByCrop, computeTallGuideCropRect, createFollowCropController } from './capture/crop.js';
 import { runLensProbe } from './capture/lensprobe.js';
@@ -201,6 +202,7 @@ const app = {
   fastShutterOn: false,
   closeFocusOn: false,
   pauseCtl: isOn('pauseCtl') ? createPauseController() : null,
+  spanDist: createSpanDistance(24), // tape sidecar distanceIn: median of D = f L / span over the decodes seen while recording
   tape: null, // ZIG-36: shared tape panel (src/ui/tape-panel.js), mounted at boot
   repairView: createRepairView(),
   lastCropX: 0,
@@ -884,7 +886,13 @@ function handleWorkerMessage(event) {
     }
     // GR3/AT4 (`tapeRecord`) + ZIG-36: hand the returned Y-plane to the shared tape panel while recording
     if (app.tape && app.tape.isRecording()) {
-      app.tape.offerFrame({ msg, luma: returnedView, fps: Math.round(app.fpsValue * 10) / 10 });
+      // index.html has no pan mapper, so its tape sidecars used to carry no distance at all: estimate D from the decoded spans
+      const dets = Array.isArray(msg.detections) ? msg.detections : null;
+      if (dets) {
+        for (let i = 0; i < dets.length; i++) app.spanDist.push(distanceFromSpanIn(dets[i].roiMajorLen, msg.frameW || app.frameWidth, msg.frameH || app.frameHeight));
+      }
+      const dNow = app.spanDist.median();
+      app.tape.offerFrame({ msg, luma: returnedView, fps: Math.round(app.fpsValue * 10) / 10, extra: dNow > 0 ? { distanceIn: Math.round(dNow * 10) / 10 } : null });
     }
     recycleFrameBuffer(returnedView, lastTransferredWasWebCodecs);
   }
@@ -2283,8 +2291,8 @@ app.tape = mountTapePanel(document.getElementById('tape-help-root'), {
   fabHost: document.getElementById('rec-slot'), // REC sits in the control row (not floating over the camera)
   enabled: app.tapeRecordEnabled,
   compactDefault: isOn('tapeCompact'),
-  getMeta: () => ({ workerFlags: toWorkerMask(), userAgent: navigator.userAgent }),
-  getSidecarExtras: () => ({ repairStats: app.repairView, orientation: 'ladder' }),
+  getMeta: () => { app.spanDist.reset(); return { workerFlags: toWorkerMask(), userAgent: navigator.userAgent }; }, // called once when a tape starts
+  getSidecarExtras: () => { const d = app.spanDist.median(); return { repairStats: app.repairView, orientation: 'ladder', distanceIn: d > 0 ? Math.round(d * 10) / 10 : null }; },
   onToast: (m) => setStatus(app.state, m),
 });
 initFolds(document); // remembered Stats / Tools folds (localStorage['dbc.folds'])

@@ -5,7 +5,7 @@ import { createRepairView, noteRepairMessage, drawRepairMarker } from '../util/r
 import { buildDebugPipelineSlot, bindDebugPipeline, renderDebugPipeline } from '../ui/debug-pipeline.js?v=13';
 import { mountTapePanel } from '../ui/tape-panel.js?v=22';
 import { createOrientationTracker, extractPanTiltRollDeg } from './orient.js?v=16';
-import { createPanArrayMapper, CODE_SPAN_FRAC } from './pan-mapper.js?v=17';
+import { createPanArrayMapper, CODE_SPAN_FRAC } from './pan-mapper.js?v=18';
 import { createAutoZeroStateMachine } from './autozero.js?v=15';
 import { createSlideWallMapper } from '../wallmap.js?v=6';
 import { assessBlurGate, sanitizeExposureSec, BLUR_ASSUMED_EXPOSURE_SEC } from './blur.js?v=7';
@@ -153,6 +153,7 @@ const mapper = createPanArrayMapper({
   hfovDeg: 70.7,
   fcLabelDefaults: flagFcDefaults,
   autoDistanceFromLabel: flagAutoD,
+  autoDEarlyFrac: 0.25, // sparse reads: move the 36 in start D after ONE read when it is >25% off (min 3 reads otherwise)
   onStandoffCommit: onStandoffCommit,
   conflictHysteresis: isOn('conflictHysteresis'),
   dupCheck: isOn('dupCheck'),
@@ -2054,8 +2055,8 @@ tape = mountTapePanel(document.getElementById('tape-help-root'), {
   enabled: flagTapeRecord,
   fabHost: recSlot,
   compactDefault: isOn('tapeCompact'),
-  getMeta: () => ({ workerFlags: toWorkerMask(), userAgent: navigator.userAgent, layout: selLayout.value, distanceIn: Math.round(mapper.stance.d) }),
-  getSidecarExtras: () => ({ repairStats: repairView, orientation: mapper.cfg.labelOrientation || 'ladder', distanceIn: Math.round(mapper.stance.d) }),
+  getMeta: () => ({ workerFlags: toWorkerMask(), userAgent: navigator.userAgent, layout: selLayout.value, distanceIn: Math.round(mapper.stance.d * 10) / 10 }),
+  getSidecarExtras: () => ({ repairStats: repairView, orientation: mapper.cfg.labelOrientation || 'ladder', distanceIn: Math.round(mapper.stance.d * 10) / 10 }),
   onToast: showToast,
 });
 if (!flagTapeRecord && recSlot) {

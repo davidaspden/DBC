@@ -59,6 +59,8 @@ export function createPanArrayMapper(opts = {}) {
     autoDMinIn: opts.autoDMinIn || 14,
     autoDMaxIn: opts.autoDMaxIn || 96,
     autoDMinSamples: opts.autoDMinSamples || 3,
+    // early commit: with fewer than `autoDMinSamples` reads, still move D when the estimate is off the current D by more than this fraction (0 = off, legacy)
+    autoDEarlyFrac: opts.autoDEarlyFrac > 0 ? opts.autoDEarlyFrac : 0,
     autoDCommitFrac: opts.autoDCommitFrac || 0.04,
     autoDCommitGapMs: opts.autoDCommitGapMs ?? 250,
     onStandoffCommit: typeof opts.onStandoffCommit === 'function' ? opts.onStandoffCommit : null,
@@ -732,8 +734,12 @@ export function createPanArrayMapper(opts = {}) {
     autoD.head = (autoD.head + 1) % AUTO_D_WIN;
     if (autoD.n < AUTO_D_WIN) autoD.n++;
     autoD.samples++;
-    if (autoD.n < cfg.autoDMinSamples) return false;
-    autoD.est = medianOfWindow();
+    const early = autoD.n < cfg.autoDMinSamples;
+    if (early && !(cfg.autoDEarlyFrac > 0)) return false;
+    const est = medianOfWindow();
+    // sparse reads (a 1 s sweep decodes 1-2 labels): a start D that is clearly wrong must not wait for the 3rd read
+    if (early && Math.abs(est - stance.d) / stance.d <= cfg.autoDEarlyFrac) return false;
+    autoD.est = est;
     if (autoD.frozen) return false;
     const now = obs.tFrameMs || 0;
     if (Math.abs(autoD.est - stance.d) / stance.d <= cfg.autoDCommitFrac) return false;
