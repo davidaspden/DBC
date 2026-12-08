@@ -6,8 +6,8 @@
  * plus `repairPos0/repairPos1` (changed symbol indices, -1 none). Nothing here allocates per frame on the plain path.
  */
 
-export const REPAIR_LABELS = ['', 'R1', 'R2'];
-export const REPAIR_KIND_NAMES = ['plain', 'single-erasure', 'list-decode'];
+export const REPAIR_LABELS = ['', 'R1', 'R2', 'GR']; // GR = `gapRepair` (tag 3)
+export const REPAIR_KIND_NAMES = ['plain', 'single-erasure', 'list-decode', 'gap-repair'];
 const NO_REPAIRS = Object.freeze([]);
 
 export function createRepairView() {

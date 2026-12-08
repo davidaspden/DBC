@@ -1,11 +1,11 @@
 import { startCamera, stopCamera, setTorch, listVideoDevices, getExposureInfo, setExposure, pickBackCameras, resPresetSize, describeGrant, formatGrantedRes, DEFAULT_RES_PRESET, RES_PRESETS } from '../camera.js?v=10';
-import { isOn, setFlag, describe, toWorkerMask, WORKER_FLAG_BITS, resetToDefaults, applyTransientDefaults, FLAG_DEFS } from '../flags.js?v=20';
-import { mountDebugPanel } from '../ui/debug-panel.js?v=21';
+import { isOn, setFlag, describe, toWorkerMask, WORKER_FLAG_BITS, resetToDefaults, applyTransientDefaults, FLAG_DEFS } from '../flags.js?v=22';
+import { mountDebugPanel } from '../ui/debug-panel.js?v=23';
 import { createRepairView, noteRepairMessage, drawRepairMarker } from '../util/repair-stats.js';
 import { buildDebugPipelineSlot, bindDebugPipeline, renderDebugPipeline } from '../ui/debug-pipeline.js?v=13';
-import { mountTapePanel } from '../ui/tape-panel.js?v=22';
+import { mountTapePanel } from '../ui/tape-panel.js?v=23';
 import { createOrientationTracker, extractPanTiltRollDeg } from './orient.js?v=16';
-import { createPanArrayMapper, CODE_SPAN_FRAC } from './pan-mapper.js?v=18';
+import { createPanArrayMapper, CODE_SPAN_FRAC } from './pan-mapper.js?v=19';
 import { createAutoZeroStateMachine } from './autozero.js?v=15';
 import { createSlideWallMapper } from '../wallmap.js?v=6';
 import { assessBlurGate, sanitizeExposureSec, BLUR_ASSUMED_EXPOSURE_SEC } from './blur.js?v=7';

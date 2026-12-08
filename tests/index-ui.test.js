@@ -49,8 +49,8 @@ await test('Tools fold holds the rarely used buttons; the daily ones stay in the
 
 await test('nav links collapse behind the Menu pill and the cache-buster moved', () => {
   assert.match(html, /#nav-links \{ display: none;/);
-  assert.match(html, /src\/main\.js\?v=23/);
-  assert.ok(main.includes("tape-panel.js?v=22") && main.includes("fold-memory.js?v=1"));
+  assert.match(html, /src\/main\.js\?v=24/);
+  assert.ok(main.includes("tape-panel.js?v=23") && main.includes("fold-memory.js?v=1"));
 });
 
 function fakeDetails(id) {

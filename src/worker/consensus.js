@@ -90,6 +90,12 @@ export function createConsensusState() {
     slotRepaired: new Uint8Array(MAX_EXACT_SLOTS),
     slotRepairPos0: new Int8Array(MAX_EXACT_SLOTS),
     slotRepairPos1: new Int8Array(MAX_EXACT_SLOTS),
+    // GR (`gapRepair`): gap-repaired votes on the slot, first gap position, and independent support (another gap
+    // position, or an R1/R2 repaired vote). Only ever written when a tag-3 vote exists, so flag-off slots never change.
+    slotGapVotes: new Uint8Array(MAX_EXACT_SLOTS),
+    slotGapPos: new Int8Array(MAX_EXACT_SLOTS),
+    slotGapIndep: new Uint8Array(MAX_EXACT_SLOTS),
+    slotOtherRepair: new Uint8Array(MAX_EXACT_SLOTS),
     lastVoteSlot: 0,
     slotMinX: new Float32Array(MAX_EXACT_SLOTS),
     slotMinY: new Float32Array(MAX_EXACT_SLOTS),
@@ -148,12 +154,27 @@ export function noteSlotRepairVote(cState, s, tag, pos0, pos1, isNew, minConf) {
     cState.slotRepaired[s] = 0;
     cState.slotRepairPos0[s] = -1;
     cState.slotRepairPos1[s] = -1;
+    cState.slotGapVotes[s] = 0;
+    cState.slotGapPos[s] = -1;
+    cState.slotGapIndep[s] = 0;
+    cState.slotOtherRepair[s] = 0;
+  }
+  if (tag === 3) {
+    // GR: a second gap fix at a different symbol position (independent fault) or any R1/R2 vote is independent support
+    if (cState.slotGapVotes[s] === 0) cState.slotGapPos[s] = pos0;
+    else if (cState.slotGapPos[s] !== pos0) cState.slotGapIndep[s] = 1;
+    if (cState.slotOtherRepair[s] !== 0) cState.slotGapIndep[s] = 1;
+    if (cState.slotGapVotes[s] < 255) cState.slotGapVotes[s] = (cState.slotGapVotes[s] + 1) | 0;
+  } else if (tag !== 0) {
+    cState.slotOtherRepair[s] = 1;
+    if (cState.slotGapVotes[s] !== 0) cState.slotGapIndep[s] = 1;
   }
   if (tag === 0) {
     if (cState.slotPlain[s] < 255) cState.slotPlain[s] = (cState.slotPlain[s] + 1) | 0;
     if (minConf >= REPAIR_WEAK_Q10 && cState.slotPlainClean[s] < 255) cState.slotPlainClean[s] = (cState.slotPlainClean[s] + 1) | 0;
-  } else if (cState.slotRepaired[s] === 0 || (tag === 2 && cState.slotRepaired[s] === 1)) {
-    // first repaired vote stamps the slot; a list-decode (2) vote upgrades a single-erasure (1) stamp
+  } else if (cState.slotRepaired[s] === 0 || (tag === 2 && cState.slotRepaired[s] !== 2) || (tag === 3 && cState.slotRepaired[s] === 1)) {
+    // first repaired vote stamps the slot; a list-decode (2) vote upgrades a single-erasure (1) or gap (3) stamp,
+    // a gap-repair (3) vote upgrades a single-erasure (1) stamp
     cState.slotRepaired[s] = tag;
     cState.slotRepairPos0[s] = pos0;
     cState.slotRepairPos1[s] = pos1;
@@ -167,7 +188,11 @@ export function noteSlotRepairVote(cState, s, tag, pos0, pos1, isNew, minConf) {
  */
 export function slotLocked(cState, s) {
   if ((cState.slotVotes[s] | 0) < MIN_CONSENSUS_AGREEMENT) return false;
-  return !(cState.slotRepaired[s] === 2 && (cState.slotPlainClean[s] | 0) === 0);
+  if (cState.slotRepaired[s] === 2 && (cState.slotPlainClean[s] | 0) === 0) return false;
+  // GR (`gapRepair`): gap-repaired votes alone lock only with independent support (a plain read of the same payload,
+  // an R1/R2 read, or a second gap fix at a different position); the same fault repeated on correlated scanlines never locks
+  if ((cState.slotGapVotes[s] | 0) !== 0 && (cState.slotPlain[s] | 0) === 0 && cState.slotGapIndep[s] === 0) return false;
+  return true;
 }
 
 /** Repair tag of slot `s` as it should be reported: 0 when two plain votes lock it without any repair. */
@@ -518,6 +543,7 @@ function tryPrefixAlignedStacking(scanState, cState, result) {
       if ((c128.flags & FLAG_REQUIRE_PREFIX_STRICT) !== 0 && !hasTsXPrefixBytes(c128.payloadBytes, 0, c128.payloadLen)) {
         continue;
       }
+      if (c128.repaired === 3) continue; // GR (`gapRepair`): a gap fix never emits without a second vote
       cState.lastLineIdx = refLine;
       recordTierCSpan(scanState, cState, refLine, iStart);
       emitResult(result, c128.payloadBytes, c128.payloadLen, c128.symbols, c128.symbolCount, mCount);
@@ -540,6 +566,7 @@ function tryPrefixAlignedStacking(scanState, cState, result) {
         if ((c128.flags & FLAG_REQUIRE_PREFIX_STRICT) !== 0 && !hasTsXPrefixBytes(c128.payloadBytes, 0, c128.payloadLen)) {
           continue;
         }
+        if (c128.repaired === 3) continue; // GR (`gapRepair`): a gap fix never emits without a second vote
         cState.lastLineIdx = refLine;
         recordTierCSpan(scanState, cState, refLine, iStart);
         emitResult(result, c128.payloadBytes, c128.payloadLen, c128.symbols, c128.symbolCount, mCount);
@@ -1183,6 +1210,9 @@ export function runScanlineConsensusMulti(luma, width, height, hasRoi, scanState
       cState.slotRepaired[0] = result.repaired | 0;
       cState.slotRepairPos0[0] = result.repairPos0;
       cState.slotRepairPos1[0] = result.repairPos1;
+      cState.slotGapVotes[0] = 0;
+      cState.slotGapIndep[0] = 0;
+      cState.slotOtherRepair[0] = 0;
       cState.slotMinX[0] = result.roiX;
       cState.slotMinY[0] = result.roiY;
       cState.slotMaxX[0] = result.roiX + result.roiW;
