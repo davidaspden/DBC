@@ -31,12 +31,14 @@ import {
   DEFAULT_RES_PRESET,
 } from './camera.js';
 import { ROI_CONFIDENCE_THRESHOLD } from './worker/roi.js';
-import { isOn, setFlag, describe, toWorkerMask, resetToDefaults } from './flags.js?v=21';
+import { isOn, setFlag, describe, toWorkerMask, resetToDefaults, FLAG_DEFS } from './flags.js?v=22';
 import { describeSimFlags, setSimFlag } from './sim/simflags.js';
-import { mountDebugPanel } from './ui/debug-panel.js?v=22';
+import { mountDebugPanel } from './ui/debug-panel.js?v=23';
 import { createRepairView, noteRepairMessage, drawRepairMarker } from './util/repair-stats.js';
 import { bindDebugPipeline, ensureDebugPipelineStyles, renderDebugPipeline } from './ui/debug-pipeline.js?v=13';
-import { mountTapePanel } from './ui/tape-panel.js?v=21';
+import { mountTapePanel } from './ui/tape-panel.js?v=23';
+import { initFolds } from './ui/fold-memory.js?v=1';
+import { createSpanDistance, distanceFromSpanIn } from './util/standoff.js?v=1';
 import { formatExposureLabel } from './capture/exposure.js';
 import { computeEvenCropRect, offsetDetectionByCrop, computeTallGuideCropRect, createFollowCropController } from './capture/crop.js';
 import { runLensProbe } from './capture/lensprobe.js';
@@ -200,6 +202,7 @@ const app = {
   fastShutterOn: false,
   closeFocusOn: false,
   pauseCtl: isOn('pauseCtl') ? createPauseController() : null,
+  spanDist: createSpanDistance(24), // tape sidecar distanceIn: median of D = f L / span over the decodes seen while recording
   tape: null, // ZIG-36: shared tape panel (src/ui/tape-panel.js), mounted at boot
   repairView: createRepairView(),
   lastCropX: 0,
@@ -883,7 +886,13 @@ function handleWorkerMessage(event) {
     }
     // GR3/AT4 (`tapeRecord`) + ZIG-36: hand the returned Y-plane to the shared tape panel while recording
     if (app.tape && app.tape.isRecording()) {
-      app.tape.offerFrame({ msg, luma: returnedView, fps: Math.round(app.fpsValue * 10) / 10 });
+      // index.html has no pan mapper, so its tape sidecars used to carry no distance at all: estimate D from the decoded spans
+      const dets = Array.isArray(msg.detections) ? msg.detections : null;
+      if (dets) {
+        for (let i = 0; i < dets.length; i++) app.spanDist.push(distanceFromSpanIn(dets[i].roiMajorLen, msg.frameW || app.frameWidth, msg.frameH || app.frameHeight));
+      }
+      const dNow = app.spanDist.median();
+      app.tape.offerFrame({ msg, luma: returnedView, fps: Math.round(app.fpsValue * 10) / 10, extra: dNow > 0 ? { distanceIn: Math.round(dNow * 10) / 10 } : null });
     }
     recycleFrameBuffer(returnedView, lastTransferredWasWebCodecs);
   }
@@ -1972,8 +1981,8 @@ els.btnStart.addEventListener('click', () => {
   }
 });
 
-els.btnRes.addEventListener('click', () => {
-  app.targetPreset = cycleResPreset(app.targetPreset);
+function applyResPreset(preset) {
+  app.targetPreset = preset;
   if (app.targetPreset === '4K' && !app.cropAtSourceEnabled) {
     setStatus(app.state, '4K works best with cropAtSource flag enabled (to stay <= 33 ms)');
   }
@@ -1984,7 +1993,16 @@ els.btnRes.addEventListener('click', () => {
     stopScanning();
     startScanning(curId);
   }
-});
+}
+els.btnRes.addEventListener('click', () => applyResPreset(cycleResPreset(app.targetPreset)));
+
+// Sweep test (tape fold): capture at 1080p while it is on so the frame rate holds up, then put the old preset back
+let sweepPrevPreset = null;
+function setSweepCapture(on) {
+  if (on) sweepPrevPreset = app.targetPreset;
+  const want = on ? '1080p' : sweepPrevPreset;
+  if (want && want !== app.targetPreset) applyResPreset(want);
+}
 
 els.btnSwitchCam.addEventListener('click', () => {
   if (app.videoDevices.length < 2) return;
@@ -2279,10 +2297,21 @@ mountIndexDebugPanel();
 app.tape = mountTapePanel(document.getElementById('tape-help-root'), {
   document,
   page: 'index',
+  fabHost: document.getElementById('rec-slot'), // REC sits in the control row (not floating over the camera)
+  sweep: {
+    defs: FLAG_DEFS,
+    describeFlags: describe,
+    setFlag,
+    toWorkerMask,
+    onFlagChange: (name, enabled) => { applyLiveFlagSideEffects(name, enabled); if (app.debugPanel) app.debugPanel.refresh(); },
+    getTrack: () => (app.camera ? app.camera.track : null),
+    setCapture1080: setSweepCapture,
+  },
   enabled: app.tapeRecordEnabled,
   compactDefault: isOn('tapeCompact'),
-  getMeta: () => ({ workerFlags: toWorkerMask(), userAgent: navigator.userAgent }),
-  getSidecarExtras: () => ({ repairStats: app.repairView, orientation: 'ladder' }),
+  getMeta: () => { app.spanDist.reset(); return { workerFlags: toWorkerMask(), userAgent: navigator.userAgent }; }, // called once when a tape starts
+  getSidecarExtras: () => { const d = app.spanDist.median(); return { repairStats: app.repairView, orientation: 'ladder', distanceIn: d > 0 ? Math.round(d * 10) / 10 : null }; },
   onToast: (m) => setStatus(app.state, m),
 });
+initFolds(document); // remembered Stats / Tools folds (localStorage['dbc.folds'])
 setStatus('IDLE', 'Ready — Start Camera, Random InventBar (Space), or Open Image');
